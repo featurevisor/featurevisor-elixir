@@ -686,6 +686,10 @@ sign_up =
 
 Checks run in order. A lookup that returns `:error` reports `enum`, and a check that returns `{:error, reason}`, raises or exits reports `refineError`. `Handle.search/3` on the field's handle returns the source's suggestions. `FeaturevisorSchemas.close/1` removes the module from the Featurevisor instance.
 
+### Patterns
+
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
+
 ## CLI usage
 
 Build the escript from this SDK repository:

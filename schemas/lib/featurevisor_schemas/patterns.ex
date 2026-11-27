@@ -1,14 +1,14 @@
 defmodule FeaturevisorSchemas.Patterns do
   @moduledoc false
 
-  # Schema patterns, written for JavaScript's RegExp without flags, compiled to
-  # mean the same in Erlang's :re, which is PCRE. It runs with :unicode and
-  # without :ucp, so \b stays ASCII. Without the rewrites, PCRE's $ matches
-  # before a final line break, its . takes \r, its \s misses NBSP and the BOM,
-  # \h and \v are classes, and [:alpha:] inside a class is a POSIX class.
-  #
-  # One difference stays: JavaScript without flags reads a string in UTF-16
-  # units, so ^.$ refuses an emoji there and accepts it here.
+  # Schema patterns, written for JavaScript's RegExp with the u flag, compiled to
+  # mean the same in Erlang's :re, which is PCRE. Both read code points, so ^.$
+  # takes an emoji in each. It runs with :unicode and without :ucp, so \b stays
+  # ASCII. Without the rewrites, PCRE's $ matches before a final line break, its
+  # . takes \r, its \s misses NBSP and the BOM, \h and \v are classes, and
+  # [:alpha:] inside a class is a POSIX class. What the u flag rejects, such as
+  # an escaped letter without a meaning or a lone brace, does not compile here
+  # either, so it fails every value as it does in JavaScript.
 
   @spaces "\\t\\n\\x{0B}\\f\\r \\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}\\x{FEFF}"
   @not_spaces "\\x{00}-\\x{08}\\x{0E}-\\x{1F}\\x{21}-\\x{9F}\\x{A1}-\\x{167F}\\x{1681}-\\x{1FFF}\\x{200B}-\\x{2027}" <>
@@ -62,21 +62,27 @@ defmodule FeaturevisorSchemas.Patterns do
     ArgumentError -> false
   end
 
-  # JavaScript's pattern in PCRE's syntax, or nil for one it cannot mean the same.
+  # JavaScript's pattern in PCRE's syntax, or nil for one the u flag rejects or
+  # that cannot mean the same. Outside a class the walk is :out, and inside it
+  # is {:in, last, pending}: the class's last item, which a dash can make the
+  # low end of a range, and whether a range waits for its high end.
   def translate(source) do
-    if String.valid?(source), do: source |> String.to_charlist() |> walk(false, []), else: nil
+    if String.valid?(source), do: source |> String.to_charlist() |> walk(:out, []), else: nil
   catch
     :lone_surrogate -> nil
+    :unsupported -> nil
   end
 
-  defp walk([], _in_class, out), do: out |> Enum.reverse() |> IO.iodata_to_binary()
+  defp walk([], _state, out), do: out |> Enum.reverse() |> IO.iodata_to_binary()
 
-  defp walk([?\\, ?u | rest] = all, in_class, out) do
+  defp walk([?\\, ?u | rest] = all, state, out) do
+    state = item(state, :character)
+
     case unit(all) do
       {value, after_unit} when value in 0xD800..0xDBFF ->
         case unit(after_unit) do
           {low, after_low} when low in 0xDC00..0xDFFF ->
-            walk(after_low, in_class, [
+            walk(after_low, state, [
               hex(0x10000 + (value - 0xD800) * 0x400 + (low - 0xDC00)) | out
             ])
 
@@ -89,43 +95,78 @@ defmodule FeaturevisorSchemas.Patterns do
         throw(:lone_surrogate)
 
       {value, after_unit} ->
-        walk(after_unit, in_class, [hex(value) | out])
+        walk(after_unit, state, [hex(value) | out])
 
       nil ->
-        walk(rest, in_class, ["u" | out])
+        # \u{...}, a code point.
+        case rest do
+          [?{ | digits] ->
+            {hexadecimal, after_digits} = Enum.split_while(digits, &hex_digit?/1)
+
+            case {hexadecimal, after_digits} do
+              {[_ | _], [?} | after_brace]} ->
+                value = List.to_integer(hexadecimal, 16)
+                if value > 0x10FFFF, do: throw(:unsupported)
+                walk(after_brace, state, [hex(value) | out])
+
+              _ ->
+                throw(:unsupported)
+            end
+
+          _ ->
+            throw(:unsupported)
+        end
     end
   end
 
-  defp walk([?\\, code | rest], in_class, out) do
-    {text, rest} = escape(code, rest, in_class)
-    walk(rest, in_class, [text | out])
+  defp walk([?\\, code | rest], state, out) do
+    {text, rest} = escape(code, rest, state != :out)
+    walk(rest, item(state, if(code in ~c"dDwWsS", do: :class, else: :character)), [text | out])
   end
 
-  defp walk([?] | rest], true, out), do: walk(rest, false, ["]" | out])
+  defp walk([?\\], _state, _out), do: throw(:unsupported)
+
+  defp walk([?] | rest], {:in, _last, _pending}, out), do: walk(rest, :out, ["]" | out])
+
+  defp walk([?-, next | rest], {:in, last, false}, out) when last != :none and next != ?],
+    do: walk([next | rest], {:in, last, true}, ["-" | out])
+
   # PCRE reads [: inside a class as a POSIX class, where JavaScript reads the characters.
-  defp walk([?[ | rest], true, out), do: walk(rest, true, ["\\[" | out])
-  defp walk([character | rest], true, out), do: walk(rest, true, [<<character::utf8>> | out])
+  defp walk([?[ | rest], {:in, _, _} = state, out),
+    do: walk(rest, item(state, :character), ["\\[" | out])
+
+  defp walk([character | rest], {:in, _, _} = state, out),
+    do: walk(rest, item(state, :character), [<<character::utf8>> | out])
 
   # Any character, as JavaScript reads an empty negated class, and nothing, as it reads an empty class.
-  defp walk([?[, ?^, ?] | rest], false, out),
-    do: walk(rest, false, ["[\\x{00}-\\x{10FFFF}]" | out])
+  defp walk([?[, ?^, ?] | rest], :out, out),
+    do: walk(rest, :out, ["[\\x{00}-\\x{10FFFF}]" | out])
 
-  defp walk([?[, ?] | rest], false, out), do: walk(rest, false, ["(?!)" | out])
-  defp walk([?[, ?^ | rest], false, out), do: walk(rest, true, ["[^" | out])
-  defp walk([?[ | rest], false, out), do: walk(rest, true, ["[" | out])
-  defp walk([?^ | rest], false, out), do: walk(rest, false, ["\\A" | out])
-  defp walk([?$ | rest], false, out), do: walk(rest, false, ["\\z" | out])
-  defp walk([?. | rest], false, out), do: walk(rest, false, ["[^\\n\\r\\x{2028}\\x{2029}]" | out])
+  defp walk([?[, ?] | rest], :out, out), do: walk(rest, :out, ["(?!)" | out])
+  defp walk([?[, ?^ | rest], :out, out), do: walk(rest, {:in, :none, false}, ["[^" | out])
+  defp walk([?[ | rest], :out, out), do: walk(rest, {:in, :none, false}, ["[" | out])
+  defp walk([?^ | rest], :out, out), do: walk(rest, :out, ["\\A" | out])
+  defp walk([?$ | rest], :out, out), do: walk(rest, :out, ["\\z" | out])
+  defp walk([?. | rest], :out, out), do: walk(rest, :out, ["[^\\n\\r\\x{2028}\\x{2029}]" | out])
 
-  defp walk([?{ | rest] = all, false, out) do
+  defp walk([?{ | rest], :out, out) do
     case quantifier(rest, []) do
-      {quantifier, after_quantifier} -> walk(after_quantifier, false, [quantifier | out])
-      nil -> walk(tl(all), false, ["\\{" | out])
+      {quantifier, after_quantifier} -> walk(after_quantifier, :out, [quantifier | out])
+      nil -> throw(:unsupported)
     end
   end
 
-  defp walk([?} | rest], false, out), do: walk(rest, false, ["\\}" | out])
-  defp walk([character | rest], false, out), do: walk(rest, false, [<<character::utf8>> | out])
+  defp walk([character | _rest], :out, _out) when character in [?}, ?]], do: throw(:unsupported)
+  defp walk([character | rest], :out, out), do: walk(rest, :out, [<<character::utf8>> | out])
+
+  # Notes an item of a class, refusing a range bounded by a class such as \d, as u does.
+  defp item(:out, _atom), do: :out
+
+  defp item({:in, last, true}, atom) do
+    if atom == :class or last == :class, do: throw(:unsupported), else: {:in, :none, false}
+  end
+
+  defp item({:in, _last, false}, atom), do: {:in, atom, false}
 
   defp escape(?d, rest, true), do: {"0-9", rest}
   defp escape(?d, rest, false), do: {"[0-9]", rest}
@@ -142,26 +183,31 @@ defmodule FeaturevisorSchemas.Patterns do
   defp escape(?v, rest, _in_class), do: {"\\x{0B}", rest}
   defp escape(?b, rest, true), do: {"\\x{08}", rest}
   defp escape(?b, rest, false), do: {"\\b", rest}
-  defp escape(?B, rest, true), do: {"B", rest}
+  defp escape(?B, _rest, true), do: throw(:unsupported)
   defp escape(?B, rest, false), do: {"\\B", rest}
   defp escape(code, rest, _in_class) when code in [?n, ?r, ?t, ?f], do: {<<?\\, code>>, rest}
 
-  defp escape(?x, [a, b | rest] = all, _in_class) do
-    if hex_digit?(a) and hex_digit?(b), do: {"\\x{" <> <<a, b>> <> "}", rest}, else: {"x", all}
+  defp escape(?x, [a, b | rest], _in_class) do
+    if hex_digit?(a) and hex_digit?(b),
+      do: {"\\x{" <> <<a, b>> <> "}", rest},
+      else: throw(:unsupported)
   end
 
-  defp escape(?x, rest, _in_class), do: {"x", rest}
+  defp escape(?x, _rest, _in_class), do: throw(:unsupported)
 
   defp escape(?c, [letter | rest], _in_class) when letter in ?a..?z or letter in ?A..?Z,
     do: {hex(rem(letter, 32)), rest}
 
-  defp escape(?c, rest, _in_class), do: {"\\\\c", rest}
+  defp escape(?c, _rest, _in_class), do: throw(:unsupported)
+  defp escape(?0, [next | _rest], _in_class) when next in ?0..?9, do: throw(:unsupported)
   defp escape(?0, rest, _in_class), do: {"\\x{00}", rest}
+  # A back reference, which lint refuses in delivered schemas.
   defp escape(code, rest, _in_class) when code in ?1..?9, do: {<<?\\, code>>, rest}
-  # An escape JavaScript does not know is the letter, not PCRE's \h, \p or \Q.
-  defp escape(code, rest, _in_class) when code in ?a..?z or code in ?A..?Z, do: {<<code>>, rest}
-  defp escape(code, rest, _in_class) when code < 128, do: {<<?\\, code>>, rest}
-  defp escape(code, rest, _in_class), do: {<<code::utf8>>, rest}
+  defp escape(?-, rest, true), do: {"\\-", rest}
+  # Characters the u flag lets an escape name as themselves.
+  defp escape(code, rest, _in_class) when code in ~c"^$\\.*+?()[]{}|/", do: {<<?\\, code>>, rest}
+  # The u flag rejects an escape without a meaning, such as \a or \- outside a class.
+  defp escape(_code, _rest, _in_class), do: throw(:unsupported)
 
   defp unit([?\\, ?u, a, b, c, d | rest]) do
     if Enum.all?([a, b, c, d], &hex_digit?/1),

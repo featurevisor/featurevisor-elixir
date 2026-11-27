@@ -8,7 +8,9 @@ defmodule FeaturevisorSchemas.Engine do
   alias FeaturevisorSchemas.{Issue, Messages, Patterns, Store, Values}
 
   # Issues after which an object's issues could not trust the values they compare.
-  @shape_codes ~w(type required enum const additionalProperties oneOf schemaNotFound)
+  # Issues after which an object's issues could not trust the values they compare, format among
+  # them, since the operators that read timestamps and versions cannot compare a value that is neither.
+  @shape_codes ~w(type required enum const additionalProperties oneOf schemaNotFound format)
   @types ~w(string integer number boolean array object)
   # References a walk follows inside one another. Only a schema that references
   # itself without reading deeper into the value gets this far, so the walk fails closed there.
@@ -296,11 +298,11 @@ defmodule FeaturevisorSchemas.Engine do
     maximum = Values.number(node, "maximum")
 
     run =
-      if minimum && value < minimum,
+      if minimum && Values.binary64(value) < Values.binary64(minimum),
         do: report(run, at, "minimum", %{"minimum" => minimum, "value" => value}),
         else: run
 
-    if maximum && value > maximum,
+    if maximum && Values.binary64(value) > Values.binary64(maximum),
       do: report(run, at, "maximum", %{"maximum" => maximum, "value" => value}),
       else: run
   end
@@ -384,10 +386,11 @@ defmodule FeaturevisorSchemas.Engine do
         additional == true ->
           run
 
-        additional != :absent ->
+        is_map(additional) ->
           validate_node(additional, child, run, child_position(at, key, "*"))
 
-        properties ->
+        # Anything but true or a schema, false included, takes no key beyond properties.
+        properties || additional != :absent ->
           # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
           found = Messages.lookup(at.lookup.mpath, at.lookup.scopes)
           report(run, at, "additionalProperties", %{"key" => key}, at.path ++ [key], found)

@@ -282,11 +282,15 @@ defmodule FeaturevisorSchemas.SchemasTest do
     # A whitespace class takes JavaScript's whitespace, such as a no break space and the BOM.
     assert FeaturevisorSchemas.valid?(schemas, "spaced", "a b")
     assert FeaturevisorSchemas.valid?(schemas, "spaced", "a﻿b")
-    assert FeaturevisorSchemas.valid?(schemas, "braces", "a{")
+    # A brace that starts no quantifier does not compile with the u flag, so it fails every value,
+    # as in JavaScript.
+    refute FeaturevisorSchemas.valid?(schemas, "braces", "a{")
     assert FeaturevisorSchemas.valid?(schemas, "dots", "a\u0085b")
     refute FeaturevisorSchemas.valid?(schemas, "dots", "a\rb")
-    # An escape JavaScript does not know is the letter, not PCRE's horizontal space.
-    assert FeaturevisorSchemas.valid?(schemas, "hexless", "h")
+    # The u flag reads code points, so a dot takes an emoji whole.
+    assert FeaturevisorSchemas.valid?(schemas, "dots", "a\u{1F600}b")
+    # An escape without a meaning, such as \h, PCRE's horizontal space, does not compile with u.
+    refute FeaturevisorSchemas.valid?(schemas, "hexless", "h")
     refute FeaturevisorSchemas.valid?(schemas, "hexless", " ")
     # Text that is not UTF-8 matches no pattern.
     refute FeaturevisorSchemas.valid?(schemas, "signUp", code.(<<0xC3>>))
@@ -294,7 +298,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
     # A pattern :re cannot compile, here a lookbehind of varying length, fails every value, and says so once.
     assert codes(FeaturevisorSchemas.validate(schemas, "broken", "ab")) == ["pattern"]
     FeaturevisorSchemas.validate(schemas, "broken", "b")
-    assert count_diagnostics("schema_pattern_unsupported") == 1
+    assert count_diagnostics("schema_pattern_unsupported") == 3
   end
 
   test "counts lengths in code points, not graphemes" do

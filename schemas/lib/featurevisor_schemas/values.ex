@@ -15,6 +15,16 @@ defmodule FeaturevisorSchemas.Values do
   def kind_of(_value), do: "undefined"
 
   # A number with no fraction, so 2.0 is an integer, as in JavaScript.
+  # A number as JavaScript reads it, a double, so integers above 2^53 compare as JavaScript compares
+  # them. An integer beyond any double stays as it is.
+  def binary64(value) when is_integer(value) do
+    :erlang.float(value)
+  rescue
+    ArgumentError -> value
+  end
+
+  def binary64(value), do: value
+
   def integer?(value) when is_integer(value), do: true
   def integer?(value) when is_float(value), do: value == Float.round(value)
   def integer?(_value), do: false
@@ -22,7 +32,8 @@ defmodule FeaturevisorSchemas.Values do
   def primitive?(value), do: not is_list(value) and not is_map(value)
 
   # Deep equality of JSON values: lists item by item, maps key by key, numbers by value.
-  def same?(first, second) when is_number(first) and is_number(second), do: first == second
+  def same?(first, second) when is_number(first) and is_number(second),
+    do: binary64(first) == binary64(second)
 
   def same?(first, second) when is_list(first) and is_list(second),
     do:

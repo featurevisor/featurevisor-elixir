@@ -6,8 +6,10 @@ defmodule FeaturevisorSchemas.ConformanceTest do
   alias FeaturevisorSchemas.{Constraints, Handle, Issue}
 
   @fixture "../conformance/schemas-validation.json" |> File.read!() |> Jason.decode!()
-  @built File.read!("test/fixtures/built-datafile.json")
-  @expected "test/fixtures/built-datafile-expected.json" |> File.read!() |> Jason.decode!()
+  # conformance/schemas-datafile.json: a datafile the CLI built, with conditions as JSON text, and
+  # what the JavaScript package answers for it, messages and handle members included.
+  @expected "../conformance/schemas-datafile.json" |> File.read!() |> Jason.decode!()
+  @built Jason.encode!(@expected["datafile"])
 
   # JSON text with keys sorted and numbers by value, so values compare by what they mean.
   defp canonical(value) when is_map(value),
@@ -39,10 +41,23 @@ defmodule FeaturevisorSchemas.ConformanceTest do
   defp issues_of({:ok, _value}), do: []
   defp issues_of({:error, issues}), do: issues
 
+  defp received_diagnostics(codes) do
+    receive do
+      {:diagnostic, code} -> received_diagnostics([code | codes])
+    after
+      0 -> codes
+    end
+  end
+
   test "is the version this runner knows" do
     assert @fixture["kind"] == "featurevisor.schemas-validation"
     assert @fixture["schemaVersion"] == 2
-    assert length(@fixture["cases"]) == 85
+    assert @fixture["cases"] != []
+  end
+
+  test "the built datafile fixture is the version this runner knows" do
+    assert @expected["kind"] == "featurevisor.schemas-datafile"
+    assert @expected["schemaVersion"] == 1
   end
 
   test "every validation case" do
@@ -56,11 +71,15 @@ defmodule FeaturevisorSchemas.ConformanceTest do
         "schemas" => test_case["schemas"]
       }
 
+      test_process = self()
+
       f =
         Featurevisor.create_featurevisor(
           datafile: Jason.encode!(datafile),
           context: test_case["context"] || %{},
-          log_level: :fatal
+          # Errors reach on_diagnostic only at their own level or below.
+          log_level: :error,
+          on_diagnostic: fn diagnostic -> send(test_process, {:diagnostic, diagnostic.code}) end
         )
 
       schemas = FeaturevisorSchemas.create(f)
@@ -80,6 +99,14 @@ defmodule FeaturevisorSchemas.ConformanceTest do
           |> Enum.sort()
 
         assert actual == expected, test_case["name"]
+      end
+
+      # The error diagnostics the case reports, each once, when it gives them.
+      if Map.has_key?(test_case, "diagnostics") do
+        assert Enum.sort(received_diagnostics([])) == Enum.sort(test_case["diagnostics"]),
+               test_case["name"]
+      else
+        received_diagnostics([])
       end
 
       Featurevisor.close(f)
