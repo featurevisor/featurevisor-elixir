@@ -1,6 +1,6 @@
 FEATUREVISOR_PROJECT ?= ../featurevisor/examples/example-1
 
-.PHONY: deps deps-openfeature deps-schemas format format-check compile test test-openfeature test-schemas credo dialyzer docs docs-openfeature docs-schemas package package-openfeature package-schemas check check-base check-openfeature check-schemas escript test-example-1
+.PHONY: deps deps-openfeature deps-schemas format format-check compile test test-openfeature test-schemas credo dialyzer docs docs-openfeature docs-schemas package package-openfeature package-schemas check check-base check-openfeature check-schemas escript escript-schemas test-example-1
 
 deps:
 	mix deps.get
@@ -55,6 +55,10 @@ package-schemas:
 
 escript:
 	mix escript.build
+
+# The CLI with schema specs, built from the schemas project.
+escript-schemas:
+	cd schemas && FEATUREVISOR_SCHEMAS_PATH=.. mix escript.build
 
 check-base: format-check compile test credo dialyzer docs package
 

@@ -692,12 +692,15 @@ Schema patterns are JavaScript regular expressions with the `u` flag, and they m
 
 ## CLI usage
 
-Build the escript from this SDK repository:
+Build the escript from this SDK repository's `schemas` project, so schema specs validate their values with [schemas](#schemas) as the JavaScript CLI does:
 
 ```bash
-mix deps.get
-mix escript.build
+cd schemas
+FEATUREVISOR_SCHEMAS_PATH=.. mix deps.get
+FEATUREVISOR_SCHEMAS_PATH=.. mix escript.build
 ```
+
+`mix escript.build` at the root builds the same CLI without schemas, where each schema spec case fails asking for them.
 
 The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
@@ -724,7 +727,7 @@ See [Testing](https://featurevisor.com/docs/testing/) for authoring specs and [C
 Useful test options:
 
 - `--key-pattern=<pattern>` and `--assertion-pattern=<pattern>` filter tests.
-- `--entity-type=scenario` selects scenarios. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
+- `--entity-type=scenario` selects scenarios, and `--entity-type=schema` schema specs. `--set=<set>` selects one project set. Omitting `--set` runs all sets.
 - `--case=<id>` reruns one expanded case. Copy the opaque ID or rerun command from a failure report.
 - `--json --pretty` produces an indented JSON report.
 - `--coverage` reports observed rule and override selections. `--uncovered` lists features and global variables without associated specs.

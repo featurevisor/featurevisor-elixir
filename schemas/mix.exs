@@ -14,6 +14,8 @@ defmodule FeaturevisorSchemas.MixProject do
       description: "Validate data against the schemas a Featurevisor datafile carries",
       package: package(),
       docs: docs(),
+      # The featurevisor CLI with schema specs, which validate their values with this package.
+      escript: [main_module: Featurevisor.CLI, name: "featurevisor"],
       test_coverage: [tool: ExCoveralls]
     ]
   end

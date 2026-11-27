@@ -151,8 +151,9 @@ defmodule Featurevisor.CLI do
   defp dispatch("test", %{pretty: true, json: false}), do: {:error, "--pretty requires --json"}
 
   defp dispatch("test", %{entity_type: type})
-       when not is_nil(type) and type not in ["feature", "segment", "variable", "scenario"],
-       do: {:error, "--entity-type must be feature, segment, variable or scenario"}
+       when not is_nil(type) and
+              type not in ["feature", "segment", "variable", "scenario", "schema"],
+       do: {:error, "--entity-type must be feature, segment, variable, scenario or schema"}
 
   defp dispatch("test", options), do: TestRunner.run(options)
 

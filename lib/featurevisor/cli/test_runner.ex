@@ -34,6 +34,11 @@ defmodule Featurevisor.CLI.TestRunner do
     end
   end
 
+  @lists_schema_specs {__MODULE__, :lists_schema_specs}
+  # The schemas package, which the featurevisor app does not depend on: its own CLI
+  # bundles it, so it is looked for at run time.
+  @compile {:no_warn_undefined, FeaturevisorSchemas}
+
   defp validate_patterns(options) do
     Enum.reduce_while(
       [
@@ -55,7 +60,9 @@ defmodule Featurevisor.CLI.TestRunner do
   end
 
   defp test_list_args(options, set, case_id) do
+    # Schema specs come too, validated with the schemas package the CLI was built with.
     ["--tests", "--execution-protocol", "--apply-matrix", "--execution-metadata"] ++
+      if(lists_schema_specs?(), do: ["--with-schemas"], else: []) ++
       if(is_binary(options.entity_type), do: ["--entityType=#{options.entity_type}"], else: []) ++
       set_args(set) ++
       if(is_binary(case_id), do: ["--case=#{case_id}"], else: [])
@@ -89,10 +96,29 @@ defmodule Featurevisor.CLI.TestRunner do
   def validate_execution_protocol(_), do: {:error, "Invalid test execution protocol envelope"}
 
   defp list_protocol(project, args) do
-    with {:ok, envelope} <- Project.json(project, "list", args) do
+    listed =
+      case Project.json(project, "list", args) do
+        # A CLI from before schema specs rejects the option, and has none to list.
+        {:error, message} = error ->
+          if "--with-schemas" in args and message =~ "Unknown argument" and
+               message =~ "with-schemas" do
+            Process.put(@lists_schema_specs, false)
+            Project.json(project, "list", List.delete(args, "--with-schemas"))
+          else
+            error
+          end
+
+        listed ->
+          listed
+      end
+
+    with {:ok, envelope} <- listed do
       validate_execution_protocol(envelope)
     end
   end
+
+  # Whether the Node.js CLI lists schema specs, which one from before them does not, for this run.
+  defp lists_schema_specs?, do: Process.get(@lists_schema_specs, true)
 
   defp selected_targets([], available), do: {:ok, available}
 
@@ -324,7 +350,7 @@ defmodule Featurevisor.CLI.TestRunner do
 
               discriminators =
                 Enum.filter(
-                  ["feature", "variable", "segment", "scenario"],
+                  ["feature", "variable", "segment", "scenario", "schema"],
                   &Map.has_key?(spec, &1)
                 )
 
@@ -344,7 +370,9 @@ defmodule Featurevisor.CLI.TestRunner do
                     }
                   )
                 else
-                  ["test spec requires exactly one of feature, variable, segment or scenario"]
+                  [
+                    "test spec requires exactly one of feature, variable, segment, scenario or schema"
+                  ]
                 end
 
               rerun_args =
@@ -718,7 +746,21 @@ defmodule Featurevisor.CLI.TestRunner do
          _options,
          _authored
        ),
-       do: ["test spec requires exactly one of feature, variable, segment or scenario"]
+       do: ["test spec requires exactly one of feature, variable, segment, scenario or schema"]
+
+  defp run_assertion(
+         %{"schema" => schema},
+         assertion,
+         datafiles,
+         _segments,
+         _coverage,
+         _coverage_metadata,
+         _options,
+         _authored
+       ) do
+    datafile = datafiles[Project.datafile_key(assertion["environment"], assertion["target"])]
+    schema_assertion(schema, assertion, datafile)
+  end
 
   defp run_assertion(
          %{"segment" => segment} = spec,
@@ -1362,6 +1404,162 @@ defmodule Featurevisor.CLI.TestRunner do
 
   defp authored_path(%{entity_type: "scenario"}), do: []
   defp authored_path(%{assertion_index: index}), do: ["assertions", index]
+
+  # A schema spec's assertion: validates its value with the schemas package against the
+  # datafile its environment and Target build, under its context, as the JavaScript CLI
+  # does, so a test proves what applications see.
+  defp schema_assertion(_schema, assertion, nil) do
+    environment = assertion["environment"]
+    target = assertion["target"]
+
+    message =
+      cond do
+        is_binary(environment) and is_binary(target) ->
+          "datafile not found for environment \"#{environment}\" and target \"#{target}\""
+
+        is_binary(environment) ->
+          "datafile not found for environment \"#{environment}\""
+
+        is_binary(target) ->
+          "datafile not found for target \"#{target}\""
+
+        true ->
+          "No datafile without an environment. When the project configures environments, add environment to the assertion."
+      end
+
+    [schema_error(message, "datafile", nil)]
+  end
+
+  defp schema_assertion(schema, assertion, datafile) do
+    cond do
+      not Map.has_key?(datafile["schemas"] || %{}, schema) ->
+        [
+          schema_error(
+            ~s(Target "#{assertion["target"] || "undefined"}" does not deliver schema "#{schema}". Tag the schema for it, or list it in its includeSchemas.),
+            schema,
+            nil
+          )
+        ]
+
+      not Code.ensure_loaded?(FeaturevisorSchemas) ->
+        [
+          schema_error(
+            "Schema specs need featurevisor_schemas. Build the CLI from its project, with mix escript.build there.",
+            "featurevisor_schemas",
+            nil
+          )
+        ]
+
+      true ->
+        issues = validate_schema(schema, assertion, datafile)
+        valid = issues == []
+
+        validity_errors =
+          case assertion["expectedToBeValid"] do
+            expected when is_boolean(expected) and expected != valid ->
+              message =
+                if valid do
+                  "Expected the value to be invalid, and it is valid."
+                else
+                  count = if length(issues) == 1, do: "an issue", else: "#{length(issues)} issues"
+                  lines = Enum.map_join(issues, "\n", &("       " <> issue_json(&1)))
+                  "Expected the value to be valid, and it has #{count}:\n#{lines}"
+                end
+
+              [schema_error(message, expected, valid)]
+
+            _ ->
+              []
+          end
+
+        validity_errors ++ expected_issue_errors(assertion["expectedIssues"], issues)
+    end
+  end
+
+  defp expected_issue_errors(expected_issues, issues) when is_list(expected_issues) do
+    # Each expected issue pairs with one issue found, and every issue found must be expected.
+    {left, missing} =
+      Enum.reduce(expected_issues, {issues, []}, fn expected, {left, missing} ->
+        case Enum.find_index(left, &issue_matches?(expected, &1)) do
+          nil -> {left, missing ++ [expected]}
+          index -> {List.delete_at(left, index), missing}
+        end
+      end)
+
+    if missing == [] and left == [] do
+      []
+    else
+      lines =
+        Enum.map(missing, &("       missing: " <> Jason.encode!(&1))) ++
+          Enum.map(left, &("       unexpected: " <> issue_json(&1)))
+
+      [
+        schema_error(
+          "The issues differ from expectedIssues:\n" <> Enum.join(lines, "\n"),
+          expected_issues,
+          issues
+        )
+      ]
+    end
+  end
+
+  defp expected_issue_errors(_expected_issues, _issues), do: []
+
+  # The issues a value has, as a test result shows them, without the schema key every issue repeats.
+  defp validate_schema(schema, assertion, datafile) do
+    f =
+      Featurevisor.create_featurevisor(%{
+        datafile: datafile,
+        context: assertion["context"] || %{},
+        log_level: :fatal
+      })
+
+    try do
+      schemas = FeaturevisorSchemas.create(f)
+
+      case FeaturevisorSchemas.validate(schemas, schema, assertion["value"]) do
+        {:ok, _value} -> []
+        {:error, issues} -> Enum.map(issues, &describe_issue/1)
+      end
+    after
+      Featurevisor.close(f)
+    end
+  end
+
+  defp describe_issue(issue) do
+    described = %{"path" => issue.path, "code" => issue.code}
+
+    described =
+      if is_nil(issue.mutation),
+        do: described,
+        else: Map.put(described, "mutation", issue.mutation)
+
+    described |> Map.put("message", issue.message) |> Map.put("params", issue.params)
+  end
+
+  # Whether an issue has every field an expected issue gives, params by JSON equality.
+  defp issue_matches?(expected, actual) when is_map(expected) do
+    Enum.all?(["path", "code", "mutation", "message"], fn field ->
+      not Map.has_key?(expected, field) or expected[field] == actual[field]
+    end) and
+      Enum.all?(expected["params"] || %{}, fn {name, value} ->
+        Map.has_key?(actual["params"], name) and actual["params"][name] == value
+      end)
+  end
+
+  defp issue_matches?(_expected, _actual), do: false
+
+  # An issue's JSON, with its fields in the order the JavaScript CLI writes them.
+  defp issue_json(issue) do
+    ["path", "code", "mutation", "message", "params"]
+    |> Enum.filter(&Map.has_key?(issue, &1))
+    |> Enum.map(&{&1, issue[&1]})
+    |> Jason.OrderedObject.new()
+    |> Jason.encode!()
+  end
+
+  defp schema_error(message, expected, actual),
+    do: %{"type" => "schema", "message" => message, "expected" => expected, "actual" => actual}
 
   defp missing_datafile_message(assertion) do
     environment = assertion["environment"] || "none"
