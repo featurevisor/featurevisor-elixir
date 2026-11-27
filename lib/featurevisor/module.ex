@@ -6,7 +6,10 @@ defmodule Featurevisor.Module do
   @type api :: %{
           get_revision: (-> String.t()),
           on_diagnostic: (function(), keyword() -> function()),
-          report_diagnostic: (Diagnostic.t() | map() -> :ok)
+          report_diagnostic: (Diagnostic.t() | map() -> :ok),
+          get_entry: (String.t(), String.t() -> term() | nil),
+          get_entry_keys: (String.t() -> [String.t()]),
+          match_conditions: (term(), map() | nil, map() | keyword() -> boolean())
         }
 
   @type t :: %__MODULE__{

@@ -40,6 +40,10 @@ The SDK supports concurrent evaluations, structured diagnostics, lifecycle modul
 - [Child instance](#child-instance)
 - [Close](#close)
 - [OpenFeature](#openfeature)
+- [Schemas](#schemas)
+  - [Handles](#handles)
+  - [Messages](#messages)
+  - [Checks in code](#checks-in-code)
 - [CLI usage](#cli-usage)
   - [Test](#test)
   - [Benchmark](#benchmark)
@@ -494,6 +498,8 @@ Module callbacks are `setup`, `before_evaluation`, `bucket_key`, `bucket_value`,
 
 Named duplicates are rejected with a `duplicate_module` diagnostic. A failed setup is removed, its diagnostic subscriptions are cleared, and its close callback is invoked.
 
+The API a module's `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry` returns an entry, or nil, and `get_entry_keys` lists a section's keys. Sections are stored by entry beside features, so a snapshot read copies none of them. `match_conditions` answers a package's own conditions with the instance's engine, segments and feature leaves included, and its `readers` answer leaves only the package knows, such as `input`, with `{:ok, value}`, or `:error` for no value. Feature and variable leaves reach modules as dependencies, whose `dependency_of` names the package's entry by `type` and `key`. `Featurevisor.has_module?/2` tells whether a module of a name is registered. This is how [schemas](#schemas) read their schemas.
+
 ## Child instance
 
 A child has isolated context, sticky state, and local listeners while sharing its parent's datafile, modules, and diagnostics.
@@ -589,6 +595,96 @@ The OpenFeature Elixir SDK does not currently expose provider tracking. Featurev
 An invalid initial datafile makes provider initialization return `{:error, :parse_error}`, independently of `log_level`. A valid update restores evaluation health. Initialize or register the provider again after a failed registration. Shutdown removes provider subscriptions and closes only an owned instance.
 
 See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeature/) for the shared key convention and providers for other languages.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/) a datafile carries, such as a sign up form's params, with the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript. They are a separate Hex package, with the same version as the SDK:
+
+```elixir
+def deps do
+  [
+    {:featurevisor, "~> 2.0"},
+    {:featurevisor_schemas, "~> 2.0"}
+  ]
+end
+```
+
+Create one Schemas instance per Featurevisor instance, and validate by a schema's key:
+
+```elixir
+schemas = FeaturevisorSchemas.create(f)
+
+case FeaturevisorSchemas.validate(schemas, "signUp", params) do
+  {:ok, params} ->
+    create_account(params)
+
+  {:error, issues} ->
+    conn |> put_status(422) |> json(FeaturevisorSchemas.flatten(issues))
+end
+```
+
+A value can be maps with string or atom keys, lists, primitives and structs. `validate!/4` returns the value or raises `FeaturevisorSchemas.ValidationError` with the issues. `flatten/1` groups the messages by field name, such as `displayName` or `items.0.name`, as `%{form_errors: [...], field_errors: %{...}}`. Each `FeaturevisorSchemas.Issue` has its `message`, `path`, `code`, `params` and `schema`, and encodes to JSON.
+
+Every call reads the current datafile, so a new datafile takes effect at the next validation. A `:context` given to a call, such as `context: %{"country" => "nl"}`, is merged over the instance's, for rules that change by segment. The instance and its handles are plain terms, safe to keep in application state and share between processes. Lengths count code points, as the other SDKs do, where `String.length/1` counts graphemes.
+
+### Handles
+
+`FeaturevisorSchemas.get(schemas, "signUp")` returns a schema's handle, and `FeaturevisorSchemas.Handle.at/2` a field's, such as `address.city` or `items[].name`. A handle describes what its rules imply for rendering a form:
+
+```elixir
+alias FeaturevisorSchemas.Handle
+
+sign_up = FeaturevisorSchemas.get(schemas, "signUp")
+
+Handle.field_keys(sign_up)                            # those the order annotation lists, then the rest
+Handle.constraints(Handle.at(sign_up, "displayName")) # required, min_length and max_length
+Handle.options(Handle.at(sign_up, "accountType"))     # personal and business, with their titles
+Handle.kind(Handle.at(sign_up, "accountType"))        # "select"
+```
+
+`FeaturevisorSchemas.Constraints.attributes/1` gives them as HTML attributes, such as `required` and `maxlength`, for a template. `Handle.with_input/3` returns the same handle for the values a form has so far, so its members describe the rules every matching mutation sets, such as a VAT number that becomes required for a business account. Without an `order` annotation, field keys come in key order, since maps keep none.
+
+### Messages
+
+Issues are worded by the form's messages, then the schema's, then the application's, then a default in English:
+
+```elixir
+schemas =
+  FeaturevisorSchemas.create(f,
+    messages: %{"required" => "{title} is required"},
+    translate: fn issue, _info -> Gettext.dgettext(MyApp.Gettext, "schemas", issue.code) end
+  )
+```
+
+A message can also be a function of the params and the `FeaturevisorSchemas.MessageInfo`. A translator returning nil keeps the chosen message. A form's messages by field go to `FeaturevisorSchemas.get(schemas, "signUp", messages: %{"password" => %{"minLength" => "Use {minLength} characters or more"}})`.
+
+### Checks in code
+
+Refinements check what rules cannot express, and option sources check a value against choices from the application. Both run after the rules, only where the rules found nothing:
+
+```elixir
+sign_up =
+  FeaturevisorSchemas.get(schemas, "signUp",
+    refine: [
+      %FeaturevisorSchemas.Refinement{
+        key: "usernameFree",
+        path: "username",
+        check: fn username, _info -> not Accounts.username_taken?(username) end
+      }
+    ],
+    option_sources: [
+      %FeaturevisorSchemas.OptionSource{
+        key: "cities",
+        path: "city",
+        lookup: fn slug, _info ->
+          with %City{name: name} <- Places.get_city(slug), do: {:ok, %{"title" => name}}, else: (_ -> :error)
+        end
+      }
+    ]
+  )
+```
+
+Checks run in order. A lookup that returns `:error` reports `enum`, and a check that returns `{:error, reason}`, raises or exits reports `refineError`. `Handle.search/3` on the field's handle returns the source's suggestions. `FeaturevisorSchemas.close/1` removes the module from the Featurevisor instance.
 
 ## CLI usage
 

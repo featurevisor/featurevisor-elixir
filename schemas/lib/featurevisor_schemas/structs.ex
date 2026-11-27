@@ -1,0 +1,193 @@
+defmodule FeaturevisorSchemas.Issue do
+  @moduledoc """
+  One problem with a value, with what an application needs to word it.
+
+  `path` holds keys and indexes, `code` names what went wrong, such as
+  `"required"` or `"minLength"`, and `params` hold what the message is filled
+  from. `mutation` names the mutation that set the rule, when one did.
+  """
+
+  @derive {Jason.Encoder, only: [:message, :path, :code, :params, :schema, :mutation]}
+  defstruct [:message, :code, :schema, :mutation, path: [], params: %{}]
+
+  @type t :: %__MODULE__{
+          message: String.t(),
+          path: [String.t() | non_neg_integer()],
+          code: String.t(),
+          params: map(),
+          schema: String.t(),
+          mutation: String.t() | nil
+        }
+
+  @doc "The path as a field name with dots, such as `items.0.name`."
+  @spec field(t()) :: String.t()
+  def field(%__MODULE__{path: path}), do: Enum.map_join(path, ".", &to_string/1)
+end
+
+defimpl String.Chars, for: FeaturevisorSchemas.Issue do
+  def to_string(%{path: [], message: message, code: code}), do: "#{message} (#{code})"
+
+  def to_string(issue),
+    do: "#{FeaturevisorSchemas.Issue.field(issue)}: #{issue.message} (#{issue.code})"
+end
+
+defmodule FeaturevisorSchemas.ValidationError do
+  @moduledoc "Raised by `FeaturevisorSchemas.validate!/4` when a value fails, with the issues found."
+  defexception [:schema, issues: []]
+
+  @impl true
+  def message(%{schema: schema, issues: issues}) do
+    count = if length(issues) == 1, do: "1 issue", else: "#{length(issues)} issues"
+
+    case issues do
+      [first | _] -> "#{schema}: #{count}. #{first.message}"
+      [] -> "#{schema}: #{count}."
+    end
+  end
+end
+
+defmodule FeaturevisorSchemas.Constraints do
+  @moduledoc "The HTML validation attributes a field's rules imply, nil where the rules set none."
+  @derive Jason.Encoder
+  defstruct required: false,
+            min_length: nil,
+            max_length: nil,
+            min: nil,
+            max: nil,
+            step: nil,
+            multiple: false
+
+  @type t :: %__MODULE__{
+          required: boolean(),
+          min_length: non_neg_integer() | nil,
+          max_length: non_neg_integer() | nil,
+          min: number() | nil,
+          max: number() | nil,
+          step: pos_integer() | nil,
+          multiple: boolean()
+        }
+
+  @doc "The constraints as HTML attributes, only those set, such as `required` and `maxlength`."
+  @spec attributes(t()) :: map()
+  def attributes(%__MODULE__{} = constraints) do
+    %{
+      required: constraints.required || nil,
+      minlength: constraints.min_length,
+      maxlength: constraints.max_length,
+      min: constraints.min,
+      max: constraints.max,
+      step: constraints.step,
+      multiple: constraints.multiple || nil
+    }
+    |> Map.reject(fn {_name, value} -> is_nil(value) end)
+  end
+end
+
+defmodule FeaturevisorSchemas.Option do
+  @moduledoc """
+  A choice a field allows: its value, its title when the schema or a source
+  gives one, and every field said about it, the value included.
+  """
+  defstruct [:value, :title, fields: %{}]
+
+  @type t :: %__MODULE__{value: term(), title: String.t() | nil, fields: map()}
+
+  @doc false
+  def build(value, entry) do
+    fields =
+      Map.put(
+        if(is_map(entry), do: Map.new(entry, fn {k, v} -> {to_string(k), v} end), else: %{}),
+        "value",
+        value
+      )
+
+    %__MODULE__{
+      value: value,
+      title: if(is_binary(fields["title"]), do: fields["title"]),
+      fields: fields
+    }
+  end
+end
+
+defimpl Jason.Encoder, for: FeaturevisorSchemas.Option do
+  def encode(option, options), do: Jason.Encode.map(option.fields, options)
+end
+
+defmodule FeaturevisorSchemas.MessageInfo do
+  @moduledoc "What a message function and a translator get besides the issue: the context validation uses."
+  defstruct context: %{}
+  @type t :: %__MODULE__{context: map()}
+end
+
+defmodule FeaturevisorSchemas.CheckInfo do
+  @moduledoc "What a check in code gets besides the value at its path: the whole input and the context."
+  defstruct [:input, context: %{}]
+  @type t :: %__MODULE__{input: term(), context: map()}
+
+  @doc "The value at a path in the input, such as `password` or `items.0.name`, or nil."
+  @spec read(t(), String.t()) :: term()
+  def read(%__MODULE__{input: input}, path) do
+    path
+    |> FeaturevisorSchemas.Paths.parse()
+    |> Enum.reduce_while(input, fn
+      {:key, key}, current when is_map(current) -> {:cont, Map.get(current, key)}
+      {:index, index}, current when is_list(current) -> {:cont, Enum.at(current, index)}
+      _step, _current -> {:halt, nil}
+    end)
+  end
+end
+
+defmodule FeaturevisorSchemas.Refinement do
+  @moduledoc """
+  A check in code that rules cannot express, such as whether a username is
+  taken. `check` gets the value at `path` and a `FeaturevisorSchemas.CheckInfo`,
+  and returns true when the value passes, false when it does not, or
+  `{:error, reason}` when it cannot tell. It runs after the rules, and only
+  where they found no issue at or inside its path, nor in a field it `reads`.
+  A check that errors, raises or exits reports `refineError`.
+
+      %FeaturevisorSchemas.Refinement{
+        key: "passwordsMatch",
+        path: "confirm",
+        reads: ["password"],
+        message: "Passwords must match",
+        check: fn value, info -> value == FeaturevisorSchemas.CheckInfo.read(info, "password") end
+      }
+  """
+  @enforce_keys [:key, :check]
+  defstruct [:key, :check, :message, path: "", reads: []]
+
+  @type t :: %__MODULE__{
+          key: String.t(),
+          check: (term(), FeaturevisorSchemas.CheckInfo.t() -> boolean() | {:error, term()}),
+          path: String.t(),
+          reads: [String.t()],
+          message: String.t() | nil
+        }
+end
+
+defmodule FeaturevisorSchemas.OptionSource do
+  @moduledoc """
+  Choices for a field that come from the application, such as cities from a
+  service. `search` gets a query and returns `{:ok, choices}`, each a value or
+  a map with a `"value"`. `lookup` gets a value and returns `{:ok, fields}` for
+  the choice it finds, `:error` for none, which reports `enum`, or
+  `{:error, reason}` when it cannot tell, which reports `refineError`.
+  """
+  @enforce_keys [:key, :path]
+  defstruct [:key, :path, :search, :lookup, :message, reads: []]
+
+  @type t :: %__MODULE__{
+          key: String.t(),
+          path: String.t(),
+          search:
+            (String.t(), FeaturevisorSchemas.CheckInfo.t() -> {:ok, list()} | {:error, term()})
+            | nil,
+          lookup:
+            (term(), FeaturevisorSchemas.CheckInfo.t() ->
+               {:ok, map()} | :error | {:error, term()})
+            | nil,
+          reads: [String.t()],
+          message: String.t() | nil
+        }
+end

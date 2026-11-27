@@ -221,6 +221,8 @@ defmodule Featurevisor.SDKStatefulTest do
     details
     |> Enum.map(fn {key, value} -> {to_string(key), value} end)
     |> Map.new()
+    # Changed sections are pinned by the sections conformance fixture.
+    |> Map.delete("sections")
     |> normalize_keyset("features")
     |> normalize_keyset("variables")
   end

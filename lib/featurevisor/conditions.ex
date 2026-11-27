@@ -356,6 +356,9 @@ defmodule Featurevisor.Conditions do
     end
   end
 
+  @doc false
+  def portable_date(value), do: date_time(value)
+
   defp date_time(%DateTime{} = value), do: bounded_date(value)
   defp date_time(value) when is_binary(value), do: iso_date(value)
   defp date_time(_), do: :error

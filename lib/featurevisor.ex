@@ -1500,8 +1500,128 @@ defmodule Featurevisor do
 
         value = value |> Map.put(:module, module.name) |> Map.put_new(:details, %{})
         report(instance, value, module.id)
+      end,
+      # An entry of a datafile section, such as ("schemas", "signUp"), or nil.
+      get_entry: fn section, key -> section_entry(instance, section, key) end,
+      # The keys of a section's entries, sorted, or none for a missing section.
+      get_entry_keys: fn section -> section_entry_keys(instance, section) end,
+      # Answers a package's conditions with this instance's engine. Readers answer
+      # leaves only the package knows, such as input, with {:ok, value}, or :error for no value.
+      match_conditions: fn conditions, context, options ->
+        match_package_conditions(instance, conditions, context, options, module)
       end
     }
+  end
+
+  defp section(snap, name) do
+    case snap.datafile[name] do
+      %Featurevisor.EntityCollection{kind: {:section, _}} = entries -> entries
+      _ -> nil
+    end
+  end
+
+  defp section_entry(instance, name, key) do
+    Server.with_snapshot(instance.table, fn snap ->
+      with %Featurevisor.EntityCollection{} = entries <- section(snap, name),
+           {:ok, value} <- Access.fetch(entries, key) do
+        value
+      else
+        _ -> nil
+      end
+    end)
+  end
+
+  defp section_entry_keys(instance, name) do
+    Server.with_snapshot(instance.table, fn snap ->
+      case section(snap, name) do
+        nil -> []
+        entries -> entries |> Featurevisor.EntityCollection.keys() |> Enum.sort()
+      end
+    end)
+  end
+
+  # Answers a package's conditions in one dependency session whose root is the package's entry.
+  defp match_package_conditions(instance, conditions, context, options, module) do
+    options = normalize_options(options || %{})
+    type = to_string(options[:type] || module.name || "package")
+    key = options[:key]
+
+    Server.with_snapshot(instance.table, fn snap ->
+      instance
+      |> evaluation_sources(%{})
+      |> with_request_session(fn sources ->
+        Server.seed_request_cache(instance.table, snap)
+        context = Map.merge(snap.context, context || %{})
+        dependencies = global_dependencies(instance, snap, context, sources)
+
+        EvaluationSession.run(sources.__session, %{type: type, entry_key: key}, false, fn _ ->
+          Featurevisor.PackageConditions.match(conditions, dependencies, options[:readers] || %{})
+        end)
+      end)
+    end)
+  rescue
+    error -> package_conditions_failed(instance, module, type_of(options, module), options, error)
+  catch
+    kind, reason ->
+      error = Exception.normalize(kind, reason, __STACKTRACE__)
+      package_conditions_failed(instance, module, type_of(options, module), options, error)
+  end
+
+  defp type_of(options, module),
+    do: to_string(normalize_options(options || %{})[:type] || module.name || "package")
+
+  defp package_conditions_failed(instance, module, type, options, error) do
+    key = normalize_options(options || %{})[:key]
+
+    report(
+      instance,
+      %{
+        level: :error,
+        code: "evaluation_error",
+        message: "matchConditions failed",
+        module: module.name,
+        originalError: error,
+        details: if(key, do: %{type: type, key: key}, else: %{type: type})
+      },
+      module.id
+    )
+
+    false
+  end
+
+  @doc """
+  Whether a module with the supplied name is registered, as a package that
+  registers under its own name checks before adding a second.
+  """
+  @spec has_module?(t(), String.t()) :: boolean()
+  def has_module?(instance, name),
+    do: open?(instance) and Enum.any?(snapshot(instance).modules, &(&1.name == name))
+
+  @doc """
+  Applies variable mutation operations to a value, as datafile overrides do,
+  for packages that change their entries by the same notation. Raises
+  `ArgumentError` for an operation the interpreter refuses.
+  """
+  @spec apply_variable_operations(term(), [map()]) :: term()
+  def apply_variable_operations(value, operations), do: Mutations.apply(value, operations)
+
+  @doc "Whether a value is a version the semver operators accept."
+  @spec valid_version?(term()) :: boolean()
+  def valid_version?(value) when is_binary(value),
+    do: is_integer(Featurevisor.Semver.compare(value, value))
+
+  def valid_version?(_value), do: false
+
+  @doc """
+  Milliseconds since the epoch of a portable timestamp, as `before` and `after`
+  read one, such as `2026-01-31T09:00:00Z`, or nil for a value that is not one.
+  """
+  @spec portable_timestamp(term()) :: integer() | nil
+  def portable_timestamp(value) do
+    case Conditions.portable_date(value) do
+      {:ok, date} -> DateTime.to_unix(date, :millisecond)
+      :error -> nil
+    end
   end
 
   defp remove_module_by_id(instance, id) do
