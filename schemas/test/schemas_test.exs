@@ -37,6 +37,89 @@ defmodule FeaturevisorSchemas.SchemasTest do
     defstruct [:username, :password]
   end
 
+  test "gives the context a module adds to mutations, issue entries and views, as it gives it to flags" do
+    parent = self()
+    dutch = [%{"attribute" => "country", "operator" => "equals", "value" => "nl"}]
+
+    sign_up = %{
+      "hash" => "s1",
+      "type" => "object",
+      "properties" => %{"taxId" => %{"type" => "string"}, "name" => %{"type" => "string"}},
+      "mutations" => [
+        %{
+          "key" => "dutch",
+          "conditions" => dutch,
+          "operations" => [%{"op" => "appendUnique", "path" => ["required"], "value" => "taxId"}]
+        }
+      ],
+      "issues" => [
+        %{
+          "key" => "noAda",
+          "conditions" => [
+            "dutch",
+            %{"input" => "name", "operator" => "equals", "value" => "Ada"}
+          ],
+          "path" => "name",
+          "message" => "Pick another name"
+        }
+      ]
+    }
+
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: %{
+          "schemaVersion" => "4",
+          "revision" => "1",
+          "features" => %{},
+          "variables" => %{},
+          "segments" => %{"dutch" => %{"conditions" => dutch}},
+          "schemas" => %{"signUp" => sign_up}
+        },
+        log_level: :fatal,
+        modules: [
+          %Featurevisor.Module{
+            name: "geo",
+            before_evaluation: fn options ->
+              send(parent, {:evaluated, options[:type], options[:key]})
+              Map.update!(options, :context, &Map.put(&1, "country", "nl"))
+            end
+          }
+        ]
+      )
+
+    s = FeaturevisorSchemas.create(f)
+
+    codes = fn
+      {:error, issues} -> Enum.map(issues, &{&1.code, Enum.join(&1.path, ".")})
+      {:ok, _} -> []
+    end
+
+    assert codes.(FeaturevisorSchemas.validate(s, "signUp", %{"name" => "Ada"})) == [
+             {"required", "taxId"}
+           ]
+
+    assert codes.(FeaturevisorSchemas.validate(s, "signUp", %{"name" => "Ada", "taxId" => "x"})) ==
+             [{"refine", "name"}]
+
+    handle =
+      s |> FeaturevisorSchemas.get("signUp") |> Handle.with_input(%{}) |> Handle.at("taxId")
+
+    assert Handle.constraints(handle).required
+    # One evaluation per validation and per view, each the schema's own.
+    seen = collect_evaluations([])
+    assert seen != []
+    assert Enum.uniq(seen) == [{"schema", "signUp"}]
+    Featurevisor.close(f)
+  end
+
+  defp collect_evaluations(seen) do
+    receive do
+      {:evaluated, type, key} -> collect_evaluations([{type, key} | seen])
+    after
+      0 -> seen
+    end
+  end
+
   defp datafile(revision, schemas),
     do: %{
       "schemaVersion" => "4",

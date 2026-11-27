@@ -1,5 +1,5 @@
 defmodule Featurevisor.PackageConditionsConformanceTest do
-  # Runs conformance/sdk-package-conditions.json: match_conditions with readers, as packages call it.
+  # Runs conformance/sdk-package-conditions.json: conditions in a package evaluation, as packages answer them.
   use ExUnit.Case, async: true
 
   @fixture "conformance/sdk-package-conditions.json" |> File.read!() |> Jason.decode!()
@@ -21,6 +21,20 @@ defmodule Featurevisor.PackageConditionsConformanceTest do
           log_level: :fatal
         )
 
+      case test_case["module"] do
+        %{"context" => added} ->
+          # A module whose before_evaluation merges this context over every evaluation's.
+          Featurevisor.add_module(f, %Featurevisor.Module{
+            name: "context",
+            before_evaluation: fn options ->
+              Map.update!(options, :context, &Map.merge(&1, added))
+            end
+          })
+
+        nil ->
+          :ok
+      end
+
       Featurevisor.add_module(f, %Featurevisor.Module{
         name: "package",
         setup: fn api -> send(parent, {:api, api}) end
@@ -28,22 +42,27 @@ defmodule Featurevisor.PackageConditionsConformanceTest do
 
       assert_receive {:api, api}
 
-      options =
+      readers =
         case Map.fetch(test_case, "input") do
           # An absent key reads as nothing, which differs from null.
-          {:ok, input} -> %{readers: %{"input" => fn path -> Map.fetch(input, path) end}}
+          {:ok, input} -> %{"input" => fn path -> Map.fetch(input, path) end}
           :error -> %{}
         end
 
-      # Twice, so a cached answer is the answer.
+      request = %{type: "schema", key: "subject", context: test_case["context"] || %{}}
+
+      # Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
       for _ <- 1..2 do
-        assert api.match_conditions.(
-                 test_case["conditions"],
-                 test_case["context"] || %{},
-                 options
-               ) ==
-                 test_case["expected"],
-               test_case["name"]
+        matched =
+          api.evaluate.(request, fn scope ->
+            Featurevisor.PackageEvaluationScope.match_conditions(
+              scope,
+              test_case["conditions"],
+              readers
+            )
+          end)
+
+        assert matched == test_case["expected"], test_case["name"]
       end
 
       Featurevisor.close(f)

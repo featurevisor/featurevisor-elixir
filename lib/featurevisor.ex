@@ -1509,8 +1509,110 @@ defmodule Featurevisor do
       # leaves only the package knows, such as input, with {:ok, value}, or :error for no value.
       match_conditions: fn conditions, context, options ->
         match_package_conditions(instance, conditions, context, options, module)
-      end
+      end,
+      # Evaluates a package's own entry as a getter evaluates a feature: every
+      # module's before_evaluation runs first, with type and key naming the entry,
+      # and the callback answers conditions with the context the modules leave, in
+      # one dependency session. The callback's result is returned.
+      evaluate: fn request, callback -> evaluate_package(instance, request, callback, module) end
     }
+  end
+
+  # A package's own entry, evaluated with the module phases a getter runs before evaluating.
+  defp evaluate_package(instance, request, callback, module) do
+    request = normalize_options(request || %{})
+    type = to_string(request[:type] || "package")
+    key = request[:key]
+
+    Server.with_snapshot(instance.table, fn snap ->
+      instance
+      |> evaluation_sources(%{})
+      |> with_request_session(fn sources ->
+        Server.seed_request_cache(instance.table, snap)
+        context = Map.merge(snap.context, request[:context] || %{})
+        dependencies = global_dependencies(instance, snap, context, sources)
+
+        # One session for every condition the package answers in this evaluation.
+        EvaluationSession.run(sources.__session, %{type: type, entry_key: key}, false, fn _ ->
+          evaluated = package_before_modules(instance, snap, dependencies, type, key, module)
+
+          callback.(%Featurevisor.PackageEvaluationScope{
+            context: evaluated.context,
+            match: fn conditions, readers ->
+              match_in_evaluation(instance, conditions, evaluated, readers, type, key, module)
+            end
+          })
+        end)
+      end)
+    end)
+  end
+
+  # Every module's before_evaluation in registration order, as a getter runs them,
+  # with options naming the package's entry. A module that raises reports
+  # evaluation_error, and the evaluation goes on with the options before the modules.
+  defp package_before_modules(_instance, %{modules: []}, dependencies, _type, _key, _module),
+    do: dependencies
+
+  defp package_before_modules(instance, snap, dependencies, type, key, module) do
+    public = %{
+      type: type,
+      key: key,
+      context: dependencies.context,
+      datafile: Server.materialize_datafile(snap.datafile),
+      modules: snap.modules,
+      sticky_features: StickyStore.materialize(dependencies.sticky_features),
+      sticky_variables: StickyStore.materialize(dependencies.sticky_variables)
+    }
+
+    result =
+      Enum.reduce(snap.modules, public, fn current_module, current ->
+        if current_module.before_evaluation,
+          do: current_module.before_evaluation.(current),
+          else: current
+      end)
+
+    dependencies
+    |> Map.put(:context, result[:context] || dependencies.context)
+    |> replace_sticky(:sticky_features, :sticky_features_token, result, public)
+    |> replace_sticky(:sticky_variables, :sticky_variables_token, result, public)
+  rescue
+    error ->
+      package_evaluation_failed(instance, module, type, key, "beforeEvaluation failed", error)
+      dependencies
+  end
+
+  defp replace_sticky(dependencies, field, token, result, public) do
+    if result[field] != public[field],
+      do: dependencies |> Map.put(field, result[field]) |> Map.put(token, make_ref()),
+      else: dependencies
+  end
+
+  defp match_in_evaluation(instance, conditions, evaluated, readers, type, key, module) do
+    Featurevisor.PackageConditions.match(conditions, evaluated, readers || %{})
+  rescue
+    error ->
+      package_evaluation_failed(instance, module, type, key, "matchConditions failed", error)
+      false
+  catch
+    kind, reason ->
+      error = Exception.normalize(kind, reason, __STACKTRACE__)
+      package_evaluation_failed(instance, module, type, key, "matchConditions failed", error)
+      false
+  end
+
+  defp package_evaluation_failed(instance, module, type, key, message, error) do
+    report(
+      instance,
+      %{
+        level: :error,
+        code: "evaluation_error",
+        message: message,
+        originalError: error,
+        details: Map.reject(%{type: type, key: key}, fn {_name, value} -> is_nil(value) end),
+        module: module.name
+      },
+      module.id
+    )
   end
 
   defp section(snap, name) do

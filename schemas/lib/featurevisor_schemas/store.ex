@@ -56,13 +56,18 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
-  def match?(store, conditions, context, reader, schema) do
-    # Conditions read through the SDK, so a segment means in a schema what it means in a flag.
-    store.api.match_conditions.(conditions, context, %{
-      type: "schema",
-      key: schema,
-      readers: %{"input" => reader}
-    })
+  # Runs fun in the schema's package evaluation, so modules see it as they see a getter,
+  # and its conditions read the context they leave. Conditions read through the SDK, so a
+  # segment means in a schema what it means in a flag. fun gets the context and a matcher
+  # of conditions and an input reader.
+  def evaluate(store, schema, context, fun) do
+    store.api.evaluate.(%{type: "schema", key: schema, context: context || %{}}, fn scope ->
+      fun.(scope.context, fn conditions, reader ->
+        Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, %{
+          "input" => reader
+        })
+      end)
+    end)
   end
 
   defp once?(store, id) do

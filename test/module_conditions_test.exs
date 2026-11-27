@@ -179,6 +179,47 @@ defmodule Featurevisor.ModuleConditionsTest do
     refute_received {:seen, _, _}
   end
 
+  test "evaluates the entry with the modules a getter runs, and answers in one session" do
+    parent = self()
+
+    geo = %Featurevisor.Module{
+      name: "geo",
+      before_evaluation: fn options ->
+        if options[:key],
+          do: send(parent, {:before, options.type, options.key, options.context["country"]})
+
+        # A module that adds context, as one reading a request's country would.
+        Map.update!(options, :context, &Map.put(&1, "country", "nl"))
+      end,
+      after_evaluation: fn evaluation, options ->
+        send(parent, {:after, evaluation.feature_key, options[:dependency_of]})
+        evaluation
+      end
+    }
+
+    api = setup_api([geo])
+    request = %{type: "schema", key: "signUp", context: %{"country" => "de"}}
+
+    result =
+      api.evaluate.(request, fn scope ->
+        match = &Featurevisor.PackageEvaluationScope.match_conditions(scope, &1)
+
+        %{
+          country: scope.context["country"],
+          dutch: match.("dutch"),
+          paid: match.([%{"feature" => "paid"}]),
+          paying_dutch: match.("payingDutch")
+        }
+      end)
+
+    assert result == %{country: "nl", dutch: true, paid: true, paying_dutch: true}
+    assert_received {:before, "schema", "signUp", "de"}
+    refute_received {:before, _, _, _}
+    # The feature is read once in the evaluation's session, for the entry.
+    assert_received {:after, "paid", %{type: "schema", key: "signUp"}}
+    refute_received {:after, _, _}
+  end
+
   test "reports evaluation_error for a condition that cannot be answered" do
     api = setup_api()
     broken = %{readers: %{"input" => fn _path -> raise "broken reader" end}}

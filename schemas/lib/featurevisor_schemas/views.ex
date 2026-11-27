@@ -5,15 +5,12 @@ defmodule FeaturevisorSchemas.Views do
 
   alias FeaturevisorSchemas.{Engine, Store, Values}
 
-  # Applies a node's mutations whose conditions match the value at it and the context.
-  def adjuster(store, context, schema) do
+  # Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
+  def adjuster(match) do
     fn node, value ->
       if Engine.mutations?(node) do
         try do
-          Engine.mutated_rules(
-            node,
-            Engine.matching_mutations(node, value, context, store, schema)
-          )
+          Engine.mutated_rules(node, Engine.matching_mutations(node, value, match))
         rescue
           _ -> node
         end

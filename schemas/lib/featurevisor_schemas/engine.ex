@@ -16,12 +16,15 @@ defmodule FeaturevisorSchemas.Engine do
   # itself without reading deeper into the value gets this far, so the walk fails closed there.
   @max_reference_depth 128
 
-  def new_run(schema, sources, translate, store),
+  # match answers conditions in the schema's package evaluation, with the context its
+  # modules leave: fn conditions, input_reader -> boolean.
+  def new_run(schema, sources, translate, store, match),
     do: %{
       schema: schema,
       sources: sources,
       translate: translate,
       store: store,
+      match: match,
       issues: [],
       trial: false,
       failed: false,
@@ -576,14 +579,14 @@ defmodule FeaturevisorSchemas.Engine do
   def mutations?(node), do: match?([_ | _], Values.list(node, "mutations"))
 
   # Which of a node's mutations match the value at it, as a list of indexes.
-  def matching_mutations(node, value, context, store, schema) do
+  def matching_mutations(node, value, match) do
     # input reads the value at this node, so a mutation in address reads the address's own fields.
     reader = input_reader(value)
 
     node["mutations"]
     |> Enum.with_index()
     |> Enum.filter(fn {mutation, _index} ->
-      Store.match?(store, Values.child(mutation, "conditions"), context, reader, schema)
+      match.(Values.child(mutation, "conditions"), reader)
     end)
     |> Enum.map(fn {_mutation, index} -> index end)
   end
@@ -609,7 +612,7 @@ defmodule FeaturevisorSchemas.Engine do
   # against the node with every mutation whose conditions match applied, in
   # order. An issue whose rule a matching mutation set or changed names the last such mutation.
   defp validate_mutations(node, value, run, at) do
-    matched = matching_mutations(node, value, run.sources.info.context, run.store, run.schema)
+    matched = matching_mutations(node, value, run.match)
 
     case safely_mutate(node, matched) do
       {:error, error} ->
@@ -678,14 +681,7 @@ defmodule FeaturevisorSchemas.Engine do
       reader = input_reader(value)
 
       Enum.reduce(node["issues"], run, fn entry, run ->
-        if is_map(entry) and
-             Store.match?(
-               run.store,
-               entry["conditions"],
-               run.sources.info.context,
-               reader,
-               run.schema
-             ) do
+        if is_map(entry) and run.match.(entry["conditions"], reader) do
           report_issue_entry(node, entry, run, at)
         else
           run

@@ -63,8 +63,8 @@ defmodule FeaturevisorSchemas.Handle do
   def validate(%__MODULE__{} = handle, value, options \\ []) do
     context = context_option(options)
     input = Values.plain(value)
-    run = new_run(handle, context)
-    {run, located} = apply_rules(handle, input, run)
+    # The rules run in the schema's evaluation, and checks in code after it.
+    {run, located} = evaluated(handle, context, &apply_rules(handle, input, &1))
     checks = if located, do: checks(handle), else: []
 
     issues =
@@ -92,7 +92,7 @@ defmodule FeaturevisorSchemas.Handle do
   @spec validate_rules(t(), term(), keyword()) :: {:ok, term()} | {:error, [Issue.t()]}
   def validate_rules(%__MODULE__{} = handle, value, options \\ []) do
     {run, _located} =
-      apply_rules(handle, Values.plain(value), new_run(handle, context_option(options)))
+      evaluated(handle, context_option(options), &apply_rules(handle, Values.plain(value), &1))
 
     if run.issues == [], do: {:ok, value}, else: {:error, Enum.reverse(run.issues)}
   end
@@ -281,19 +281,30 @@ defmodule FeaturevisorSchemas.Handle do
 
   defp context_option(options), do: options |> Map.new() |> Map.get(:context, %{})
 
-  defp new_run(handle, given) do
+  # Runs fun with a run in the schema's package evaluation, so modules see it and its
+  # conditions read the context they leave. A view's context comes first, with one given
+  # to the call merged over it.
+  defp evaluated(handle, given, fun) do
     store = store(handle)
-    # A view's context, with one given to the call merged over it.
     merged = if handle.view, do: Map.merge(handle.view.context, given), else: given
-    info = %MessageInfo{context: Featurevisor.get_context(store.instance, merged)}
 
-    sources = %{
-      form: handle.form,
-      app: FeaturevisorSchemas.app_messages(handle.schemas),
-      info: info
-    }
+    Store.evaluate(store, handle.key, merged, fn context, match ->
+      sources = %{
+        form: handle.form,
+        app: FeaturevisorSchemas.app_messages(handle.schemas),
+        info: %MessageInfo{context: context}
+      }
 
-    Engine.new_run(handle.key, sources, FeaturevisorSchemas.translator(handle.schemas), store)
+      fun.(
+        Engine.new_run(
+          handle.key,
+          sources,
+          FeaturevisorSchemas.translator(handle.schemas),
+          store,
+          match
+        )
+      )
+    end)
   end
 
   defp check_info(handle, options) do
@@ -301,7 +312,7 @@ defmodule FeaturevisorSchemas.Handle do
 
     %CheckInfo{
       input: input,
-      context: new_run(handle, context_option(options)).sources.info.context
+      context: evaluated(handle, context_option(options), & &1.sources.info.context)
     }
   end
 
@@ -330,7 +341,7 @@ defmodule FeaturevisorSchemas.Handle do
         walk = %{
           value: Views.place(view.values, Enum.drop(handle.steps, view.start), value),
           start: view.start,
-          adjust: Views.adjuster(store, run.sources.info.context, handle.key)
+          adjust: Views.adjuster(run.match)
         }
 
         case Store.locate(store, root, handle.steps, [], [], walk) do
@@ -485,9 +496,17 @@ defmodule FeaturevisorSchemas.Handle do
         []
 
       root ->
-        run = %{new_run(handle, given) | translate: nil}
-        run = Engine.validate_node(root, input, run, Engine.position([], Messages.lookup()))
-        Enum.reverse(run.issues)
+        evaluated(handle, given, fn run ->
+          run =
+            Engine.validate_node(
+              root,
+              input,
+              %{run | translate: nil},
+              Engine.position([], Messages.lookup())
+            )
+
+          Enum.reverse(run.issues)
+        end)
     end
   end
 
@@ -538,19 +557,16 @@ defmodule FeaturevisorSchemas.Handle do
         end
 
       root ->
-        adjust =
-          Views.adjuster(
-            store,
-            Featurevisor.get_context(store.instance, view.context),
-            handle.key
-          )
+        # A view's mutations match in the schema's evaluation, with the view's context.
+        Store.evaluate(store, handle.key, view.context, fn _context, match ->
+          adjust = Views.adjuster(match)
+          walk = %{value: view.values, start: view.start, adjust: adjust}
 
-        walk = %{value: view.values, start: view.start, adjust: adjust}
-
-        case Store.locate(store, root, handle.steps, [], [], walk) do
-          nil -> nil
-          field -> {Views.resolve_tree(field.node, field.value, adjust, store), field.required}
-        end
+          case Store.locate(store, root, handle.steps, [], [], walk) do
+            nil -> nil
+            field -> {Views.resolve_tree(field.node, field.value, adjust, store), field.required}
+          end
+        end)
     end
   end
 

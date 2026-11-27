@@ -9,7 +9,8 @@ defmodule Featurevisor.Module do
           report_diagnostic: (Diagnostic.t() | map() -> :ok),
           get_entry: (String.t(), String.t() -> term() | nil),
           get_entry_keys: (String.t() -> [String.t()]),
-          match_conditions: (term(), map() | nil, map() | keyword() -> boolean())
+          match_conditions: (term(), map() | nil, map() | keyword() -> boolean()),
+          evaluate: (map(), (Featurevisor.PackageEvaluationScope.t() -> term()) -> term())
         }
 
   @type t :: %__MODULE__{
