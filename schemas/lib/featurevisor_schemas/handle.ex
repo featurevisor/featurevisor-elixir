@@ -88,19 +88,6 @@ defmodule FeaturevisorSchemas.Handle do
   @spec valid?(t(), term(), keyword()) :: boolean()
   def valid?(handle, value, options \\ []), do: match?({:ok, _}, validate(handle, value, options))
 
-  @doc "The schema's own rules, without checks in code."
-  @spec validate_rules(t(), term(), keyword()) :: {:ok, term()} | {:error, [Issue.t()]}
-  def validate_rules(%__MODULE__{} = handle, value, options \\ []) do
-    {run, _located} =
-      evaluated(handle, context_option(options), &apply_rules(handle, Values.plain(value), &1))
-
-    if run.issues == [], do: {:ok, value}, else: {:error, Enum.reverse(run.issues)}
-  end
-
-  @doc "Whether the handle has checks in code."
-  @spec checks?(t()) :: boolean()
-  def checks?(handle), do: checks(handle) != []
-
   @doc "The handle for a field at a path, such as `address.city`, `items[].name` or `labels.*`."
   @spec at(t(), String.t()) :: t()
   def at(%__MODULE__{} = handle, path),
@@ -113,13 +100,10 @@ defmodule FeaturevisorSchemas.Handle do
         handle.view
       )
 
-  @doc """
-  The handle for one of an object's fields by its key, the same handle `at/2`
-  gives when the key reads as itself, and its own for a key such as `a.b`,
-  `*` or `2024`, which a path would read otherwise.
-  """
-  @spec child(t(), String.t()) :: t()
-  def child(handle, key) do
+  # The handle for one of an object's fields by its key, the same handle `at/2`
+  # gives when the key reads as itself, and its own for a key such as `a.b`,
+  # `*` or `2024`, which a path would read otherwise.
+  defp child(handle, key) do
     if Regex.match?(~r/\A[^.\[\]*\d][^.\[\]]*\z/, key),
       do: at(handle, key),
       else:
@@ -161,9 +145,8 @@ defmodule FeaturevisorSchemas.Handle do
   def annotations(handle),
     do: derive(handle, %{}, fn node, _ -> Derived.annotations(node, store(handle)) end)
 
-  @doc "The keys of an object's fields: those its `order` annotation lists, then the rest in key order."
-  @spec field_keys(t()) :: [String.t()]
-  def field_keys(handle),
+  # The keys of an object's fields: those its `order` annotation lists, then the rest in key order.
+  defp field_keys(handle),
     do: derive(handle, [], fn node, _ -> Derived.field_keys(node, store(handle)) end)
 
   @doc "An object's fields' handles, in its order, or none for any other value."

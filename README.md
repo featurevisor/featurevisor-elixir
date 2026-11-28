@@ -717,19 +717,19 @@ sign_up = FeaturevisorSchemas.get(s, "signUp")
 
 A handle reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Function                                            | What it gives                                                        |
-| --------------------------------------------------- | -------------------------------------------------------------------- |
-| `validate`, `valid?`, `validate!`                   | As on `FeaturevisorSchemas`, without the key                         |
-| `at(handle, path)`                                  | The handle of one field, such as `at(sign_up, "displayName")`        |
-| `fields`, `field_keys`                              | An object's fields' handles and names, in [order](#read-annotations) |
-| `constraints`, `field_constraints`                  | HTML validation attributes, [below](#read-constraints-and-choices)   |
-| `options`, `field_options`, `option(handle, value)` | Its choices, and one of them by value                                |
-| `kind`                                              | What its rules make the field, such as `"select"`                    |
-| `annotations`                                       | Its [annotations](#read-annotations)                                 |
-| `with_input(handle, input, context: context)`       | The same handle with an [input](#follow-the-values-typed-so-far)     |
-| `reads`                                             | The fields its rules' conditions read                                |
-| `subscribe(handle, listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema |
-| `key`, `path`, `name`                               | The schema's key, and the field's path and own name                  |
+| Function                                            | What it gives                                                                    |
+| --------------------------------------------------- | -------------------------------------------------------------------------------- |
+| `validate`, `valid?`, `validate!`                   | As on `FeaturevisorSchemas`, without the key                                     |
+| `at(handle, path)`                                  | The handle of one field, such as `at(sign_up, "displayName")`                    |
+| `fields`                                            | An object's fields' handles, in [order](#read-annotations), each with its `name` |
+| `constraints`, `field_constraints`                  | HTML validation attributes, [below](#read-constraints-and-choices)               |
+| `options`, `field_options`, `option(handle, value)` | Its choices, and one of them by value                                            |
+| `kind`                                              | What its rules make the field, such as `"select"`                                |
+| `annotations`                                       | Its [annotations](#read-annotations)                                             |
+| `with_input(handle, input, context: context)`       | The same handle with an [input](#follow-the-values-typed-so-far)                 |
+| `reads`                                             | The fields its rules' conditions read                                            |
+| `subscribe(handle, listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema             |
+| `key`, `path`, `name`                               | The schema's key, and the field's path and own name                              |
 
 `at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 

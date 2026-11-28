@@ -168,8 +168,13 @@ defmodule FeaturevisorSchemas.ConformanceTest do
 
       # Maps keep no key order here, so field keys follow an order annotation, then key order.
       if Map.has_key?(Handle.annotations(handle), "order"),
-        do: assert(Handle.field_keys(handle) == wanted["fieldKeys"], name),
-        else: assert(Enum.sort(Handle.field_keys(handle)) == Enum.sort(wanted["fieldKeys"]), name)
+        do: assert(Enum.map(Handle.fields(handle), &Handle.name/1) == wanted["fieldKeys"], name),
+        else:
+          assert(
+            Enum.sort(Enum.map(Handle.fields(handle), &Handle.name/1)) ==
+              Enum.sort(wanted["fieldKeys"]),
+            name
+          )
 
       assert Handle.kind(handle) == wanted["kind"], name
       assert Enum.sort(Handle.reads(handle)) == Enum.sort(wanted["reads"]), name

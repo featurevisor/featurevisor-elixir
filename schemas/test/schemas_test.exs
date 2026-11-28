@@ -277,7 +277,6 @@ defmodule FeaturevisorSchemas.SchemasTest do
         ]
       )
 
-    assert Handle.checks?(sign_up)
     assert {:ok, _} = Handle.validate(sign_up, @valid)
 
     {:error, issues} =
@@ -302,9 +301,6 @@ defmodule FeaturevisorSchemas.SchemasTest do
                "confirm" => "other"
              })
            ) == ["minLength", "minLength"]
-
-    assert {:ok, _} =
-             Handle.validate_rules(sign_up, %{"username" => "taken", "password" => "long enough"})
   end
 
   test "looks up values and suggests choices from option sources" do
@@ -495,7 +491,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
       |> FeaturevisorSchemas.get("profile")
       |> Handle.with_input(%{}, context: %{"country" => "nl"})
 
-    assert Handle.field_keys(view) == ["postcode"]
+    assert Enum.map(Handle.fields(view), &Handle.name/1) == ["postcode"]
   end
 
   test "a schema that references itself follows the value and fails closed in a loop" do
