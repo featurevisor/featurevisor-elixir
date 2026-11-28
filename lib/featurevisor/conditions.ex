@@ -41,6 +41,10 @@ defmodule Featurevisor.Conditions do
 
   def parse_segments(value, _cache), do: value
 
+  @doc false
+  # JSON text decoded once per datafile through its cache, when there is one.
+  def decode_cached(value, cache), do: decode(value, cache)
+
   defp decode(value, nil), do: Jason.decode(value)
 
   defp decode(value, cache) do

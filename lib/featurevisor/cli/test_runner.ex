@@ -1506,6 +1506,8 @@ defmodule Featurevisor.CLI.TestRunner do
   defp expected_issue_errors(_expected_issues, _issues), do: []
 
   # The issues a value has, as a test result shows them, without the schema key every issue repeats.
+  # FeaturevisorSchemas is optional, so dialyzer cannot see it.
+  @dialyzer {:nowarn_function, validate_schema: 3}
   defp validate_schema(schema, assertion, datafile) do
     f =
       Featurevisor.create_featurevisor(%{

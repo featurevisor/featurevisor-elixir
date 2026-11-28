@@ -395,7 +395,7 @@ defmodule Featurevisor do
       }
 
       evaluation_options =
-        if snap.modules == [] do
+        if snap.evaluation_modules == [] do
           evaluation_options
         else
           Map.merge(evaluation_options, %{
@@ -422,12 +422,17 @@ defmodule Featurevisor do
           options[:__prerequisite] == true,
           fn evaluation_options ->
             {evaluation_options, resolved_options} =
-              if snap.modules == [],
+              if snap.evaluation_modules == [],
                 do: {evaluation_options, options},
                 else:
-                  before_global_modules(snap.modules, evaluation_options, memo_options, options)
+                  before_global_modules(
+                    snap.evaluation_modules,
+                    evaluation_options,
+                    memo_options,
+                    options
+                  )
 
-            if snap.modules != [],
+            if snap.evaluation_modules != [],
               do: EvaluationSession.update_current(session, evaluation_options)
 
             resolved_key = evaluation_options.variable_key
@@ -496,7 +501,7 @@ defmodule Featurevisor do
                 do: %{evaluation | variable_value: evaluation_options.default_variable_value},
                 else: evaluation
 
-            modules = Server.snapshot(instance.table).modules
+            modules = Server.snapshot(instance.table).evaluation_modules
 
             after_options =
               if modules == [] do
@@ -768,10 +773,13 @@ defmodule Featurevisor do
         if module.setup, do: module.setup.(module_api(instance, module))
 
         Server.update(instance.pid, fn state ->
+          modules = state.modules ++ [module]
+
           {:ok,
            %{
              state
-             | modules: state.modules ++ [module],
+             | modules: modules,
+               evaluation_modules: Module.with_evaluation_hooks(modules),
                pending_modules: Enum.reject(state.pending_modules, &(&1.id == module.id))
            }}
         end)
@@ -814,7 +822,13 @@ defmodule Featurevisor do
             Enum.any?(removed, &(&1.id == sub.source))
           end)
 
-        {removed, %{state | modules: retained, subscriptions: subscriptions}}
+        {removed,
+         %{
+           state
+           | modules: retained,
+             evaluation_modules: Module.with_evaluation_hooks(retained),
+             subscriptions: subscriptions
+         }}
       end)
 
     Enum.each(modules, &close_module(instance, &1))
@@ -904,20 +918,20 @@ defmodule Featurevisor do
         # Preserve ordinary maps in callback options. The common path without
         # modules reads only the entity rows it actually needs.
         datafile:
-          if(snap.modules == [],
+          if(snap.evaluation_modules == [],
             do: snap.datafile,
             else: Server.materialize_datafile(snap.datafile)
           ),
         regex_cache: snap.regex_cache,
         report: reporter(instance),
-        modules: snap.modules,
+        modules: snap.evaluation_modules,
         sticky_features:
-          if(snap.modules == [],
+          if(snap.evaluation_modules == [],
             do: options.__sticky_features_source.(),
             else: StickyStore.materialize(options.__sticky_features_source.())
           ),
         sticky_variables:
-          if(snap.modules == [],
+          if(snap.evaluation_modules == [],
             do: options.__sticky_variables_source.(),
             else: StickyStore.materialize(options.__sticky_variables_source.())
           ),
@@ -1550,22 +1564,25 @@ defmodule Featurevisor do
   # Every module's before_evaluation in registration order, as a getter runs them,
   # with options naming the package's entry. A module that raises reports
   # evaluation_error, and the evaluation goes on with the options before the modules.
-  defp package_before_modules(_instance, %{modules: []}, dependencies, _type, _key, _module),
-    do: dependencies
-
   defp package_before_modules(instance, snap, dependencies, type, key, module) do
+    if Enum.any?(snap.evaluation_modules, & &1.before_evaluation),
+      do: run_package_before_modules(instance, snap, dependencies, type, key, module),
+      else: dependencies
+  end
+
+  defp run_package_before_modules(instance, snap, dependencies, type, key, module) do
     public = %{
       type: type,
       key: key,
       context: dependencies.context,
       datafile: Server.materialize_datafile(snap.datafile),
-      modules: snap.modules,
+      modules: snap.evaluation_modules,
       sticky_features: StickyStore.materialize(dependencies.sticky_features),
       sticky_variables: StickyStore.materialize(dependencies.sticky_variables)
     }
 
     result =
-      Enum.reduce(snap.modules, public, fn current_module, current ->
+      Enum.reduce(snap.evaluation_modules, public, fn current_module, current ->
         if current_module.before_evaluation,
           do: current_module.before_evaluation.(current),
           else: current
@@ -1735,6 +1752,7 @@ defmodule Featurevisor do
          %{
            state
            | modules: retained,
+             evaluation_modules: Module.with_evaluation_hooks(retained),
              subscriptions: Enum.reject(state.subscriptions, &(&1.source == id))
          }}
       end)

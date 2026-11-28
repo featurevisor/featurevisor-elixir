@@ -45,7 +45,7 @@ defmodule Featurevisor.Evaluator do
             do: options,
             else: Map.put(options, :sticky_variables, options.sticky_variables_source.())
         end)
-        |> Map.put(:modules, current.modules)
+        |> Map.put(:modules, current.evaluation_modules)
       else
         options
       end
@@ -70,7 +70,7 @@ defmodule Featurevisor.Evaluator do
       evaluation = evaluate(options)
       evaluation = apply_default(evaluation, options)
 
-      modules = options.state_source.().modules
+      modules = options.state_source.().evaluation_modules
 
       after_options =
         if modules == [],
@@ -544,7 +544,7 @@ defmodule Featurevisor.Evaluator do
       )
 
     bucket_key =
-      Enum.reduce(options.state_source.().modules, bucket_key, fn module, value ->
+      Enum.reduce(options.state_source.().evaluation_modules, bucket_key, fn module, value ->
         if module.bucket_key,
           do:
             module.bucket_key.(%{
@@ -559,7 +559,7 @@ defmodule Featurevisor.Evaluator do
     bucket_value = Bucketer.bucketed_number(bucket_key)
 
     bucket_value =
-      Enum.reduce(options.state_source.().modules, bucket_value, fn module, value ->
+      Enum.reduce(options.state_source.().evaluation_modules, bucket_value, fn module, value ->
         if module.bucket_value,
           do:
             module.bucket_value.(%{

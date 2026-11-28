@@ -33,4 +33,15 @@ defmodule Featurevisor.Module do
     :close,
     :id
   ]
+
+  @doc false
+  # The modules with an evaluation hook, which evaluations run. A module without
+  # one, such as a package's, then costs evaluations nothing: they keep reading
+  # the datafile and sticky values in place rather than as maps for the hooks.
+  def with_evaluation_hooks(modules) do
+    Enum.filter(modules, fn module ->
+      module.before_evaluation != nil or module.bucket_key != nil or
+        module.bucket_value != nil or module.after_evaluation != nil
+    end)
+  end
 end

@@ -22,6 +22,7 @@ defmodule Featurevisor.Server do
     log_level: :fatal,
     on_diagnostic: nil,
     modules: [],
+    evaluation_modules: [],
     pending_modules: [],
     subscriptions: [],
     listeners: %{},
@@ -70,6 +71,7 @@ defmodule Featurevisor.Server do
       log_level: Map.get(options, :log_level, :info),
       on_diagnostic: Map.get(options, :on_diagnostic),
       modules: [],
+      evaluation_modules: [],
       pending_modules: [],
       subscriptions: [],
       listeners: %{},
@@ -185,6 +187,7 @@ defmodule Featurevisor.Server do
       snapshot
       | closed: true,
         modules: [],
+        evaluation_modules: [],
         subscriptions: [],
         listeners: %{},
         generation: snapshot.generation + 1
@@ -209,6 +212,7 @@ defmodule Featurevisor.Server do
           snapshot
           | closed: true,
             modules: [],
+            evaluation_modules: [],
             subscriptions: [],
             listeners: %{}
         })

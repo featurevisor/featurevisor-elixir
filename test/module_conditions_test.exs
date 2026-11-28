@@ -233,4 +233,36 @@ defmodule Featurevisor.ModuleConditionsTest do
     assert_received {:diagnostic, "evaluation_error"}
     refute_received {:diagnostic, _}
   end
+
+  test "reports JSON text that does not parse on every call, and does not match" do
+    api = setup_api()
+
+    refute api.match_conditions.(~s({"attribute":), %{}, %{})
+    refute api.match_conditions.(~s({"attribute":), %{}, %{})
+
+    assert_received {:diagnostic, "conditions_parse_error"}
+    assert_received {:diagnostic, "conditions_parse_error"}
+    refute_received {:diagnostic, _}
+  end
+
+  test "a module without evaluation hooks leaves getters as they are" do
+    parent = self()
+
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: @datafile,
+        log_level: :error,
+        context: %{"country" => "nl"}
+      )
+
+    before = Featurevisor.enabled?(f, "paid")
+
+    Featurevisor.add_module(f, %Featurevisor.Module{
+      name: "package",
+      setup: fn _api -> send(parent, :setup) end
+    })
+
+    assert_received :setup
+    assert Featurevisor.enabled?(f, "paid") == before
+  end
 end

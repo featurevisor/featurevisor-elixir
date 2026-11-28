@@ -14,11 +14,26 @@ defmodule Featurevisor.PackageConditions do
   def match(conditions, dependencies, readers) when is_binary(conditions) do
     text = String.trim_leading(conditions)
 
-    # Conditions written as JSON text, as Core writes them by default. A bare segment key stays a key.
+    # Conditions written as JSON text, as Core writes them by default, decoded once
+    # per datafile. A bare segment key stays a key.
     if String.starts_with?(text, ["{", "[", "\""]) do
-      case Jason.decode(text) do
-        {:ok, parsed} -> match(parsed, dependencies, readers)
-        {:error, _} -> false
+      case Conditions.decode_cached(text, Map.get(dependencies, :regex_cache)) do
+        {:ok, parsed} ->
+          match(parsed, dependencies, readers)
+
+        {:error, error} ->
+          # Reported on every call, as JavaScript does, and never kept.
+          if report = Map.get(dependencies, :report) do
+            report.(%{
+              level: :error,
+              code: "conditions_parse_error",
+              message: "Error parsing conditions",
+              originalError: error,
+              details: %{conditions: conditions}
+            })
+          end
+
+          false
       end
     else
       Conditions.matches?(conditions, dependencies)
