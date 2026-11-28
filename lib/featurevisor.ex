@@ -150,13 +150,28 @@ defmodule Featurevisor do
   end
 
   defp set_live_context(instance, context, replace) do
-    resolved =
+    {previous, resolved} =
       Server.update(instance.pid, fn snapshot ->
         value = if replace, do: context, else: Map.merge(snapshot.context, context)
-        {value, %{snapshot | context: value}}
+        {{snapshot.context, value}, %{snapshot | context: value}}
       end)
 
+    snap = snapshot(instance)
     details = %{context: resolved, replaced: replace}
+
+    # Only a listener or a debug diagnostic receiver reads the changed keys, so
+    # only then are they worked out.
+    details =
+      if Map.get(snap.listeners, :context_set, []) != [] or observes_debug?(snap) do
+        Map.put(
+          details,
+          :keys,
+          Server.changed_context_keys(previous, resolved, if(replace, do: nil, else: context))
+        )
+      else
+        details
+      end
+
     trigger(instance, :context_set, details)
 
     report(instance, %{
@@ -1473,6 +1488,11 @@ defmodule Featurevisor do
 
   defp default_diagnostic(%Diagnostic{level: :debug} = diagnostic),
     do: Logger.debug("[Featurevisor] #{diagnostic.message}")
+
+  defp observes_debug?(snap) do
+    Diagnostic.allowed?(snap.log_level, :debug) or
+      Enum.any?(snap.subscriptions, &Diagnostic.allowed?(&1.log_level, :debug))
+  end
 
   defp trigger(instance, event, details) do
     snapshot(instance).listeners

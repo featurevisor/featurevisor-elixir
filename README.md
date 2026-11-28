@@ -23,7 +23,7 @@ The Featurevisor Elixir SDK evaluates flags, variations and variables in Elixir 
   - [Refresh on an interval](#refresh-on-an-interval)
 - [Child instances](#child-instances)
 - [Events](#events)
-  - [`datafile_set`](#datafile-set)
+  - [`datafile_set`](#datafile_set)
   - [`context_set`](#context_set)
   - [`sticky_features_set`](#sticky_features_set)
   - [`sticky_variables_set`](#sticky_variables_set)
@@ -410,18 +410,55 @@ Emitted for every accepted datafile:
 ```elixir
 unsubscribe =
   Featurevisor.on(f, :datafile_set, fn details ->
-    # details.revision, details.previousRevision, details.replaced,
-    # details.features and details.variables: evaluate them again
+    # details.revision, details.previousRevision, details.revisionChanged,
+    # details.replaced, details.features, details.variables and details.segments
+    # evaluate the listed features and variables again
   end)
 
 unsubscribe.()
 ```
 
-`replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
+The details keep the JavaScript SDK's names, as atoms, so `previousRevision` rather than `previous_revision`, as diagnostic details do. `replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. Evaluate those again and you have everything that changed.
+
+`segments` lists the segments whose definitions were added, changed or, on a replace, removed. If a new datafile has the `netherlands` segment take Belgium too, `segments` is `["netherlands"]`, and `features` and `variables` include `checkout` and `supportEmail`, whose conditions read it. The first datafile lists every feature, global variable and segment. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
 
 ### `context_set`
 
-Emitted by `set_context`, with the new `context` and `replaced`.
+Emitted by `set_context`:
+
+```elixir
+Featurevisor.on(f, :context_set, fn details ->
+  # details.context is the new instance context
+  # details.keys lists the top level keys whose values changed
+end)
+```
+
+`keys` compares values, so a key set again to the value it already holds is not listed. Starting from the instance context `%{"userId" => "user-4", "country" => "nl"}`:
+
+```elixir
+Featurevisor.set_context(f, %{
+  "country" => "de"
+})
+# keys: ["country"]
+
+Featurevisor.set_context(f, %{
+  "country" => "de",
+  "plan" => "paid"
+})
+# keys: ["plan"]
+
+Featurevisor.set_context(
+  f,
+  %{
+    "userId" => "user-4",
+    "country" => "de"
+  },
+  true
+)
+# keys: ["plan"]
+```
+
+A replace also lists the keys it removed, as `plan` above. Maps and lists compare item by item, and numbers by value, so `30` and `30.0` are the same. `keys` is sorted.
 
 ### `sticky_features_set`
 

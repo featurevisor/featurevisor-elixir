@@ -493,6 +493,26 @@ defmodule Featurevisor.Server do
     end)
   end
 
+  @doc false
+  # The top level keys whose values differ between two contexts, sorted. A merge
+  # can change only the keys it carries, given as incoming, and a replace any key
+  # of either context. nil is a value, so a key set to nil where it was absent
+  # has changed. `!=` compares numbers by value, so 30 and 30.0 are the same,
+  # and maps key by key and lists item by item.
+  def changed_context_keys(previous, next, nil) do
+    changed =
+      Enum.filter(Map.keys(previous), &(not Map.has_key?(next, &1) or previous[&1] != next[&1]))
+
+    Enum.sort(changed ++ Enum.reject(Map.keys(next), &Map.has_key?(previous, &1)))
+  end
+
+  def changed_context_keys(previous, next, incoming) do
+    incoming
+    |> Map.keys()
+    |> Enum.filter(&(not Map.has_key?(previous, &1) or previous[&1] != next[&1]))
+    |> Enum.sort()
+  end
+
   def datafile_details(previous, current, replace, index \\ nil, incoming \\ nil) do
     if Enum.all?(["features", "variables", "segments"], &(map_size(previous[&1] || %{}) == 0)) do
       # Every incoming entity is already announced. Defer graph traversal until
@@ -503,6 +523,7 @@ defmodule Featurevisor.Server do
          revisionChanged: previous["revision"] != current["revision"],
          features: current["features"] |> Map.keys() |> Enum.sort(),
          variables: (current["variables"] || %{}) |> Map.keys() |> Enum.sort(),
+         segments: (current["segments"] || %{}) |> Map.keys() |> Enum.sort(),
          replaced: replace,
          sections: changed_sections(previous, current)
        }, index}
@@ -539,6 +560,9 @@ defmodule Featurevisor.Server do
        revisionChanged: previous["revision"] != current["revision"],
        features: Enum.sort(features),
        variables: Enum.sort(variables),
+       # The dependency expansion adds features and variables only, so these are
+       # the changed definitions.
+       segments: Enum.sort(segments),
        replaced: replace,
        sections: changed_sections(previous, current)
      }, index}
