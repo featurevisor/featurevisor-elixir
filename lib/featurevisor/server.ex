@@ -101,8 +101,14 @@ defmodule Featurevisor.Server do
       previous = state.snapshot.datafile
       current = if replace, do: incoming, else: merge_datafile(previous, incoming)
 
+      # Only a datafile_set listener or an info diagnostic receiver reads the
+      # details, so only then are they and the dependency closure worked out.
+      # Without them the index is dropped, and the next update that is read
+      # builds it again from the datafile it has.
       {details, index} =
-        datafile_details(previous, current, replace, state.dependency_index, incoming)
+        if receives?(state.snapshot, :datafile_set, :info),
+          do: datafile_details(previous, current, replace, state.dependency_index, incoming),
+          else: {nil, nil}
 
       handle_call(
         {:update,
@@ -491,6 +497,15 @@ defmodule Featurevisor.Server do
 
       {name, Enum.sort(changed ++ (Map.keys(next) -- Map.keys(before)))}
     end)
+  end
+
+  @doc false
+  # Whether an event's details reach anyone: a listener, or a receiver of the
+  # diagnostic the SDK reports with them, at its level.
+  def receives?(snapshot, event, level) do
+    Map.get(snapshot.listeners, event, []) != [] or
+      Featurevisor.Diagnostic.allowed?(snapshot.log_level, level) or
+      Enum.any?(snapshot.subscriptions, &Featurevisor.Diagnostic.allowed?(&1.log_level, level))
   end
 
   @doc false

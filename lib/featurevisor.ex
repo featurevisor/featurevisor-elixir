@@ -106,14 +106,17 @@ defmodule Featurevisor do
          {:ok, details} <- store_datafile(instance, datafile, replace) do
       Enum.each(errors, &report(instance, &1))
 
-      report(instance, %{
-        level: :info,
-        code: "datafile_set",
-        message: "Datafile set",
-        details: details
-      })
+      if details do
+        report(instance, %{
+          level: :info,
+          code: "datafile_set",
+          message: "Datafile set",
+          details: details
+        })
 
-      trigger(instance, :datafile_set, details)
+        trigger(instance, :datafile_set, details)
+      end
+
       true
     else
       :closed ->
@@ -162,7 +165,7 @@ defmodule Featurevisor do
     # Only a listener or a debug diagnostic receiver reads the changed keys, so
     # only then are they worked out.
     details =
-      if Map.get(snap.listeners, :context_set, []) != [] or observes_debug?(snap) do
+      if Server.receives?(snap, :context_set, :debug) do
         Map.put(
           details,
           :keys,
@@ -1488,11 +1491,6 @@ defmodule Featurevisor do
 
   defp default_diagnostic(%Diagnostic{level: :debug} = diagnostic),
     do: Logger.debug("[Featurevisor] #{diagnostic.message}")
-
-  defp observes_debug?(snap) do
-    Diagnostic.allowed?(snap.log_level, :debug) or
-      Enum.any?(snap.subscriptions, &Diagnostic.allowed?(&1.log_level, :debug))
-  end
 
   defp trigger(instance, event, details) do
     snapshot(instance).listeners
