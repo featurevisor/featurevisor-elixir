@@ -1,49 +1,57 @@
-# Featurevisor SDK for Elixir <!-- omit in toc -->
+# Featurevisor Elixir SDK <!-- omit in toc -->
 
-Use the Featurevisor Elixir SDK to evaluate flags, variations and variables in Elixir applications. It consumes Featurevisor schema version 4 datafiles and retains compatibility with legacy schema version 2 datafiles.
-
-The SDK supports concurrent evaluations, structured diagnostics, lifecycle modules, child instances, and the Featurevisor project test runner.
+The Featurevisor Elixir SDK evaluates flags, variations and variables in Elixir applications, from a datafile it holds in memory.
 
 ## Table of contents <!-- omit in toc -->
 
-- [Installation](#installation)
-- [Initialization](#initialization)
-  - [Public API](#public-api)
-- [Supervision](#supervision)
-  - [Evaluation types](#evaluation-types)
+- [Install](#install)
+- [Create an instance](#create-an-instance)
+  - [Supervision](#supervision)
+  - [Concurrency](#concurrency)
 - [Context](#context)
-  - [Setting initial context](#setting-initial-context)
-  - [Setting after initialization](#setting-after-initialization)
-  - [Passing context for one evaluation](#passing-context-for-one-evaluation)
-- [Check if enabled](#check-if-enabled)
-- [Getting variation](#getting-variation)
-- [Getting variables](#getting-variables)
-  - [Getting feature variables](#getting-feature-variables)
-  - [Getting global variables](#getting-global-variables)
-  - [Type specific getters](#type-specific-getters)
-- [Conditions](#conditions)
-- [Composed variables](#composed-variables)
-- [Getting evaluations](#getting-evaluations)
-- [Sticky](#sticky)
-  - [Setting initial sticky values](#setting-initial-sticky-values)
-  - [Updating sticky values](#updating-sticky-values)
-- [Setting datafile](#setting-datafile)
-  - [Merging by default](#merging-by-default)
-  - [Replacing](#replacing)
-  - [Loading datafiles](#loading-datafiles)
-- [Diagnostics](#diagnostics)
-  - [Levels](#levels)
-  - [Handler](#handler)
+- [Check a flag](#check-a-flag)
+- [Get a variation](#get-a-variation)
+- [Get a variable](#get-a-variable)
+  - [Typed methods](#typed-methods)
+  - [Composed variables](#composed-variables)
+- [Default values](#default-values)
+- [Evaluate everything at once](#evaluate-everything-at-once)
+  - [Hand results from server to client](#hand-results-from-server-to-client)
+- [Sticky values](#sticky-values)
+- [Update the datafile](#update-the-datafile)
+  - [Merge or replace](#merge-or-replace)
+  - [Refresh on an interval](#refresh-on-an-interval)
+- [Child instances](#child-instances)
 - [Events](#events)
+  - [`datafile_set`](#datafile-set)
+  - [`context_set`](#context_set)
+  - [`sticky_features_set`](#sticky_features_set)
+  - [`sticky_variables_set`](#sticky_variables_set)
+  - [`error`](#error)
+- [Diagnostics](#diagnostics)
+  - [Evaluation errors](#evaluation-errors)
 - [Evaluation details](#evaluation-details)
+  - [Evaluation reasons](#evaluation-reasons)
 - [Modules](#modules)
-- [Child instance](#child-instance)
+  - [Dependency evaluations](#dependency-evaluations)
+  - [Register a module](#register-a-module)
+  - [Read the datafile from a module](#read-the-datafile-from-a-module)
+- [Schemas](#schemas)
+  - [Create a schemas instance](#create-a-schemas-instance)
+  - [Validate a value](#validate-a-value)
+  - [Read the issues](#read-the-issues)
+  - [Get a handle](#get-a-handle)
+  - [Read constraints and choices](#read-constraints-and-choices)
+  - [Read annotations](#read-annotations)
+  - [Choose the messages](#choose-the-messages)
+  - [Check in code](#check-in-code)
+  - [Options from your application](#options-from-your-application)
+  - [Follow the values typed so far](#follow-the-values-typed-so-far)
+  - [Validate on the server](#validate-on-the-server)
+  - [Listen for changes](#listen-for-changes)
+  - [Patterns](#patterns)
 - [Close](#close)
 - [OpenFeature](#openfeature)
-- [Schemas](#schemas)
-  - [Handles](#handles)
-  - [Messages](#messages)
-  - [Checks in code](#checks-in-code)
 - [CLI usage](#cli-usage)
   - [Test](#test)
   - [Benchmark](#benchmark)
@@ -55,9 +63,7 @@ The SDK supports concurrent evaluations, structured diagnostics, lifecycle modul
 
 <!-- FEATUREVISOR_DOCS_BEGIN -->
 
-## Installation
-
-Upgrading an existing application? Follow the [Elixir migration guide](https://featurevisor.com/docs/migrations/v4/elixir/).
+## Install
 
 Add `featurevisor` to your dependencies in `mix.exs`:
 
@@ -69,15 +75,11 @@ def deps do
 end
 ```
 
-Then install dependencies:
+Then run `mix deps.get`. The SDK supports Elixir 1.15 and later. Upgrading an existing application? Follow the [Elixir migration guide](https://featurevisor.com/docs/migrations/v4/elixir/).
 
-```sh
-mix deps.get
-```
+## Create an instance
 
-## Initialization
-
-Initialize with a decoded datafile:
+Read a [datafile](https://featurevisor.com/docs/building-datafiles/) and create an instance with it:
 
 ```elixir
 datafile =
@@ -88,45 +90,27 @@ datafile =
 f = Featurevisor.create_featurevisor(%{datafile: datafile})
 
 try do
-  IO.puts(Featurevisor.enabled?(f, "checkout", %{"userId" => "123"}))
+  IO.puts(Featurevisor.enabled?(f, "checkout", %{"userId" => "user-4"}))
 after
   Featurevisor.close(f)
 end
 ```
 
-File read and JSON parsing errors raise before initialization. This example closes the instance after evaluation.
+This example closes the instance at once. In a long running application, keep it for every evaluation, or let a [supervisor](#supervision) own it. `datafile` takes a decoded map or the JSON text. Every option is optional, so an instance can start without a datafile and [receive one later](#update-the-datafile):
 
-Create one long lived instance for your application and share it between processes. The convenience constructor is not linked to the calling process, so its owner must call `Featurevisor.close/1` during application shutdown.
+| Option                                | Sets                             |
+| ------------------------------------- | -------------------------------- |
+| `datafile`                            | The datafile to evaluate         |
+| `context`                             | The [instance context](#context) |
+| `sticky_features`, `sticky_variables` | [Sticky values](#sticky-values)  |
+| `log_level`, `on_diagnostic`          | [Diagnostics](#diagnostics)      |
+| `modules`                             | [Modules](#modules)              |
 
-You may pass the JSON string directly:
+Create one instance and share it between processes. On a server that handles many users, give each request a [child instance](#child-instances).
 
-```elixir
-f = Featurevisor.create_featurevisor(%{datafile: File.read!("featurevisor-all.json")})
-```
+### Supervision
 
-Invalid datafiles do not replace the active datafile. They report an `invalid_datafile` diagnostic with the stable message `Could not parse datafile`.
-
-### Public API
-
-Create instances with `Featurevisor.create_featurevisor/1`. The returned `Featurevisor` handle is the main SDK instance.
-
-Most applications use:
-
-- `Featurevisor.create_featurevisor/1`
-- `Featurevisor.start_link/1` and `Featurevisor.instance/1` for supervision
-- `Featurevisor.enabled?/2`
-- `Featurevisor.get_variation/2`
-- `Featurevisor.get_variable/3`
-- `Featurevisor.close/1`
-- `Featurevisor.Module` for extensions
-- `Featurevisor.Diagnostic` for observability
-- `Featurevisor.Evaluation` for detailed results
-
-The datafile and context use Elixir maps with string keys. This preserves the JSON wire format and avoids a second public reader API.
-
-## Supervision
-
-Use a supervised instance in long running OTP applications:
+In an OTP application, start the instance under your supervisor:
 
 ```elixir
 children = [
@@ -139,404 +123,755 @@ children = [
 Supervisor.start_link(children, strategy: :one_for_one, name: MyApp.Supervisor)
 ```
 
-Resolve its Featurevisor handle wherever it is needed:
+Resolve its handle wherever you need it:
 
 ```elixir
 f = Featurevisor.instance(MyApp.Featurevisor)
-Featurevisor.enabled?(f, "checkout", %{"userId" => "123"})
 ```
 
-The supervisor owns shutdown and restart. Module close callbacks run during supervised shutdown. Resolve the handle again after a restart to use the new instance.
+The supervisor owns shutdown and restart, and module close callbacks run when it stops the instance. Resolve the handle again after a restart. `create_featurevisor/1` is not linked to the calling process, so whoever creates an instance that way calls `Featurevisor.close/1` at shutdown.
 
-### Evaluation types
+### Concurrency
 
-Featurevisor evaluates four kinds of values:
-
-- [**Flag**](#check-if-enabled) (`boolean()`): whether the feature is enabled or not
-- [**Variation**](#getting-variation) (`String.t()`): the variation of the feature (if any)
-- [**Feature variable**](#getting-feature-variables): a configuration value owned by a feature
-- [**Global variable**](#getting-global-variables): a configuration value evaluated independently of a feature
-
-Every evaluation uses the active datafile and the effective context.
+The handle is a plain term, safe to share between processes, and evaluations run concurrently in the calling process. Apply changes, such as `set_datafile`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `add_module` and `remove_module`, from one owner rather than racing them. Callbacks can call the instance again.
 
 ## Context
 
-Contexts are maps of attributes used by conditions and bucketing. Use string keys so nested paths and datafile attribute names match exactly.
+Context is a map of [attribute](https://featurevisor.com/docs/attributes/) values, with string keys, so they match the datafile's attribute names and nested paths. The instance keeps a context of its own, and each evaluation can add to it.
 
-Conditions compare these attributes using the [operators](https://featurevisor.com/docs/operators/), including `empty` and `notEmpty`.
-
-Date comparisons accept portable timestamp strings and `DateTime` values, not `Date` or `NaiveDateTime`. Offsets must stay within 14 hours and both local and UTC years within 0001 to 9999. Fractions are truncated to milliseconds. Invalid values make both `before` and `after` return `false`.
-
-Date conditions accept ISO 8601 strings with an explicit time zone and native `DateTime` values.
-
-### Setting initial context
+Set it when creating the instance:
 
 ```elixir
 f = Featurevisor.create_featurevisor(%{
   datafile: datafile,
-  context: %{
-    "userId" => "123",
-    "country" => "nl"
-  }
+  context: %{"country" => "nl"}
 })
 ```
 
-### Setting after initialization
-
-Context is merged by default:
+Add to it later with `set_context`, or replace it by passing `true`:
 
 ```elixir
-Featurevisor.set_context(f, %{"device" => "mobile"})
-```
+Featurevisor.set_context(f, %{"userId" => "user-4"})
 
-Pass `true` to replace all stored context:
-
-```elixir
-Featurevisor.set_context(f, %{"userId" => "456"}, true) # replace
-```
-
-### Passing context for one evaluation
-
-```elixir
-context = %{"country" => "de"}
-
-Featurevisor.enabled?(f, "checkout", context)
-Featurevisor.get_variation(f, "checkout", context)
-Featurevisor.get_variable(f, "checkout", "title", context)
-```
-
-Evaluation context wins over stored context for matching keys.
-
-## Check if enabled
-
-```elixir
-if Featurevisor.enabled?(f, "checkout", %{"userId" => "123"}) do
-  # show the enabled experience
-end
-```
-
-The idiomatic Elixir `enabled?/4` function corresponds to `isEnabled` in the JavaScript SDK and similarly named methods in other Featurevisor SDKs.
-
-## Getting variation
-
-```elixir
-case Featurevisor.get_variation(f, "checkout_experiment", context) do
-  "control" -> show_control()
-  "treatment" -> show_treatment()
-  nil -> show_fallback()
-end
-```
-
-Provide a fallback when no variation is selected:
-
-```elixir
-Featurevisor.get_variation(
+Featurevisor.set_context(
   f,
-  "checkout_experiment",
-  context,
-  %{default_variation_value: "control"}
+  %{
+    "userId" => "user-2",
+    "country" => "nl"
+  },
+  true
 )
 ```
 
-## Getting variables
-
-### Getting feature variables
+Context passed to an evaluation is merged over the instance context for that call only:
 
 ```elixir
-title = Featurevisor.get_variable(f, "checkout", "title", context)
+context = %{
+  "userId" => "user-4",
+  "country" => "nl"
+}
+
+Featurevisor.enabled?(f, "checkout", context)
+```
+
+`Featurevisor.get_context(f)` returns the instance context, and `Featurevisor.get_context(f, %{"country" => "de"})` shows it merged with extra values without storing them.
+
+Date conditions take ISO 8601 strings with an explicit time zone, and `DateTime` values, not `Date` or `NaiveDateTime`. Fractions are truncated to milliseconds, and a value that is not a valid date makes both `before` and `after` false.
+
+## Check a flag
+
+`enabled?` reads a [flag](https://featurevisor.com/docs/flags/), as `isEnabled` does in JavaScript. Dutch users have the new `checkout`:
+
+```elixir
+context = %{
+  "userId" => "user-4",
+  "country" => "nl"
+}
+
+if Featurevisor.enabled?(f, "checkout", context) do
+  # show the new checkout
+end
+```
+
+## Get a variation
+
+`get_variation` returns the [variation](https://featurevisor.com/docs/variations/) of a feature, or `nil` if the feature is disabled or has none:
+
+```elixir
+case Featurevisor.get_variation(f, "pricing", context) do
+  "treatment" -> show_new_pricing()
+  _ -> show_pricing()
+end
+```
+
+For `user-4` it returns `"control"`, and for `user-2` it returns `"treatment"`.
+
+## Get a variable
+
+`get_variable` reads a [feature variable](https://featurevisor.com/docs/variables/#feature-variables) with a feature key and a variable key. For `user-4`, the `netherlands` rule sets the buy button's label to `"Nu kopen"`:
+
+```elixir
+label = Featurevisor.get_variable(f, "buyButton", "label", context)
+```
+
+`get_global_variable` reads a [global variable](https://featurevisor.com/docs/variables/#global-variables) instead. `supportEmail` returns `"support-nl@example.com"` for `user-4`:
+
+```elixir
+email = Featurevisor.get_global_variable(f, "supportEmail", context)
 ```
 
 JSON variables are decoded before they are returned.
 
-### Getting global variables
+### Typed methods
 
-Global variables use separate function names so feature ownership remains clear:
+Each typed method returns `nil` when the value has another type, and never parses a string. `get_variable_integer` returns `nil` for the string `"1"`, and `get_variable_boolean` returns `nil` for `"true"`.
 
-```elixir
-email = Featurevisor.get_global_variable(f, "supportEmail", context)
-evaluation = Featurevisor.evaluate_global_variable(f, "supportEmail", context)
-```
+| Method                 | Returns                                                 |
+| ---------------------- | ------------------------------------------------------- |
+| `get_variable_boolean` | `boolean()`                                             |
+| `get_variable_string`  | `String.t()`                                            |
+| `get_variable_integer` | `integer()`                                             |
+| `get_variable_number`  | `number()`, for a variable of type `number` or `double` |
+| `get_variable_array`   | `list()`                                                |
+| `get_variable_object`  | `map()`                                                 |
+| `get_variable_json`    | the decoded JSON                                        |
 
-Overrides and conditions are applied for you. See [Variables](https://featurevisor.com/docs/variables/#global-variables) and [Conditions](https://featurevisor.com/docs/conditions/) for how to define them. To see which overrides changed a value, read `variable_override_paths` from `evaluate_global_variable/3`.
-
-Modules should return the same result for the same input during one evaluation. Pass values that change through context.
-
-### Type specific getters
-
-Use a typed getter when your application wants runtime type validation:
-
-```elixir
-enabled = Featurevisor.get_variable_boolean(f, "checkout", "enabled", context)
-title = Featurevisor.get_variable_string(f, "checkout", "title", context)
-count = Featurevisor.get_variable_integer(f, "checkout", "count", context)
-ratio = Featurevisor.get_variable_number(f, "checkout", "ratio", context)
-items = Featurevisor.get_variable_array(f, "checkout", "items", context)
-config = Featurevisor.get_variable_object(f, "checkout", "config", context)
-json = Featurevisor.get_variable_json(f, "checkout", "json", context)
-```
-
-Typed getters return `nil` for a mismatched value and do not coerce strings, booleans, or collections.
-
-`get_variable_number/5` and `get_global_variable_number/4` read a variable of type `number`, whether it holds `3` or `4.5`. Datafiles built before v4 call that type `double`, and it reads the same way. The v3 names `get_variable_double/5` and `get_global_variable_double/4` were removed in v4.
-
-## Conditions
-
-[Conditions](https://featurevisor.com/docs/conditions/) provide one expression grammar for segments, feature and global variable root gates, force entries, traffic rules and variable overrides. Leaves compare an attribute, name a segment, check a feature or compare a global or feature variable. A bare string is a segment key. Feature checks default to enabled. Variable comparisons may include a compiled path array, with the variable key treated literally.
-
-Arrays imply AND. Logical groups use `and`, `or` and `not`. NOT negates the AND of its direct children. Empty new arrays and groups do not match. Evaluation preserves expression order and short circuits. The builder compiles authored paths and stringified selectors for SDK consumption.
-
-Sticky state wins first. Feature force entries precede root conditions. Otherwise roots must match before traffic rules. Global variable roots run before sources and overrides. An unmet root returns `:conditions_unmet` with `evaluation.conditions`. Disabled variations and feature variables keep their ordinary fallback reasons and values.
-
-Condition dependencies use ordinary getters, modules, effective context and sticky state without inheriting the outer getter's explicit defaults. Missing values and explicit null remain distinct during path comparisons. Cycles and more than 256 combined internal handoffs fail the complete evaluation, and the next public call starts a fresh session.
-
-## Composed variables
-
-[Composed variables](https://featurevisor.com/docs/variables/#compose-values) read other values at runtime. A string composition is an alias of a literal global variable key. A map composition collects feature enabled state, variations, feature variables and global variables under literal property names.
-
-For example, a generated datafile may contain:
+Each has a global form, such as `get_global_variable_string`:
 
 ```elixir
-variables = %{
-  "policy" => %{"type" => "object", "defaultValue" => %{"limit" => 50}},
-  "policyAlias" => %{"type" => "object", "compose" => "policy"},
-  "screen" => %{
-    "type" => "object",
-    "compose" => [
-      %{"key" => "enabled", "feature" => "checkout"},
-      %{"key" => "policy", "variable" => "policyAlias"},
-      %{"key" => "variation", "feature" => "checkout", "variation" => true}
-    ]
-  }
-}
+settings = Featurevisor.get_global_variable_object(f, "checkoutSettings", context)
+# %{"currency" => "EUR", "paymentMethods" => ["card"]}
 ```
 
-Use the familiar getters after loading the datafile:
+### Composed variables
+
+Read a [composed global variable](https://featurevisor.com/docs/variables/#compose-values) like any other global variable. For a string `compose` alias, choose the getter for the source's type, such as `get_global_variable_string` for an alias of `supportEmail`. It returns what the source's own getter returns, including decoded JSON and `nil`.
+
+A composition is evaluated in this order:
+
+1. A sticky value for the whole variable, which skips everything after it.
+2. Root `conditions`. When they miss, no source is read and no override runs. The result is `disabledValue` when supplied, otherwise `nil`, with reason `:conditions_unmet`.
+3. The sources, with their own sticky values, the context and modules taking part as usual.
+4. The [overrides](https://featurevisor.com/docs/variables/#override-composed-values), which run as they do for any global variable.
+
+Compositions have no `defaultValue` or `useDefaultWhenDisabled`. With no override match, the reason is `:variable_composed`, and a match reports `:variable_override_rule`, with `variable_override_paths` listing every override that changed the value. Cycles, and chains of more than 256 dependencies, fail the whole evaluation.
+
+## Default values
+
+Pass `default_variation_value` or `default_variable_value` in the options for when an evaluation produces no value, such as a feature missing from the datafile:
 
 ```elixir
-Featurevisor.get_global_variable(f, "policyAlias", context)
-Featurevisor.get_global_variable_object(f, "screen", context)
+label =
+  Featurevisor.get_variable(f, "buyButton", "label", context, %{
+    default_variable_value: "Buy"
+  })
 ```
 
-An alias returns its source value directly, preserving false, zero, empty strings, arrays and null. JSON sources decode exactly once, even if their decoded value resembles JSON text. Map composition creates an outer map without flattening member values. Elixir values are immutable, and runtime mutations cannot change a source, sibling property or sticky value.
+A default counts as given whenever the key is present, so `""`, `0`, `false` and `nil` are all valid defaults.
 
-Compositions have no `defaultValue` or `useDefaultWhenDisabled`. Optional root conditions can return `disabledValue`, otherwise null, without reading sources or overrides. Whole variable sticky state bypasses assembly. All sources are read before an override program runs. Nested compositions and overrides use the same getter pipeline and mutation interpreter as ordinary variables.
+## Evaluate everything at once
 
-Detailed results use `:variable_composed`, or `:variable_override_rule` when an override matches. Ordinary missing or failed source getters retain their normal false or null fallback. Dependency cycles and depth errors fail the whole composition.
-
-## Getting evaluations
+`get_feature_evaluations` evaluates every loaded feature, or only the keys you pass:
 
 ```elixir
-features = Featurevisor.get_feature_evaluations(f, context)
-variables = Featurevisor.get_global_variable_evaluations(f, context)
+evaluations = Featurevisor.get_feature_evaluations(f, context, ["checkout", "pricing", "buyButton"])
+# %{
+#   "checkout" => %{enabled: true},
+#   "pricing" => %{enabled: true, variation: "control"},
+#   "buyButton" => %{enabled: true, variation: "treatment", variables: %{"label" => "Nu kopen"}}
+# }
 ```
 
-Pass feature keys to evaluate a selected set:
+`get_global_variable_evaluations` does the same for global variables:
 
 ```elixir
-features = Featurevisor.get_feature_evaluations(f, context, ["checkout", "pricing"])
-variables = Featurevisor.get_global_variable_evaluations(f, context, ["supportEmail"])
+variables = Featurevisor.get_global_variable_evaluations(f, context, ["supportEmail", "checkoutSettings"])
 ```
 
-## Sticky
+Leave out the keys to evaluate them all. To see what is loaded without evaluating anything:
 
-Treat sticky values supplied at creation or through setters as read only inputs. Use a setter to change sticky state. Returned evaluation values can be used independently.
+- `get_feature_keys(f)` lists every feature in the datafile, enabled or not.
+- `get_global_variable_keys(f)` lists global variables, and `get_variable_keys(f, "buyButton")` lists that feature's variables.
+- `has_variations?(f, "pricing")` is `true` when a feature has variations, and `false` for an unknown feature.
 
-Sticky values keep selected evaluations stable for the lifetime of an instance or child instance.
+### Hand results from server to client
 
-### Setting initial sticky values
+Both results encode to JSON in the shape [sticky values](#sticky-values) take. A server can evaluate once per request and pass the results to its client, so the first render matches what the server saw. The JavaScript SDK's [sticky values](https://featurevisor.com/docs/sdks/javascript/#hand-results-from-server-to-client) read them in a browser.
+
+## Sticky values
+
+Sticky values take precedence over the datafile. Use them to keep a user's result fixed, to answer before a datafile has loaded, or in unit tests:
 
 ```elixir
 f = Featurevisor.create_featurevisor(%{
-  datafile: datafile,
   sticky_features: %{
-    "checkout" => %{
-      "enabled" => true,
-      "variation" => "treatment",
-      "variables" => %{"title" => "Welcome back"}
-    }
+    "checkout" => %{"enabled" => true},
+    "pricing" => %{"enabled" => true, "variation" => "treatment"}
   },
-  sticky_variables: %{"supportEmail" => "sticky@example.com"}
+  sticky_variables: %{"supportEmail" => "support@example.com"}
 })
 ```
 
-### Updating sticky values
+A sticky feature can also set `"variables"`. Change sticky values later with `set_sticky_features` and `set_sticky_variables`. Both merge by default, and replace the whole map when passed `true`:
 
 ```elixir
-Featurevisor.set_sticky_features(f, sticky_features)
-Featurevisor.set_sticky_variables(f, sticky_variables)
-Featurevisor.set_sticky_features(f, replacement, true) # replace
+Featurevisor.set_sticky_features(f, %{"checkout" => %{"enabled" => false}}, true)
 ```
 
-Sticky values are instance state. They are not accepted as public per evaluation options.
+Treat the maps you pass as read only, and use a setter to change them.
 
-## Setting datafile
+## Update the datafile
 
-`set_datafile/3` accepts a decoded map or JSON string.
-
-It returns `true` when the datafile is accepted, including when its revision and contents are unchanged. It returns `false` when the input is rejected or the instance is closed. Accepted input still emits `:datafile_set`, even when unchanged. Diagnostic and event callback failures do not change the return value.
-
-Invalid input retains the last valid datafile and reports the existing error diagnostic without emitting `:datafile_set`. The return value is a boolean, not `:ok` or `{:error, reason}`. Read `diagnostic.original_error` through your diagnostic callback or the `:error` event when you need the rejection reason. Closed instances do not emit diagnostics or events for attempted updates.
-
-### Merging by default
-
-Incoming features, global variables, and segments are merged into the stored datafile. Incoming entries replace entries with the same key. Legacy schema version 2 selectors normalize eagerly before merging, without changing the supplied map. Schema version 4 entities normalize lazily on their first read. Informational schema version metadata is retained. A partial update invalidates incoming entity caches only. Complete replacement clears them all.
+`set_datafile` gives the instance a newer datafile, decoded or as JSON text:
 
 ```elixir
-accepted = Featurevisor.set_datafile(f, next_datafile)
+accepted = Featurevisor.set_datafile(f, datafile)
 ```
 
-### Replacing
+It returns `true` when the datafile is accepted, even if nothing changed, and `false` when it is rejected or the instance is closed. A rejected datafile leaves the previous one in place and is reported through [diagnostics](#diagnostics), with the reason in the diagnostic's `original_error`.
 
-Pass `true` to replace the complete datafile:
+### Merge or replace
+
+By default, the new datafile is merged into the current one:
+
+- Its features, segments and global variables replace those with the same keys.
+- Definitions it does not contain are kept.
+- Its `revision` and `schemaVersion` are taken.
+
+Pass `true` to replace the current datafile entirely. Do this when refreshing a complete datafile, so definitions removed from it do not linger:
 
 ```elixir
-accepted = Featurevisor.set_datafile(f, next_datafile, true) # replace
+Featurevisor.set_datafile(f, datafile, true)
 ```
 
-### Loading datafiles
+Merging is what lets one instance hold datafiles for several [targets](https://featurevisor.com/docs/targets/), loaded as each part of the application needs them. See [Loading datafiles on demand](https://featurevisor.com/docs/use-cases/on-demand-datafiles/).
 
-Use the HTTP client and scheduling tools already present in your application. Pass each successful response body to `set_datafile/3`. The SDK does not start a background fetch process or choose an HTTP client for you.
+### Refresh on an interval
+
+The SDK starts no process of its own and chooses no HTTP client. Refresh from a process you supervise, such as a `GenServer` with `Req`:
+
+```elixir
+defmodule MyApp.DatafileRefresher do
+  use GenServer
+
+  @url "https://cdn.example.com/featurevisor-all.json"
+  @interval :timer.minutes(5)
+
+  def start_link(f), do: GenServer.start_link(__MODULE__, f)
+
+  @impl true
+  def init(f) do
+    Process.send_after(self(), :refresh, @interval)
+    {:ok, f}
+  end
+
+  @impl true
+  def handle_info(:refresh, f) do
+    case Req.get(@url) do
+      {:ok, %{status: 200, body: body}} -> Featurevisor.set_datafile(f, body, true)
+      _ -> Logger.warning("Could not refresh datafile")
+    end
+
+    Process.send_after(self(), :refresh, @interval)
+    {:noreply, f}
+  end
+end
+```
+
+A failed fetch keeps the previous datafile. `set_datafile` does not raise for an invalid datafile, it reports it through diagnostics. Stop the process when you close the instance. Each accepted update emits [`:datafile_set`](#datafile-set).
+
+## Child instances
+
+A server handles many users at once, so give each request a child with its own context:
+
+```elixir
+child =
+  Featurevisor.spawn(f, %{
+    "userId" => "user-4",
+    "country" => "nl"
+  })
+
+Featurevisor.Child.enabled?(child, "checkout")
+```
+
+- The child copies the parent's context keys when it is spawned, and its own values win. Keys the parent adds later still reach it.
+- Sticky values are not inherited. Pass `sticky_features` and `sticky_variables` as the third argument when the child needs some.
+- `Featurevisor.Child` has the parent's evaluation functions, plus `get_context`, `set_context`, `set_sticky_features`, `set_sticky_variables`, `on` and `close`.
+- `Featurevisor.Child.close/1` removes the child's listeners, including the ones it registered on its parent.
+
+## Events
+
+`Featurevisor.on/3` subscribes to an event and returns a function that unsubscribes, safe to call more than once. The callback receives the event's details as a map.
+
+### `datafile_set`
+
+Emitted for every accepted datafile:
+
+```elixir
+unsubscribe =
+  Featurevisor.on(f, :datafile_set, fn details ->
+    # details.revision, details.previousRevision, details.replaced,
+    # details.features and details.variables: evaluate them again
+  end)
+
+unsubscribe.()
+```
+
+`replaced` says whether the datafile replaced the previous one or merged into it. `features` and `variables` list the keys whose results may have changed: those added, updated or removed, and those that depend on them through conditions, segments and composition sources, however indirectly. `sections` lists the changed entries of each [datafile section](#read-the-datafile-from-a-module), such as `schemas`.
+
+### `context_set`
+
+Emitted by `set_context`, with the new `context` and `replaced`.
+
+### `sticky_features_set`
+
+Emitted by `set_sticky_features`, with `features`, every feature that had a sticky value before the call or has one after it, and `replaced`.
+
+### `sticky_variables_set`
+
+Emitted by `set_sticky_variables`, with `variables` and `replaced`.
+
+### `error`
+
+Emitted for every diagnostic at `:error`, with the `diagnostic`.
 
 ## Diagnostics
 
-Diagnostics are the only SDK observability API. There is no separate logger handler.
+The SDK reports what happens during evaluation as diagnostics, at one of five levels: `:fatal`, `:error`, `:warn`, `:info` and `:debug`. By default, those at `:info` and above go to `Logger`, and errors to standard error, with a `[Featurevisor]` prefix.
 
-### Levels
-
-The levels are `:fatal`, `:error`, `:warn`, `:info`, and `:debug`.
-
-```elixir
-Featurevisor.set_log_level(f, :warn)
-```
-
-### Handler
+`:debug` shows how each value was evaluated, which helps when a result surprises you. Set the level when creating the instance, or later with `set_log_level`. To send diagnostics somewhere else, pass a handler:
 
 ```elixir
 f = Featurevisor.create_featurevisor(%{
   datafile: datafile,
   log_level: :warn,
   on_diagnostic: fn diagnostic ->
-    Logger.warning("#{diagnostic.code}: #{diagnostic.message}")
+    # send diagnostic.level, code, message and details to your observability system
   end
 })
+
+Featurevisor.set_log_level(f, :debug)
 ```
 
-Every `Featurevisor.Diagnostic` contains `level`, `code`, `message`, and an always present `details` map. Error diagnostics also emit the `:error` event.
+Every `Featurevisor.Diagnostic` has a `level`, a `code`, a `message` and a `details` map. Values about an evaluation, such as `featureKey`, `variableKey`, `reason` and `evaluation`, are in `details`. The module, module name and original error say where an error came from, when known.
 
-Malformed stringified selector JSON fails that complete selector, including through negated segment aliases, without rejecting the accepted datafile or affecting unrelated entities. A broken root reports `:conditions_unmet`. The error level `conditions_parse_error` diagnostic appears once per malformed selector per incoming entity load: during schema version 2 setting, after accepted storage, or on the first schema version 4 entity read, after caching. Its details contain exactly `conditions`, `entityType` and `entityKey`. There is no location field. Diagnostic callbacks can safely reenter getters.
+### Evaluation errors
 
-Featurevisor project linting enforces the portable regular expression subset shared by all SDKs. The Elixir runtime treats the `g` flag as a compatibility no op. Invalid patterns or flags produce a `condition_match_error` diagnostic and do not match.
+`conditions_parse_error` is an `:error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `set_datafile` for v3 datafiles. Its `details` contain `conditions` with the raw string, `entityType` and `entityKey`.
 
-## Events
+The whole malformed selector evaluates to `false`, even under `not`, while other entities keep working and `set_datafile` returns `true` for an otherwise valid datafile. A malformed root gate is unmet and reports `:conditions_unmet`.
 
-Register event callbacks with `Featurevisor.on/3`. The returned unsubscribe function is idempotent.
+Regular expression conditions follow Featurevisor's portable subset, which project linting enforces. The `g` flag does nothing here, and an invalid pattern or flag reports `condition_match_error` and does not match.
 
-```elixir
-unsubscribe = Featurevisor.on(f, :datafile_set, fn details ->
-  IO.inspect(details, label: "datafile changed")
-end)
-
-unsubscribe.()
-```
-
-Supported events are:
-
-- `:datafile_set`
-- `:context_set`
-- `:sticky_features_set`
-- `:sticky_variables_set`
-- `:error`
-
-The `:datafile_set` details include changed `features` and `variables`, including dependants affected by changed feature, variable and segment conditions or composition sources. Additions and removals propagate through transitive mixed dependencies.
+Dependency cycles fail the whole evaluation with reason `:error`. SDK evaluation errors return the ordinary `false` or `nil` result, and other entities keep working.
 
 ## Evaluation details
 
-Use detailed methods when you need reasons, rule keys, bucket values, or matched definitions:
+The `evaluate` functions return how a value was reached, not only the value:
 
 ```elixir
-flag = Featurevisor.evaluate_flag(f, "checkout", context)
-variation = Featurevisor.evaluate_variation(f, "checkout", context)
-variable = Featurevisor.evaluate_variable(f, "checkout", "title", context)
-global_variable = Featurevisor.evaluate_global_variable(f, "supportEmail", context)
+Featurevisor.evaluate_flag(f, "checkout", context)
+Featurevisor.evaluate_variation(f, "pricing", context)
+Featurevisor.evaluate_variable(f, "buyButton", "label", context)
+Featurevisor.evaluate_global_variable(f, "supportEmail", context)
 ```
 
-Each method returns a `Featurevisor.Evaluation` struct. Common fields include `type`, `reason`, entity keys, `conditions`, selected rule and force metadata, value and schema metadata, and matched override keys, paths and indexes. Accumulation includes `variable_override_paths`. Unmet root conditions use `:conditions_unmet`. Successful compositions use `:variable_composed`. Use `Featurevisor.Evaluation.to_map/1` for camelCase wire field names.
+For `user-4`, `evaluate_flag` returns a `Featurevisor.Evaluation` with these fields set:
+
+| Field          | Value               |
+| -------------- | ------------------- |
+| `type`         | `:flag`             |
+| `feature_key`  | `"checkout"`        |
+| `reason`       | `:rule`             |
+| `bucket_key`   | `"user-4.checkout"` |
+| `bucket_value` | `89312`             |
+| `rule_key`     | `"netherlands"`     |
+| `enabled`      | `true`              |
+
+Every evaluation has a type and a reason. The others are `nil` unless they apply:
+
+- `feature_key`, `nil` for global variables
+- `bucket_key` and `bucket_value`, from 0 to 100,000, and the `rule_key` that matched
+- `enabled`, `variation` and `variation_value`
+- `variable_key`, `variable_value`, `variable_schema` and the global variable's definition
+- `variable_override_key` and `variable_override_index` when a keyed override matched, and `variable_override_path` for a nested one
+- `variable_override_paths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
+- `conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
+- `error` when evaluation failed
+
+`Featurevisor.Evaluation.to_map/1` gives it with the camel case names JSON uses.
+
+### Evaluation reasons
+
+[Test specs](https://featurevisor.com/docs/testing/) can assert them, written as JSON writes them, without the colon.
+
+| Reason                         | Meaning                                                                          |
+| ------------------------------ | -------------------------------------------------------------------------------- |
+| `:feature_not_found`           | The feature is not in the datafile                                               |
+| `:disabled`                    | The feature is disabled                                                          |
+| `:no_variations`               | A variation was requested from a feature without variations                      |
+| `:variation_disabled`          | A disabled feature returned its `disabledVariationValue`                         |
+| `:variable_not_found`          | The feature variable or global variable is not in the datafile                   |
+| `:variable_default`            | The variable returned its default value                                          |
+| `:variable_composed`           | A global variable read its composition sources with no override match            |
+| `:variable_disabled`           | A disabled feature returned the variable's disabled value                        |
+| `:variable_override_variation` | A feature variable override matched inside a variation                           |
+| `:variable_override_rule`      | A feature variable override or global variable override matched                  |
+| `:conditions_unmet`            | Root conditions did not match. See `conditions`                                  |
+| `:no_match`                    | No rule, allocation or variation matched, or the bucket fell outside the rollout |
+| `:forced`                      | A `force` entry supplied the result                                              |
+| `:sticky`                      | A sticky value supplied the result                                               |
+| `:rule`                        | A matching rule supplied the result                                              |
+| `:allocated`                   | Bucketing allocated the result                                                   |
+| `:error`                       | Evaluation failed. See `error`                                                   |
 
 ## Modules
 
-The before evaluation and after evaluation phases each use the module membership at the start of that phase. Where an evaluation uses bucketing, the bucket key and bucket value phases each use their own starting membership. Adding or removing a module during a phase does not change the iteration already in progress. The next phase uses the membership then installed. A module added before the after phase can receive after callbacks for evaluations already in progress, even if it did not receive their before callbacks. A module removed before the after phase receives no after callback.
-
-Module options expose `dependency_of` on internal reads. It identifies the immediate requesting evaluation with `type`, optional `feature_key` and optional `variable_key`. `dependency_purpose` is `:condition` or `:composition`. Independent application calls have neither marker and never receive private session state. Memoization is local to a public call and separates purposes, requester identities, context and current instance state.
-
-Modules extend evaluation and lifecycle behaviour without changing evaluation methods.
+A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Set the callbacks you need on a `Featurevisor.Module`:
 
 ```elixir
 module = %Featurevisor.Module{
   name: "audit",
   setup: fn api ->
-    IO.puts("Revision: #{api.get_revision.()}")
+    IO.puts("Ready for revision #{api.get_revision.()}")
   end,
   before_evaluation: fn options ->
-    %{options | context: Map.put_new(options.context, "service", "checkout")}
-  end,
-  bucket_value: fn options ->
-    options.bucket_value
+    # options.type, options.feature_key, options.variable_key and options.context
+    %{options | context: Map.put(options.context, "plan", "paid")}
   end,
   after_evaluation: fn evaluation, _options ->
     evaluation
   end,
+  # between 0 and 100,000
+  bucket_value: fn options ->
+    options.bucket_value
+  end,
   close: fn ->
+    # clean up when the instance closes
     :ok
   end
 }
-
-remove = Featurevisor.add_module(f, module)
-remove.()
 ```
 
-Module callbacks are `setup`, `before_evaluation`, `bucket_key`, `bucket_value`, `after_evaluation`, and `close`. Evaluation callbacks run in registration order and surround the complete evaluation once, including accumulating global override programs. Condition dependencies and composition sources use the same module pipeline. Callback option maps use idiomatic snake case keys such as `bucket_key` and `bucket_value`.
+`before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a feature key is a global one. A module without either, or the bucket callbacks, costs evaluations nothing.
 
-Named duplicates are rejected with a `duplicate_module` diagnostic. A failed setup is removed, its diagnostic subscriptions are cleared, and its close callback is invoked.
+The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
-The API a module's `setup` receives also reads a datafile's sections, the top level keys besides Featurevisor's own whose values are objects, such as `schemas`. `get_entry` returns an entry, or nil, and `get_entry_keys` lists a section's keys. Sections are stored by entry beside features, so a snapshot read copies none of them. `match_conditions` answers a package's own conditions with the instance's engine, segments and feature leaves included, and its `readers` answer leaves only the package knows, such as `input`, with `{:ok, value}`, or `:error` for no value. `evaluate.(%{type: type, key: key, context: context}, fn scope -> ... end)` evaluates a package's own entry as a getter evaluates a feature: every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the function answers with `Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)` read the context the modules leave, in one dependency session. The function's result is returned. Feature and variable leaves reach modules as dependencies, whose `dependency_of` names the package's entry by `type` and `key`. `Featurevisor.has_module?/2` tells whether a module of a name is registered. This is how [schemas](#schemas) read their schemas.
+### Dependency evaluations
 
-## Child instance
+[Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options carry `dependency_of`, naming the requesting evaluation, and `dependency_purpose`, `:condition` for an eligibility check and `:composition` for a consumed member value. Direct calls have neither.
 
-A child has isolated context, sticky state, and local listeners while sharing its parent's datafile, modules, and diagnostics.
+When tracking consumed evaluations, skip eligibility checks, not every read with `dependency_of`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+
+### Register a module
+
+Pass modules when creating the instance, or add them later:
 
 ```elixir
-child = Featurevisor.spawn(
-  f,
-  %{"accountId" => "account-123"},
-  %{sticky_features: sticky_features, sticky_variables: sticky_variables}
-)
+f = Featurevisor.create_featurevisor(%{modules: [module]})
 
-Featurevisor.Child.enabled?(child, "checkout", %{"userId" => "user-456"})
-Featurevisor.Child.get_variation(child, "checkout")
-Featurevisor.Child.get_variable(child, "checkout", "title")
-Featurevisor.Child.get_variable_string(child, "checkout", "title")
-Featurevisor.Child.get_global_variable(child, "supportEmail")
-Featurevisor.Child.get_feature_evaluations(child)
-Featurevisor.Child.get_global_variable_evaluations(child)
+remove = Featurevisor.add_module(f, tracking_module)
 
-Featurevisor.Child.close(child)
+# later
+remove.()
+Featurevisor.remove_module(f, "audit")
 ```
 
-Existing parent context keys are snapshotted when the child is created. Parent keys added later are inherited. Child context wins over parent context, and per evaluation context wins over child context.
+A module whose name is already registered is not added, and reports `duplicate_module`. `Featurevisor.has_module?/2` says whether a module of a name is registered. A module whose `setup` fails is removed again, and its `close` runs.
+
+### Read the datafile from a module
+
+A package, such as [schemas](#schemas), reads the datafile through the API `setup` receives:
+
+- `api.get_entry.(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, or `nil`, and `api.get_entry_keys.(section)` lists a section's keys.
+- `api.match_conditions.(conditions, context, readers: readers)` answers the package's own conditions with the instance's engine, segments and feature leaves included. Readers answer leaves only the package knows, such as `input`, with `{:ok, value}`, or `:error` for no value.
+- `api.evaluate.(%{type: type, key: key, context: context}, fn scope -> ... end)` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the function answers with `Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)` read the context the modules leave, in one dependency session.
+
+Feature and variable leaves reach modules as dependencies, whose `dependency_of` names the package's entry by `type` and `key`.
+
+## Schemas
+
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have, and the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
+
+### Create a schemas instance
+
+They are a separate Hex package, released with the same version as the SDK:
+
+```elixir
+def deps do
+  [
+    {:featurevisor, "~> 2.0"},
+    {:featurevisor_schemas, "~> 2.0"}
+  ]
+end
+```
+
+Create it from the SDK instance, not a child. Call it `s`, as the SDK instance is `f`:
+
+```elixir
+s = FeaturevisorSchemas.create(f)
+```
+
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. It and its handles are plain terms, safe to keep in application state and share between processes.
+
+### Validate a value
+
+```elixir
+sign_up = %{
+  "email" => "user-1@example.com",
+  "displayName" => "A",
+  "country" => "nl"
+}
+
+case FeaturevisorSchemas.validate(s, "signUp", sign_up) do
+  {:ok, sign_up} -> create_account(sign_up)
+  {:error, issues} -> render_errors(issues)
+end
+```
+
+- `FeaturevisorSchemas.validate(s, key, value, context: context)` returns `{:ok, value}` or `{:error, issues}`. It never coerces, fills defaults or strips keys.
+- `FeaturevisorSchemas.valid?/4` returns a boolean, and `validate!/4` returns the value or raises `FeaturevisorSchemas.ValidationError` with the issues.
+- `:context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
+- A validation runs as the schema's own evaluation, so a [module](#modules)'s `before_evaluation` sees it, with `type` `schema` and the schema's `key`, and context the module adds reaches every condition, as it does for flags.
+- `FeaturevisorSchemas.keys(s)` lists the schemas the datafile has, and `FeaturevisorSchemas.has?(s, key)` says whether it has one.
+
+A value can be maps with string or atom keys, lists, primitives and structs. Lengths count code points, as the other SDKs do, where `String.length/1` counts graphemes.
+
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `:warn`, once per key.
+
+### Read the issues
+
+Every `FeaturevisorSchemas.Issue` has a `message`, a `path` of object keys and list indices, the `code` of the rule that failed, its `params`, and the `schema` validated. It encodes to JSON for an error response.
+
+Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `mutation`.
+
+| Code                               | Raised when                                                           |
+| ---------------------------------- | --------------------------------------------------------------------- |
+| `type`                             | The value has another type                                            |
+| `const`, `enum`                    | The value is not one allowed                                          |
+| `minimum`, `maximum`               | A number is out of range                                              |
+| `minLength`, `maxLength`           | A string is too short or too long                                     |
+| `pattern`, `format`                | A string has the wrong shape                                          |
+| `minItems`, `maxItems`             | An array has too few or too many items                                |
+| `uniqueItems`                      | An array repeats an item                                              |
+| `required`, `additionalProperties` | A key is missing, or there is one it does not allow                   |
+| `oneOf`                            | No branch matches, or more than one does                              |
+| `refine`                           | An `issues` entry matches, or a [check in code](#check-in-code) fails |
+| `refineError`                      | A check in code fails with an error, or the schema cannot be applied  |
+| `schemaNotFound`                   | The datafile has no such schema or field                              |
+
+`FeaturevisorSchemas.flatten(issues)` groups the messages by field, in the shape of Zod's `flattenError`:
+
+```elixir
+{:error, issues} ->
+  # %{form_errors: [], field_errors: %{"displayName" => ["..."]}}
+  conn |> put_status(422) |> json(FeaturevisorSchemas.flatten(issues))
+```
+
+### Get a handle
+
+`FeaturevisorSchemas.get(s, key)` gives the schema's handle, which `FeaturevisorSchemas.Handle` reads:
+
+```elixir
+alias FeaturevisorSchemas.Handle
+
+sign_up = FeaturevisorSchemas.get(s, "signUp")
+```
+
+A handle reads the current datafile whenever it is used, so keep one for the life of the application.
+
+| Function                                            | What it gives                                                        |
+| --------------------------------------------------- | -------------------------------------------------------------------- |
+| `validate`, `valid?`, `validate!`                   | As on `FeaturevisorSchemas`, without the key                         |
+| `at(handle, path)`                                  | The handle of one field, such as `at(sign_up, "displayName")`        |
+| `fields`, `field_keys`                              | An object's fields' handles and names, in [order](#read-annotations) |
+| `constraints`, `field_constraints`                  | HTML validation attributes, [below](#read-constraints-and-choices)   |
+| `options`, `field_options`, `option(handle, value)` | Its choices, and one of them by value                                |
+| `kind`                                              | What its rules make the field, such as `"select"`                    |
+| `annotations`                                       | Its [annotations](#read-annotations)                                 |
+| `with_input(handle, input, context: context)`       | The same handle with an [input](#follow-the-values-typed-so-far)     |
+| `reads`                                             | The fields its rules' conditions read                                |
+| `subscribe(handle, listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema |
+| `key`, `path`, `name`                               | The schema's key, and the field's path and own name                  |
+
+`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+
+### Read constraints and choices
+
+`Handle.constraints/1` gives a `FeaturevisorSchemas.Constraints`, named after HTML attributes:
+
+```elixir
+constraints = sign_up |> Handle.at("displayName") |> Handle.constraints()
+# %FeaturevisorSchemas.Constraints{required: true, min_length: 2, max_length: 40}
+
+FeaturevisorSchemas.Constraints.attributes(constraints)
+# %{required: true, minlength: 2, maxlength: 40}, for a template
+```
+
+- `required`, when the key is required, so an input left empty fails
+- `min_length` and `max_length`, from the same rules on a string
+- `min` and `max`, from `minimum` and `maximum` on a number
+- `step` of 1, for an `integer`
+- `multiple`, for an array, such as a multiple select
+
+`Handle.options/1` lists a field's choices in the order of its rules, each a `FeaturevisorSchemas.Option` with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `Handle.option/2` finds one, for showing a value saved earlier:
+
+```elixir
+country = Handle.at(sign_up, "country")
+
+Handle.options(country)             # nl, de and be
+Handle.option(country, "nl").title  # "Netherlands"
+Handle.option(country, "fr")        # nil
+```
+
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `Handle.kind/1` answers the switch every generic form writes, from the field's rules alone: `text`, `date-time`, `version`, `number`, `boolean`, `select`, `multiselect`, `object` or `list`. Your own annotation, such as `input: select`, still wins over it.
+
+### Read annotations
+
+A handle's `annotations` are its node's own, and `fields` gives an object's fields in its `order`:
+
+```elixir
+Handle.annotations(sign_up)["title"] # "Create your account"
+
+sign_up |> Handle.fields() |> Enum.map(&Handle.path/1)
+# ["displayName", "email", "country"]
+```
+
+Fields an `order` annotation leaves out come after it, in key order, since maps keep none. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
+
+### Choose the messages
+
+`:messages` on `create` words every schema's issues, per code, as text with placeholders or a function of the params and the `FeaturevisorSchemas.MessageInfo`:
+
+```elixir
+s = FeaturevisorSchemas.create(f, messages: %{"required" => "This field is required"})
+```
+
+`:messages` on `FeaturevisorSchemas.get/3` words one form, by field and code, such as `messages: %{"displayName" => %{"minLength" => "Use {minLength} characters or more"}}`. For each issue, the first of these that words it wins:
+
+1. A check in code's own message, then the form's.
+2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
+3. The application's, from `create`.
+4. The default, in English.
+
+`:translate` on `create` gets each issue, with the message chosen, and returns what the issue says, or `nil` to keep it. Keep the text in your translation system, such as Gettext, and let schemas and messages hold keys, such as `errors.required`, which `translate` turns into text.
+
+### Check in code
+
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `:refine`, each a `FeaturevisorSchemas.Refinement` with a key, a path and a check:
+
+```elixir
+sign_up =
+  FeaturevisorSchemas.get(s, "signUp",
+    refine: [
+      %FeaturevisorSchemas.Refinement{
+        key: "nameAvailable",
+        path: "displayName",
+        message: "That display name is taken",
+        check: fn name, _info -> Accounts.name_available?(name) end
+      }
+    ]
+  )
+
+Handle.validate(sign_up, value)
+```
+
+- A check gets the value at its path, and a `FeaturevisorSchemas.CheckInfo` with the whole `input` and the `context`. It returns `true` when the value passes.
+- It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
+- Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns `{:error, reason}`, raises or exits gives `refineError`, and validation fails closed.
+- Checks run in order, in the calling process. `reads: ["country"]` names fields a check reads, so it waits for them to pass.
+
+### Options from your application
+
+Some lists only your application can answer for, such as cities for a `city` field. Give a handle a `FeaturevisorSchemas.OptionSource` in `:option_sources`, with a key, a path, and a `search`, a `lookup` or both:
+
+```elixir
+cities = %FeaturevisorSchemas.OptionSource{
+  key: "cities",
+  path: "city",
+  reads: ["country"],
+  message: "Choose a city from the list",
+  search: fn query, info -> {:ok, Places.search_cities(info.input["country"], query)} end,
+  lookup: fn city, info ->
+    case Places.find_city(info.input["country"], city) do
+      nil -> :error
+      found -> {:ok, %{"title" => found.name}}
+    end
+  end
+}
+
+city =
+  s
+  |> FeaturevisorSchemas.get("signUp", option_sources: [cities])
+  |> Handle.with_input(%{"country" => "nl"})
+  |> Handle.at("city")
+
+{:ok, suggestions} = Handle.search(city, "am")
+# Amsterdam and Amersfoort
+```
+
+- `search` returns `{:ok, choices}`, each a value or a map with a `"value"`. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `Handle.searchable?/1` says whether a field has one.
+- `lookup` returns what the source says about a value, `{:ok, fields}` when found, or `:error` when there is none. A handle's `lookup` returns the schema's own choice first, then the source's.
+- Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message.
+
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `Handle.with_input/3` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```elixir
+values = %{
+  "accountType" => "business",
+  "country" => "nl"
+}
+
+(sign_up |> Handle.at("taxId") |> Handle.constraints()).required                                 # false
+(sign_up |> Handle.with_input(values) |> Handle.at("taxId") |> Handle.constraints()).required    # true
+```
+
+Every function follows the input, at every depth. `Handle.reads/1` lists the fields the conditions of a handle's mutations and issues read, so a LiveView can validate again only when one of them changes.
+
+### Validate on the server
+
+`validate` checks a request before it reaches your code:
+
+```elixir
+def create(conn, params) do
+  case FeaturevisorSchemas.validate(s, "signUp", params) do
+    {:ok, params} ->
+      json(conn, Accounts.create!(params))
+
+    {:error, issues} ->
+      conn |> put_status(422) |> json(FeaturevisorSchemas.flatten(issues))
+  end
+end
+```
+
+A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree.
+
+### Listen for changes
+
+`Handle.subscribe/2` calls back when a new datafile changes the schema, and returns a function that stops it:
+
+```elixir
+pid = self()
+stop = s |> FeaturevisorSchemas.get("signUp") |> Handle.subscribe(fn -> send(pid, :schema_changed) end)
+```
+
+A datafile whose schema is unchanged calls nothing. `FeaturevisorSchemas.close(s)` removes its module from the Featurevisor instance.
+
+### Patterns
+
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
 
 ## Close
 
-Close an instance when its owner stops:
+`Featurevisor.close/1` removes event listeners and closes modules, and `Featurevisor.Child.close/1` does the same for a child:
 
 ```elixir
 Featurevisor.close(f)
 ```
 
-Close invokes module close callbacks and removes listeners, diagnostic subscriptions, and caches. Calling close more than once is safe.
-
-An evaluation already in progress can finish using its retained datafile. Its resources are released when it finishes.
-
-Do not call `close/1` directly for a supervised instance. Stop its supervisor or remove its child instead. A closed handle evaluates against an empty datafile, so flags return `false`, variations and variables return `nil`, and the revision returns `"unknown"`.
+Closing more than once does nothing more. An evaluation already in progress finishes with the datafile it read. Do not close a supervised instance yourself: stop its supervisor or remove it as a child. A closed handle evaluates against an empty datafile, so flags return `false`, variations and variables return `nil`, and the revision is `"unknown"`.
 
 ## OpenFeature
 
@@ -565,7 +900,7 @@ client = OpenFeature.get_client()
 
 enabled =
   OpenFeature.Client.get_boolean_value(client, "checkout", false,
-    context: %{"targetingKey" => "user-123"}
+    context: %{"targetingKey" => "user-4"}
   )
 ```
 
@@ -577,12 +912,12 @@ provider = FeaturevisorOpenFeature.Provider.new(featurevisor: f)
 
 OpenFeature uses one flag key while Featurevisor supports flags, variations, feature variables, and global variables:
 
-| OpenFeature key | Featurevisor evaluation |
-| --- | --- |
-| `checkout` | Flag for feature `checkout` |
-| `checkout:variation` | Variation for feature `checkout` |
-| `checkout:title` | Variable `title` inside feature `checkout` |
-| `variable:supportEmail` | Global variable `supportEmail` |
+| OpenFeature key         | Featurevisor evaluation                    |
+| ----------------------- | ------------------------------------------ |
+| `checkout`              | Flag for feature `checkout`                |
+| `checkout:variation`    | Variation for feature `checkout`           |
+| `buyButton:label`       | Variable `title` inside feature `checkout` |
+| `variable:supportEmail` | Global variable `supportEmail`             |
 
 `targeting_key_field`, `key_separator`, `variation_key`, and `global_variable_prefix` customize this mapping. The targeting key maps to `userId` by default. The global variable prefix defaults to `variable` and cannot contain the separator.
 
@@ -595,100 +930,6 @@ The OpenFeature Elixir SDK does not currently expose provider tracking. Featurev
 An invalid initial datafile makes provider initialization return `{:error, :parse_error}`, independently of `log_level`. A valid update restores evaluation health. Initialize or register the provider again after a failed registration. Shutdown removes provider subscriptions and closes only an owned instance.
 
 See the [OpenFeature provider guide](https://featurevisor.com/docs/sdks/openfeature/) for the shared key convention and providers for other languages.
-
-## Schemas
-
-Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/) a datafile carries, such as a sign up form's params, with the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript. They are a separate Hex package, with the same version as the SDK:
-
-```elixir
-def deps do
-  [
-    {:featurevisor, "~> 2.0"},
-    {:featurevisor_schemas, "~> 2.0"}
-  ]
-end
-```
-
-Create one Schemas instance per Featurevisor instance, and validate by a schema's key:
-
-```elixir
-schemas = FeaturevisorSchemas.create(f)
-
-case FeaturevisorSchemas.validate(schemas, "signUp", params) do
-  {:ok, params} ->
-    create_account(params)
-
-  {:error, issues} ->
-    conn |> put_status(422) |> json(FeaturevisorSchemas.flatten(issues))
-end
-```
-
-A value can be maps with string or atom keys, lists, primitives and structs. `validate!/4` returns the value or raises `FeaturevisorSchemas.ValidationError` with the issues. `flatten/1` groups the messages by field name, such as `displayName` or `items.0.name`, as `%{form_errors: [...], field_errors: %{...}}`. Each `FeaturevisorSchemas.Issue` has its `message`, `path`, `code`, `params` and `schema`, and encodes to JSON.
-
-Every call reads the current datafile, so a new datafile takes effect at the next validation. A `:context` given to a call, such as `context: %{"country" => "nl"}`, is merged over the instance's, for rules that change by segment. Validation runs as the schema's evaluation, so a module's `before_evaluation` sees `type` `schema` and the schema's `key`, and context it adds reaches every condition, as it does for flags. The instance and its handles are plain terms, safe to keep in application state and share between processes. Lengths count code points, as the other SDKs do, where `String.length/1` counts graphemes.
-
-### Handles
-
-`FeaturevisorSchemas.get(schemas, "signUp")` returns a schema's handle, and `FeaturevisorSchemas.Handle.at/2` a field's, such as `address.city` or `items[].name`. A handle describes what its rules imply for rendering a form:
-
-```elixir
-alias FeaturevisorSchemas.Handle
-
-sign_up = FeaturevisorSchemas.get(schemas, "signUp")
-
-Handle.field_keys(sign_up)                            # those the order annotation lists, then the rest
-Handle.constraints(Handle.at(sign_up, "displayName")) # required, min_length and max_length
-Handle.options(Handle.at(sign_up, "accountType"))     # personal and business, with their titles
-Handle.kind(Handle.at(sign_up, "accountType"))        # "select"
-```
-
-`FeaturevisorSchemas.Constraints.attributes/1` gives them as HTML attributes, such as `required` and `maxlength`, for a template. `Handle.with_input/3` returns the same handle for the values a form has so far, so its members describe the rules every matching mutation sets, such as a VAT number that becomes required for a business account. Without an `order` annotation, field keys come in key order, since maps keep none.
-
-### Messages
-
-Issues are worded by the form's messages, then the schema's, then the application's, then a default in English:
-
-```elixir
-schemas =
-  FeaturevisorSchemas.create(f,
-    messages: %{"required" => "{title} is required"},
-    translate: fn issue, _info -> Gettext.dgettext(MyApp.Gettext, "schemas", issue.code) end
-  )
-```
-
-A message can also be a function of the params and the `FeaturevisorSchemas.MessageInfo`. A translator returning nil keeps the chosen message. A form's messages by field go to `FeaturevisorSchemas.get(schemas, "signUp", messages: %{"password" => %{"minLength" => "Use {minLength} characters or more"}})`.
-
-### Checks in code
-
-Refinements check what rules cannot express, and option sources check a value against choices from the application. Both run after the rules, only where the rules found nothing:
-
-```elixir
-sign_up =
-  FeaturevisorSchemas.get(schemas, "signUp",
-    refine: [
-      %FeaturevisorSchemas.Refinement{
-        key: "usernameFree",
-        path: "username",
-        check: fn username, _info -> not Accounts.username_taken?(username) end
-      }
-    ],
-    option_sources: [
-      %FeaturevisorSchemas.OptionSource{
-        key: "cities",
-        path: "city",
-        lookup: fn slug, _info ->
-          with %City{name: name} <- Places.get_city(slug), do: {:ok, %{"title" => name}}, else: (_ -> :error)
-        end
-      }
-    ]
-  )
-```
-
-Checks run in order. A lookup that returns `:error` reports `enum`, and a check that returns `{:error, reason}`, raises or exits reports `refineError`. `Handle.search/3` on the field's handle returns the source's suggestions. `FeaturevisorSchemas.close/1` removes the module from the Featurevisor instance.
-
-### Patterns
-
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
 
 ## CLI usage
 
@@ -774,7 +1015,9 @@ Repeat `--populate-uuid=<key>` or `--populate-uuid <key>` to generate UUID value
 
 <a id="getting-all-evaluations"></a>
 
-The aggregate evaluation reference has moved to [Getting evaluations](#getting-evaluations).
+<a id="getting-evaluations"></a>
+
+The aggregate evaluation reference has moved to [Evaluate everything at once](#evaluate-everything-at-once).
 
 ## Development
 
