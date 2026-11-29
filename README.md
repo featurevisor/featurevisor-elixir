@@ -592,6 +592,8 @@ module = %Featurevisor.Module{
 
 `before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a feature key is a global one. A module without either, or the bucket callbacks, costs evaluations nothing.
 
+`before_evaluation` also runs when a [schema](#schemas) validates, with `type` `schema` and the schema's `key` instead of a feature key, so context it adds reaches the schema's conditions too. `after_evaluation` does not run then, since a validation's result is not an evaluation. Check `type` before reading the keys.
+
 The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
 ### Dependency evaluations
