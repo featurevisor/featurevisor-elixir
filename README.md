@@ -656,14 +656,14 @@ It holds no copy of the schemas. Every call reads the datafile `f` has now, so a
 ### Validate a value
 
 ```elixir
-sign_up = %{
+value = %{
   "email" => "user-1@example.com",
   "displayName" => "A",
   "country" => "nl"
 }
 
-case FeaturevisorSchemas.validate(s, "signUp", sign_up) do
-  {:ok, sign_up} -> create_account(sign_up)
+case FeaturevisorSchemas.validate(s, "signUp", value) do
+  {:ok, value} -> create_account(value)
   {:error, issues} -> render_errors(issues)
 end
 ```
@@ -709,7 +709,7 @@ Validation reports every issue it finds, so a form can mark every field at once.
 
 ### Get a handle
 
-`FeaturevisorSchemas.get(s, key)` gives the schema's handle, which `FeaturevisorSchemas.Handle` reads:
+A handle is one schema as a term your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. `FeaturevisorSchemas.get(s, key)` gives one, and `FeaturevisorSchemas.Handle` reads it:
 
 ```elixir
 alias FeaturevisorSchemas.Handle
@@ -719,19 +719,19 @@ sign_up = FeaturevisorSchemas.get(s, "signUp")
 
 A handle reads the current datafile whenever it is used, so keep one for the life of the application.
 
-| Function                                            | What it gives                                                                    |
-| --------------------------------------------------- | -------------------------------------------------------------------------------- |
-| `validate`, `valid?`, `validate!`                   | As on `FeaturevisorSchemas`, without the key                                     |
-| `at(handle, path)`                                  | The handle of one field, such as `at(sign_up, "displayName")`                    |
-| `fields`                                            | An object's fields' handles, in [order](#read-annotations), each with its `name` |
-| `constraints`, `field_constraints`                  | HTML validation attributes, [below](#read-constraints-and-choices)               |
-| `options`, `field_options`, `option(handle, value)` | Its choices, and one of them by value                                            |
-| `kind`                                              | What its rules make the field, such as `"select"`                                |
-| `annotations`                                       | Its [annotations](#read-annotations)                                             |
-| `with_input(handle, input, context: context)`       | The same handle with an [input](#follow-the-values-typed-so-far)                 |
-| `reads`                                             | The fields its rules' conditions read                                            |
-| `subscribe(handle, listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema             |
-| `key`, `path`, `name`                               | The schema's key, and the field's path and own name                              |
+| Function                                            | What it gives                                                                                              |
+| --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `validate`, `valid?`, `validate!`                   | As on `FeaturevisorSchemas`, without the key                                                               |
+| `at(handle, path)`                                  | The handle of one field, such as `at(sign_up, "displayName")`                                              |
+| `fields`                                            | An object's fields' handles, in [order](#read-annotations), each with its `name`                           |
+| `constraints`, `field_constraints`                  | HTML validation attributes, by field path with `field_constraints`, [below](#read-constraints-and-choices) |
+| `options`, `field_options`, `option(handle, value)` | Its choices, by field path with `field_options`, and one choice by value                                   |
+| `kind`                                              | What its rules make the field, such as `"select"`                                                          |
+| `annotations`                                       | Its [annotations](#read-annotations)                                                                       |
+| `with_input(handle, input, context: context)`       | The same handle with an [input](#follow-the-values-typed-so-far)                                           |
+| `reads`                                             | The fields its rules' conditions read                                                                      |
+| `subscribe(handle, listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                       |
+| `key`, `path`, `name`                               | The schema's key, and the field's path and own name                                                        |
 
 `at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
 
@@ -778,6 +778,22 @@ sign_up |> Handle.fields() |> Enum.map(&Handle.path/1)
 
 `default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/#annotations) on Schemas writes them.
 
+### Follow the values typed so far
+
+A handle's constraints and choices describe the schema's own rules, which no condition changes. `Handle.with_input/3` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+
+```elixir
+values = %{
+  "accountType" => "business",
+  "country" => "nl"
+}
+
+(sign_up |> Handle.at("taxId") |> Handle.constraints()).required                                 # false
+(sign_up |> Handle.with_input(values) |> Handle.at("taxId") |> Handle.constraints()).required    # true
+```
+
+Every function follows the input, at every depth. `Handle.reads/1` lists the fields the conditions of a handle's mutations and issues read, `["accountType", "country", "confirmEmail", "email", "invites[].admin"]` for `signUp`, so a LiveView can validate again only when one of them changes.
+
 ### Choose the messages
 
 `:messages` on `create` words every schema's issues, per code, as text with placeholders or a function of the params and the `FeaturevisorSchemas.MessageInfo`:
@@ -793,11 +809,11 @@ s = FeaturevisorSchemas.create(f, messages: %{"required" => "This field is requi
 3. The application's, from `create`.
 4. The default, in English.
 
-`:translate` on `create` gets each issue, with the message chosen, and returns what the issue says, or `nil` to keep it. Keep the text in your translation system, such as Gettext, and let schemas and messages hold keys, such as `errors.required`, which `translate` turns into text.
+`:translate` on `create` gets each issue, with the message chosen, and returns what the issue says, or `nil` to keep it. With translations, `:messages` holds keys, such as `errors.required`, and `:translate` turns each into text, with Gettext for example.
 
 ### Check in code
 
-Some checks need your application, such as whether a display name is taken. Give them to a handle in `:refine`, each a `FeaturevisorSchemas.Refinement` with a key, a path and a check:
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `:refine`, each a `FeaturevisorSchemas.Refinement` with a key and a check, and the path it checks, a message and `reads` as it needs them:
 
 ```elixir
 sign_up =
@@ -818,7 +834,8 @@ Handle.validate(sign_up, value)
 - A check gets the value at its path, and a `FeaturevisorSchemas.CheckInfo` with the whole `input` and the `context`. It returns `true` when the value passes.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns `{:error, reason}`, raises or exits gives `refineError`, and validation fails closed.
-- Checks run in order, in the calling process. `reads: ["country"]` names fields a check reads, so it waits for them to pass.
+- Without a path, the check gets the whole value, and runs only when the value has no issue at all. `reads: ["country"]` names other fields whose issues hold it back too.
+- Checks run in order, in the calling process.
 
 ### Options from your application
 
@@ -852,22 +869,6 @@ city =
 - `search` returns `{:ok, choices}`, each a value or a map with a `"value"`. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `Handle.searchable?/1` says whether a field has one.
 - `lookup` returns what the source says about a value, `{:ok, fields}` when found, or `:error` when there is none. A handle's `lookup` returns the schema's own choice first, then the source's.
 - Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message.
-
-### Follow the values typed so far
-
-A handle's constraints and choices describe the schema's own rules, which no condition changes. `Handle.with_input/3` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
-
-```elixir
-values = %{
-  "accountType" => "business",
-  "country" => "nl"
-}
-
-(sign_up |> Handle.at("taxId") |> Handle.constraints()).required                                 # false
-(sign_up |> Handle.with_input(values) |> Handle.at("taxId") |> Handle.constraints()).required    # true
-```
-
-Every function follows the input, at every depth. `Handle.reads/1` lists the fields the conditions of a handle's mutations and issues read, so a LiveView can validate again only when one of them changes.
 
 ### Validate on the server
 

@@ -8,10 +8,11 @@ defmodule FeaturevisorSchemas.Paths do
 
   def index?(text), do: is_binary(text) and Regex.match?(@index, text)
 
-  defp step("*"), do: :values
+  # One classifier for a token: * is every value, a whole number an index, anything else a key.
+  defp step("*", _key), do: :values
 
-  defp step(text) do
-    if index?(text), do: {:index, String.to_integer(text)}, else: {:key, text}
+  defp step(text, key) do
+    if index?(text), do: {:index, String.to_integer(text)}, else: {:key, key}
   end
 
   def part({:key, key}), do: key
@@ -34,13 +35,8 @@ defmodule FeaturevisorSchemas.Paths do
         [inside] -> {inside, ""}
       end
 
-    bracket =
-      cond do
-        inside == "" -> :items
-        inside == "*" -> :values
-        index?(inside) -> {:index, String.to_integer(inside)}
-        true -> {:key, unquote_key(inside)}
-      end
+    # A token reads as what it is before its quotes come off, so ["0"] stays the key 0.
+    bracket = if inside == "", do: :items, else: step(inside, unquote_key(inside))
 
     parse(after_bracket, "", [bracket | steps])
   end
@@ -52,7 +48,7 @@ defmodule FeaturevisorSchemas.Paths do
   defp parse(<<byte, rest::binary>>, key, steps), do: parse(rest, key <> <<byte>>, steps)
 
   defp push(steps, ""), do: steps
-  defp push(steps, key), do: [step(key) | steps]
+  defp push(steps, key), do: [step(key, key) | steps]
 
   defp unquote_key(text) do
     text

@@ -254,6 +254,62 @@ defmodule FeaturevisorSchemas.SchemasTest do
     assert issue.message == "Vereist"
   end
 
+  test "passes over an application or form message that is neither text nor a function" do
+    f = instance()
+    schemas = FeaturevisorSchemas.create(f, messages: %{required: nil, minLength: 5})
+
+    {:error, issues} = FeaturevisorSchemas.validate(schemas, "signUp", %{"password" => "x"})
+
+    assert Enum.sort(Enum.map(issues, & &1.message)) == [
+             ~s|Value at "password" must be at least 8 characters long (got 1).|,
+             ~s|Value at "username" is required.|
+           ]
+
+    form =
+      FeaturevisorSchemas.get(schemas, "signUp", messages: %{"password" => %{"minLength" => 7}})
+
+    {:error, issues} = Handle.validate(form, %{"password" => "x", "username" => "ada"})
+
+    assert Enum.map(issues, & &1.message) == [
+             ~s|Value at "password" must be at least 8 characters long (got 1).|
+           ]
+  end
+
+  test "gives a field whose key starts with a digit the handle at gives" do
+    schemas =
+      FeaturevisorSchemas.create(
+        instance(%{
+          "account" => %{
+            "hash" => "a1",
+            "type" => "object",
+            "properties" => %{"2fa" => %{"type" => "boolean"}, "2024" => %{"type" => "string"}}
+          }
+        })
+      )
+
+    handle = FeaturevisorSchemas.get(schemas, "account")
+    fields = Handle.fields(handle)
+
+    assert Enum.find(fields, &(Handle.name(&1) == "2fa")) == Handle.at(handle, "2fa")
+    assert Enum.find(fields, &(Handle.name(&1) == "2024")) != Handle.at(handle, "2024")
+  end
+
+  test "selects a oneOf branch by kind, and reports no match for another kind" do
+    schemas =
+      FeaturevisorSchemas.create(
+        instance(%{
+          "either" => %{
+            "hash" => "e1",
+            "oneOf" => [%{"type" => "string", "minLength" => 2}, %{"type" => "number"}]
+          }
+        })
+      )
+
+    assert codes(FeaturevisorSchemas.validate(schemas, "either", "a")) == ["minLength"]
+    assert codes(FeaturevisorSchemas.validate(schemas, "either", 3)) == []
+    assert codes(FeaturevisorSchemas.validate(schemas, "either", true)) == ["oneOf"]
+  end
+
   test "runs refinements after the rules where they found nothing" do
     sign_up =
       FeaturevisorSchemas.get(FeaturevisorSchemas.create(instance()), "signUp",

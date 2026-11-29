@@ -5,9 +5,8 @@ defmodule FeaturevisorSchemas.Engine do
   # port of the JavaScript package's engine, as an interpreter. A run is
   # threaded through every step and returned, with its issues newest first.
 
-  alias FeaturevisorSchemas.{Issue, Messages, Patterns, Store, Values, Views}
+  alias FeaturevisorSchemas.{Issue, Messages, Paths, Patterns, Store, Values, Views}
 
-  # Issues after which an object's issues could not trust the values they compare.
   # Issues after which an object's issues could not trust the values they compare, format among
   # them, since the operators that read timestamps and versions cannot compare a value that is neither.
   @shape_codes ~w(type required enum const additionalProperties oneOf schemaNotFound format)
@@ -43,10 +42,7 @@ defmodule FeaturevisorSchemas.Engine do
         Messages.lookup(at.lookup.mpath ++ [mpath_part], at.lookup.scopes)
       )
 
-  def report(run, at, code, params, path \\ nil, found \\ nil, own \\ nil) do
-    path = path || at.path
-    found = found || at.lookup
-
+  def report(run, %{path: path, lookup: found}, code, params, own \\ nil) do
     run = %{
       run
       | failed: true,
@@ -201,40 +197,38 @@ defmodule FeaturevisorSchemas.Engine do
     end
   end
 
+  # The branch each kind selects, or nil when a branch's kinds are unknown or two branches share one.
+  defp select_branches(branches, store) do
+    branches
+    |> Enum.with_index()
+    |> Enum.reduce_while(%{}, fn {branch, index}, select ->
+      kinds =
+        with resolved when resolved != nil <- resolve_node(branch, store),
+             do: branch_kinds(resolved)
+
+      cond do
+        is_nil(kinds) -> {:halt, nil}
+        Enum.any?(kinds, &Map.has_key?(select, &1)) -> {:halt, nil}
+        true -> {:cont, Enum.reduce(kinds, select, &Map.put(&2, &1, index))}
+      end
+    end)
+  end
+
   defp validate_one_of(node, value, run, at) do
     if const_list?(node, run.store) do
       validate_const_list(node, value, run, at)
     else
       branches = node["oneOf"]
 
-      # The kinds each branch takes, read each time, since a branch's reference can resolve to another schema.
-      kinds =
-        Enum.map(branches, fn branch ->
-          case resolve_node(branch, run.store) do
-            nil -> nil
-            resolved -> branch_kinds(resolved)
-          end
-        end)
+      # One map from each kind to the branch that takes it, read each time, since a branch's
+      # reference can resolve to another schema. It proves the branches disjoint when no kind repeats.
+      select = select_branches(branches, run.store)
 
-      disjoint =
-        Enum.all?(kinds, & &1) and
-          kinds
-          |> Enum.with_index()
-          |> Enum.all?(fn {set, index} ->
-            kinds
-            |> Enum.with_index()
-            |> Enum.all?(fn {other, other_index} ->
-              other_index == index or MapSet.disjoint?(MapSet.new(set), MapSet.new(other))
-            end)
-          end)
-
-      if disjoint do
+      if select do
         # The value's type selects a branch, whose own issues are the ones reported.
-        kind = Values.kind_of(value)
-
-        case Enum.find_index(kinds, &(kind in &1)) do
-          nil -> report(run, at, "oneOf", %{"matches" => 0})
-          selected -> validate_node(Enum.at(branches, selected), value, run, at)
+        case Map.fetch(select, Values.kind_of(value)) do
+          :error -> report(run, at, "oneOf", %{"matches" => 0})
+          {:ok, selected} -> validate_node(Enum.at(branches, selected), value, run, at)
         end
       else
         matches =
@@ -381,7 +375,7 @@ defmodule FeaturevisorSchemas.Engine do
             mpath = at.lookup.mpath ++ [key]
             scopes = own_scopes(properties[key], length(mpath), run.store, at.lookup.scopes)
             found = Messages.lookup(mpath, scopes, title_of(properties[key], run.store))
-            report(run, at, "required", %{"key" => key}, at.path ++ [key], found)
+            report(run, position(at.path ++ [key], found), "required", %{"key" => key})
           end
         end)
       else
@@ -403,13 +397,13 @@ defmodule FeaturevisorSchemas.Engine do
         properties || additional != :absent ->
           # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
           found = Messages.lookup(at.lookup.mpath, at.lookup.scopes)
-          report(run, at, "additionalProperties", %{"key" => key}, at.path ++ [key], found)
+          report(run, position(at.path ++ [key], found), "additionalProperties", %{"key" => key})
 
         not Values.primitive?(child) ->
           # Without properties or additionalProperties, an object is flat.
           found = Messages.lookup(at.lookup.mpath, at.lookup.scopes)
           params = %{"type" => "primitive", "received" => Values.kind_of(child)}
-          report(run, at, "type", params, at.path ++ [key], found)
+          report(run, position(at.path ++ [key], found), "type", params)
 
         true ->
           run
@@ -651,7 +645,11 @@ defmodule FeaturevisorSchemas.Engine do
        when is_binary(mutation), do: issue
 
   defp attribute(issue, node, rules, matched, at) do
-    {rule, whole} = rule_of(rules, Enum.drop(issue.path, length(at.path)), issue.code)
+    # A check in code claims by its issues operations, so only the other codes have a rule.
+    {rule, whole} =
+      if issue.code == "refine",
+        do: {nil, false},
+        else: rule_of(rules, Enum.drop(issue.path, length(at.path)), issue.code)
 
     claimed =
       matched
@@ -690,14 +688,17 @@ defmodule FeaturevisorSchemas.Engine do
       found =
         run.shapes
         |> Enum.take(length(run.shapes) - before)
-        |> Enum.map(&Enum.drop(&1, depth))
+        |> Enum.map(&(&1 |> Enum.drop(depth) |> Enum.map(fn part -> to_string(part) end)))
 
       reader = input_reader(value)
 
       Enum.reduce(node["issues"], run, fn entry, run ->
-        if is_map(entry) and not waits?(entry, found) and
-             run.match.(entry["conditions"], reader) do
-          report_issue_entry(node, entry, run, at)
+        if is_map(entry) do
+          parts = split_path(entry["path"])
+
+          if not waits?(entry, parts, found) and run.match.(entry["conditions"], reader),
+            do: report_issue_entry(node, entry, parts, run, at),
+            else: run
         else
           run
         end
@@ -707,34 +708,18 @@ defmodule FeaturevisorSchemas.Engine do
     end
   end
 
+  defp split_path(path) when is_binary(path) and path != "", do: String.split(path, ".")
+  defp split_path(_path), do: []
+
   # Whether an issue of shape sits at or inside the entry's path, or anywhere
   # without one, or at or inside a field its conditions read.
-  defp waits?(entry, found) do
-    own =
-      if is_binary(entry["path"]) and entry["path"] != "",
-        do: String.split(entry["path"], "."),
-        else: []
+  defp waits?(entry, own, found) do
+    reads = entry["conditions"] |> Views.inputs_of() |> Enum.map(&String.split(&1, "."))
 
-    reads =
-      entry["conditions"]
-      |> Views.inputs_of()
-      |> Enum.filter(&is_binary/1)
-      |> Enum.map(&String.split(&1, "."))
-
-    Enum.any?(found, fn path -> Enum.any?([own | reads], &at_or_inside?(path, &1)) end)
+    Enum.any?(found, fn path -> Enum.any?([own | reads], &Paths.at_or_inside?(path, &1)) end)
   end
 
-  defp at_or_inside?(path, wait),
-    do:
-      length(path) >= length(wait) and
-        Enum.all?(Enum.zip(wait, path), fn {part, own} -> to_string(own) == part end)
-
-  defp report_issue_entry(node, entry, run, at) do
-    parts =
-      if is_binary(entry["path"]) and entry["path"] != "",
-        do: String.split(entry["path"], "."),
-        else: []
-
+  defp report_issue_entry(node, entry, parts, run, at) do
     {field, scopes} =
       parts
       |> Enum.with_index()
@@ -746,7 +731,7 @@ defmodule FeaturevisorSchemas.Engine do
     title = if parts == [], do: at.lookup.title, else: title_of(field, run.store)
     own = if is_binary(entry["message"]), do: entry["message"]
     found = Messages.lookup(at.lookup.mpath ++ parts, scopes, title, own)
-    report(run, at, "refine", %{"refine" => entry["key"]}, at.path ++ parts, found)
+    report(run, position(at.path ++ parts, found), "refine", %{"refine" => entry["key"]})
   end
 
   # Validates a value against a node, with its messages and title in scope.

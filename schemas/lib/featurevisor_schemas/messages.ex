@@ -65,7 +65,8 @@ defmodule FeaturevisorSchemas.Messages do
   defp apply_message(message, params, info) when is_function(message, 2),
     do: to_string(message.(params, info))
 
-  defp apply_message(message, params, _info), do: fill(to_string(message), params)
+  # Only text and a function word an issue. Any other value is passed over.
+  defp wording?(message), do: is_binary(message) or is_function(message, 2)
 
   defp param(params, name),
     do: if(Map.has_key?(params, name), do: format_param(params[name]), else: "undefined")
@@ -178,7 +179,7 @@ defmodule FeaturevisorSchemas.Messages do
     form = get_in(sources.form, [Enum.join(lookup.mpath, @separator), code])
 
     cond do
-      form != nil and fits?(form, listless) ->
+      wording?(form) and fits?(form, listless) ->
         apply_message(form, params, sources.info)
 
       template = schema_message(code, lookup, listless) ->
@@ -187,7 +188,7 @@ defmodule FeaturevisorSchemas.Messages do
       is_binary(lookup.own) and fits?(lookup.own, listless) ->
         fill(lookup.own, params)
 
-      (app = sources.app[code]) != nil and fits?(app, listless) ->
+      wording?(app = sources.app[code]) and fits?(app, listless) ->
         apply_message(app, params, sources.info)
 
       true ->

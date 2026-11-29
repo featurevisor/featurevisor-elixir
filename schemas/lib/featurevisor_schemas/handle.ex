@@ -104,16 +104,17 @@ defmodule FeaturevisorSchemas.Handle do
   # gives when the key reads as itself, and its own for a key such as `a.b`,
   # `*` or `2024`, which a path would read otherwise.
   defp child(handle, key) do
-    if Regex.match?(~r/\A[^.\[\]*\d][^.\[\]]*\z/, key),
-      do: at(handle, key),
-      else:
-        new(
-          handle.schemas,
-          handle.key,
-          handle.options,
-          handle.steps ++ [{:key, key}],
-          handle.view
-        )
+    if key != "" and key != "*" and not Paths.index?(key) and
+         not String.contains?(key, [".", "[", "]"]),
+       do: at(handle, key),
+       else:
+         new(
+           handle.schemas,
+           handle.key,
+           handle.options,
+           handle.steps ++ [{:key, key}],
+           handle.view
+         )
   end
 
   @doc """
@@ -508,7 +509,7 @@ defmodule FeaturevisorSchemas.Handle do
     own = if code == "refineError", do: nil, else: check.message
     reporting = %{run | issues: []}
 
-    Engine.report(reporting, Engine.position(path, lookup), code, params, path, lookup, own).issues
+    Engine.report(reporting, Engine.position(path, lookup), code, params, own).issues
   end
 
   defp source(handle, function) do

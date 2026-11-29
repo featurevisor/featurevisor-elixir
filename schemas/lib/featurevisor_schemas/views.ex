@@ -126,25 +126,27 @@ defmodule FeaturevisorSchemas.Views do
   def place(values, _steps, _value), do: values
 
   # The input paths conditions read, in input and valueFrom, through every group.
-  def inputs_of(conditions) when is_binary(conditions) do
+  def inputs_of(conditions), do: conditions |> inputs() |> Enum.filter(&is_binary/1)
+
+  defp inputs(conditions) when is_binary(conditions) do
     text = String.trim(conditions)
 
     with true <- String.starts_with?(text, ["{", "[", "\""]),
          {:ok, parsed} <- Jason.decode(text) do
-      inputs_of(parsed)
+      inputs(parsed)
     else
       _ -> []
     end
   end
 
-  def inputs_of(conditions) when is_list(conditions), do: Enum.flat_map(conditions, &inputs_of/1)
+  defp inputs(conditions) when is_list(conditions), do: Enum.flat_map(conditions, &inputs/1)
 
-  def inputs_of(conditions) when is_map(conditions) do
+  defp inputs(conditions) when is_map(conditions) do
     own = [conditions["input"], Values.child(conditions["valueFrom"], "input")]
-    own ++ Enum.flat_map(["and", "or", "not"], &inputs_of(conditions[&1]))
+    own ++ Enum.flat_map(["and", "or", "not"], &inputs(conditions[&1]))
   end
 
-  def inputs_of(_conditions), do: []
+  defp inputs(_conditions), do: []
 
   defp join("", path), do: path
   defp join(at, path), do: at <> "." <> path
@@ -158,7 +160,6 @@ defmodule FeaturevisorSchemas.Views do
       for list <- ["mutations", "issues"],
           entry <- Values.list(current, list) || [],
           path <- inputs_of(Values.child(entry, "conditions")),
-          is_binary(path),
           reduce: reads do
         reads -> if join(at, path) in reads, do: reads, else: [join(at, path) | reads]
       end
