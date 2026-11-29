@@ -94,8 +94,10 @@ defmodule FeaturevisorSchemas.SchemasTest do
       {:ok, _} -> []
     end
 
+    # The entry about the name reads no field, so a missing VAT number does not hold it back.
     assert codes.(FeaturevisorSchemas.validate(s, "signUp", %{"name" => "Ada"})) == [
-             {"required", "taxId"}
+             {"required", "taxId"},
+             {"refine", "name"}
            ]
 
     assert codes.(FeaturevisorSchemas.validate(s, "signUp", %{"name" => "Ada", "taxId" => "x"})) ==

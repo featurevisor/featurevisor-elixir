@@ -5,7 +5,7 @@ defmodule FeaturevisorSchemas.Engine do
   # port of the JavaScript package's engine, as an interpreter. A run is
   # threaded through every step and returned, with its issues newest first.
 
-  alias FeaturevisorSchemas.{Issue, Messages, Patterns, Store, Values}
+  alias FeaturevisorSchemas.{Issue, Messages, Patterns, Store, Values, Views}
 
   # Issues after which an object's issues could not trust the values they compare.
   # Issues after which an object's issues could not trust the values they compare, format among
@@ -28,7 +28,9 @@ defmodule FeaturevisorSchemas.Engine do
       issues: [],
       trial: false,
       failed: false,
-      shape: 0,
+      # The paths of the issues of shape found so far, newest first, which hold
+      # back the issues entries that read them.
+      shapes: [],
       depth: 0
     }
 
@@ -48,7 +50,7 @@ defmodule FeaturevisorSchemas.Engine do
     run = %{
       run
       | failed: true,
-        shape: if(code in @shape_codes, do: run.shape + 1, else: run.shape)
+        shapes: if(code in @shape_codes, do: [path | run.shapes], else: run.shapes)
     }
 
     if run.trial do
@@ -238,7 +240,12 @@ defmodule FeaturevisorSchemas.Engine do
         matches =
           Enum.count(branches, fn branch ->
             trial =
-              validate_node(branch, value, %{run | issues: [], trial: true, failed: false}, at)
+              validate_node(
+                branch,
+                value,
+                %{run | issues: [], trial: true, failed: false, shapes: []},
+                at
+              )
 
             not trial.failed
           end)
@@ -668,27 +675,59 @@ defmodule FeaturevisorSchemas.Engine do
     end
   end
 
-  # An object's issues: after its own rules, unless an issue of shape sits
-  # anywhere inside it, each entry whose conditions match reports its issue at
-  # its path, with that field's title and the messages around it.
+  # An object's issues: after its own rules, each entry whose conditions match
+  # reports its issue at its path, with that field's title and the messages
+  # around it. An entry waits while an issue of shape sits at or inside its
+  # path, or anywhere in the object for an entry without one, as a check in code
+  # does, or at or inside a field its conditions read.
   defp validate_issues(node, value, run, at) do
-    shape = run.shape
+    before = length(run.shapes)
     run = validate_rules(node, value, run, at)
 
-    if run.shape != shape or not is_map(value) do
-      run
-    else
+    if is_map(value) do
+      depth = length(at.path)
+
+      found =
+        run.shapes
+        |> Enum.take(length(run.shapes) - before)
+        |> Enum.map(&Enum.drop(&1, depth))
+
       reader = input_reader(value)
 
       Enum.reduce(node["issues"], run, fn entry, run ->
-        if is_map(entry) and run.match.(entry["conditions"], reader) do
+        if is_map(entry) and not waits?(entry, found) and
+             run.match.(entry["conditions"], reader) do
           report_issue_entry(node, entry, run, at)
         else
           run
         end
       end)
+    else
+      run
     end
   end
+
+  # Whether an issue of shape sits at or inside the entry's path, or anywhere
+  # without one, or at or inside a field its conditions read.
+  defp waits?(entry, found) do
+    own =
+      if is_binary(entry["path"]) and entry["path"] != "",
+        do: String.split(entry["path"], "."),
+        else: []
+
+    reads =
+      entry["conditions"]
+      |> Views.inputs_of()
+      |> Enum.filter(&is_binary/1)
+      |> Enum.map(&String.split(&1, "."))
+
+    Enum.any?(found, fn path -> Enum.any?([own | reads], &at_or_inside?(path, &1)) end)
+  end
+
+  defp at_or_inside?(path, wait),
+    do:
+      length(path) >= length(wait) and
+        Enum.all?(Enum.zip(wait, path), fn {part, own} -> to_string(own) == part end)
 
   defp report_issue_entry(node, entry, run, at) do
     parts =

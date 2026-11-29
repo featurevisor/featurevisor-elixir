@@ -161,22 +161,16 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       "businessNewsletter" => Handle.at(business, "newsletter"),
       "business" => business,
       "checkout" => FeaturevisorSchemas.get(schemas, "checkout"),
-      "register" => FeaturevisorSchemas.get(schemas, "register")
+      "register" => FeaturevisorSchemas.get(schemas, "register"),
+      "profile" => FeaturevisorSchemas.get(schemas, "profile")
     }
 
     for {name, handle} <- handles do
       wanted = @expected["members"][name]
       assert Handle.path(handle) == wanted["path"], name
 
-      # Maps keep no key order here, so field keys follow an order annotation, then key order.
-      if Map.has_key?(Handle.annotations(handle), "order"),
-        do: assert(Enum.map(Handle.fields(handle), &Handle.name/1) == wanted["fieldKeys"], name),
-        else:
-          assert(
-            Enum.sort(Enum.map(Handle.fields(handle), &Handle.name/1)) ==
-              Enum.sort(wanted["fieldKeys"]),
-            name
-          )
+      # Fields an order leaves out come in name order by code point, in every SDK.
+      assert Enum.map(Handle.fields(handle), &Handle.name/1) == wanted["fieldKeys"], name
 
       assert Handle.kind(handle) == wanted["kind"], name
       assert Enum.sort(Handle.reads(handle)) == Enum.sort(wanted["reads"]), name
