@@ -157,6 +157,8 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       "displayName" => Handle.at(sign_up, "displayName"),
       "taxId" => Handle.at(sign_up, "taxId"),
       "businessTaxId" => Handle.at(business, "taxId"),
+      "newsletter" => Handle.at(sign_up, "newsletter"),
+      "businessNewsletter" => Handle.at(business, "newsletter"),
       "business" => business,
       "checkout" => FeaturevisorSchemas.get(schemas, "checkout"),
       "register" => FeaturevisorSchemas.get(schemas, "register")
