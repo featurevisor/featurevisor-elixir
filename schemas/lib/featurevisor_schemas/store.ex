@@ -70,7 +70,20 @@ defmodule FeaturevisorSchemas.Store do
     end)
   end
 
+  # Whether a diagnostic is new for the datafile of the current revision, which
+  # forgets what was reported for an earlier one.
   defp once?(store, id) do
+    revision = store.api.get_revision.()
+
+    case :ets.lookup(store.table, :revision) do
+      [{:revision, ^revision}] ->
+        :ok
+
+      _ ->
+        :ets.match_delete(store.table, {{:reported, :_}})
+        :ets.insert(store.table, {:revision, revision})
+    end
+
     :ets.insert_new(store.table, {{:reported, id}})
   rescue
     ArgumentError -> true
@@ -113,14 +126,29 @@ defmodule FeaturevisorSchemas.Store do
         store,
         :error,
         "schema_reference_depth",
-        "Schema #{Values.quote_text(schema)} follows references more than 128 deep, so it fails the value. " <>
-          "A schema that references itself must read deeper into the value each time.",
+        "Schema #{Values.quote_text(schema)} fails the value closed, since the value is nested more than 128 references deep.",
         %{schemaKey: schema}
       )
     end
   end
 
-  # Reports schema_not_found once per key.
+  # A check in code or an option source's lookup that raised, threw, exited or
+  # answered an error, once per schema and check key. Path is as the check
+  # wrote it, or empty.
+  def check_failed(store, schema, check, path, error) do
+    if once?(store, {:check, schema, check}) do
+      report(
+        store,
+        :error,
+        "schema_check_error",
+        "Check #{Values.quote_text(check)} of schema #{Values.quote_text(schema)} threw or rejected, so the value it checks fails closed.",
+        %{schemaKey: schema, check: check, path: path || ""},
+        error
+      )
+    end
+  end
+
+  # Reports schema_not_found once per key and datafile revision.
   def report_missing(store, key) do
     if once?(store, {:missing, key}) do
       report(
@@ -192,11 +220,12 @@ defmodule FeaturevisorSchemas.Store do
 
   defp descend({:key, key}, resolved, location, in_view) do
     properties = Values.map(resolved, "properties")
+    # A key `required` lists is required whatever `properties` holds.
+    required = key in (Values.list(resolved, "required") || [])
 
     next =
       cond do
         is_map(properties) and Map.has_key?(properties, key) ->
-          required = key in (Values.list(resolved, "required") || [])
           %{location | node: properties[key], mpath: location.mpath ++ [key], required: required}
 
         is_map(Values.map(resolved, "additionalProperties")) ->
@@ -204,7 +233,7 @@ defmodule FeaturevisorSchemas.Store do
             location
             | node: resolved["additionalProperties"],
               mpath: location.mpath ++ ["*"],
-              required: false
+              required: required
           }
 
         true ->

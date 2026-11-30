@@ -102,11 +102,16 @@ defmodule FeaturevisorSchemas.Derived do
 
   defp collect(node, store, visit) do
     resolved = Engine.resolve_node(node, store)
-    if object_node?(resolved), do: collect_object(resolved, "", 0, store, visit, %{}), else: %{}
+
+    if object_node?(resolved),
+      do: collect_object(resolved, "", 0, store, visit, %{}, []),
+      else: %{}
   end
 
-  defp collect_object(current, prefix, depth, store, visit, result) do
-    case Values.map(current, "properties") do
+  # Walks an object's fields, stopping at an object that comes back to itself along
+  # the way, while one two fields use, such as an address, is walked for each.
+  defp collect_object(current, prefix, depth, store, visit, result, chain) do
+    case if(current in chain, do: nil, else: Values.map(current, "properties")) do
       properties when is_map(properties) and depth <= @max_depth ->
         required = Values.list(current, "required") || []
 
@@ -116,7 +121,10 @@ defmodule FeaturevisorSchemas.Derived do
           resolved = Engine.resolve_node(child, store)
 
           if object_node?(resolved),
-            do: collect_object(resolved, path <> ".", depth + 1, store, visit, result),
+            do:
+              collect_object(resolved, path <> ".", depth + 1, store, visit, result, [
+                current | chain
+              ]),
             else: result
         end)
 
@@ -131,11 +139,12 @@ defmodule FeaturevisorSchemas.Derived do
         Map.put(result, path, constraints(child, required, store))
       end)
 
-  defp choices(node, store, branch \\ false, depth \\ 0) do
+  # The nodes on the way are kept, so a loop stops while two branches naming one schema both count.
+  defp choices(node, store, branch \\ false, depth \\ 0, chain \\ []) do
     resolved = Engine.resolve_node(node, store)
 
     cond do
-      is_nil(resolved) or depth > @max_depth ->
+      is_nil(resolved) or depth > @max_depth or resolved in chain ->
         nil
 
       is_list(resolved["enum"]) ->
@@ -149,7 +158,7 @@ defmodule FeaturevisorSchemas.Derived do
         listed = Engine.const_list?(resolved, store)
 
         Enum.reduce_while(resolved["oneOf"], [], fn each, result ->
-          case choices(each, store, listed, depth + 1) do
+          case choices(each, store, listed, depth + 1, [resolved | chain]) do
             nil ->
               {:halt, nil}
 
@@ -164,7 +173,7 @@ defmodule FeaturevisorSchemas.Derived do
         end)
 
       resolved["type"] == "array" and Map.has_key?(resolved, "items") ->
-        choices(resolved["items"], store, false, depth + 1)
+        choices(resolved["items"], store, false, depth + 1, [resolved | chain])
 
       true ->
         nil
@@ -206,11 +215,12 @@ defmodule FeaturevisorSchemas.Derived do
   def annotations(node, store), do: Engine.annotations_of(node, store) || %{}
 
   # What a node's rules make a field, or nil for a oneOf of shapes.
-  def kind(node, store, depth \\ 0) do
+  def kind(node, store, depth \\ 0, chain \\ []) do
     resolved = Engine.resolve_node(node, store)
 
     cond do
-      is_nil(resolved) or depth > @max_depth ->
+      # A schema that comes back to itself, such as a list of such lists, stops.
+      is_nil(resolved) or depth > @max_depth or resolved in chain ->
         nil
 
       is_list(resolved["enum"]) or Map.has_key?(resolved, "const") or
@@ -221,7 +231,7 @@ defmodule FeaturevisorSchemas.Derived do
         # A nullable field is what its other branch is.
         case non_null_branch(resolved, store) do
           nil -> nil
-          rules -> kind(rules, store, depth + 1)
+          rules -> kind(rules, store, depth + 1, [resolved | chain])
         end
 
       true ->
@@ -230,7 +240,7 @@ defmodule FeaturevisorSchemas.Derived do
             %{"date-time" => "date-time", "semver" => "version"}[resolved["format"]] || "text"
 
           "array" ->
-            if kind(resolved["items"], store, depth + 1) == "select",
+            if kind(resolved["items"], store, depth + 1, [resolved | chain]) == "select",
               do: "multiselect",
               else: "list"
 

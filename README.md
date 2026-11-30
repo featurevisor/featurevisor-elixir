@@ -50,6 +50,7 @@ The Featurevisor Elixir SDK evaluates flags, variations and variables in Elixir 
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
   - [Patterns](#patterns)
+  - [Diagnostics of a schema](#diagnostics-of-a-schema)
 - [Close](#close)
 - [OpenFeature](#openfeature)
 - [CLI usage](#cli-usage)
@@ -678,7 +679,9 @@ end
 
 A value can be maps with string or atom keys, lists, primitives and structs. Lengths count code points, as the other SDKs do, where `String.length/1` counts graphemes.
 
-A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `:warn`, once per key.
+A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `:warn`, once per key until the next datafile.
+
+`required` applies with or without `properties`, so an object with only `additionalProperties` and `required: ["en-GB"]` must have an `en-GB` key.
 
 ### Read the issues
 
@@ -735,7 +738,9 @@ A handle reads the current datafile whenever it is used, so keep one for the lif
 | `subscribe(handle, listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                       |
 | `key`, `path`, `name`                               | The schema's key, and the field's path and own name                                                        |
 
-`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`.
+`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`, with the `field` in its params, and with no `schema_not_found` diagnostic, since the schema itself is there.
+
+A field's handle always has a value to validate, since `nil` is the JSON `null`, which is a value. It has no way to be given no value, as JavaScript's `undefined` does for a form library's empty field. To leave a field out, validate the object around it, where a missing key reports `required` only when the schema requires it.
 
 ### Read constraints and choices
 
@@ -794,7 +799,7 @@ values = %{
 (sign_up |> Handle.with_input(values) |> Handle.at("taxId") |> Handle.constraints()).required    # true
 ```
 
-Every function follows the input, at every depth. `Handle.reads/1` lists the fields the conditions of a handle's mutations and issues read, `["accountType", "country", "confirmEmail", "email", "invites[].admin"]` for `signUp`, so a LiveView can validate again only when one of them changes.
+Every function follows the input, at every depth. `Handle.reads/1` lists the fields the conditions of a handle's mutations and issues read, `["accountType", "country", "confirmEmail", "email", "displayName", "invites[].admin"]` for `signUp`, so a LiveView can validate again only when one of them changes.
 
 ### Choose the messages
 
@@ -833,9 +838,10 @@ sign_up =
 Handle.validate(sign_up, value)
 ```
 
-- A check gets the value at its path, and a `FeaturevisorSchemas.CheckInfo` with the whole `input` and the `context`. It returns `true` when the value passes.
+- A check gets the value at its path, and a `FeaturevisorSchemas.CheckInfo` with the `input` and the `context`. It returns `true` when the value passes.
+- `input` is the whole value on the schema's handle, and the field's own value on a field's handle, such as `Handle.at(sign_up, "displayName")`. A field's handle from [`with_input`](#follow-the-values-typed-so-far) is the exception: its checks get the whole input, with the field's value in its place.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
-- Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns `{:error, reason}`, raises or exits gives `refineError`, and validation fails closed.
+- Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns `{:error, reason}`, raises or exits gives `refineError`, and validation fails closed, with a `schema_check_error` [diagnostic](#diagnostics) that carries the error.
 - Without a path, the check gets the whole value, and runs only when the value has no issue at all. `reads: ["country"]` names other fields whose issues hold it back too.
 - Checks run in order, in the calling process.
 
@@ -870,7 +876,7 @@ city =
 
 - `search` returns `{:ok, choices}`, each a value or a map with a `"value"`. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `Handle.searchable?/1` says whether a field has one.
 - `lookup` returns what the source says about a value, `{:ok, fields}` when found, or `:error` when there is none. A handle's `lookup` returns the schema's own choice first, then the source's.
-- Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message.
+- Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message. A lookup that returns `{:error, reason}`, raises or exits gives `refineError` and `schema_check_error`, as a check does.
 
 ### Validate on the server
 
@@ -903,7 +909,22 @@ A datafile whose schema is unchanged calls nothing. `FeaturevisorSchemas.close(s
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic, and so does a schema that follows references more than 128 deep without reading deeper into the value, with `schema_reference_depth`.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic.
+
+A schema that references itself can nest at most 128 references deep in a value, a limit on how deep a value can go. A value nested deeper fails with `refineError` and a `schema_reference_depth` diagnostic, and so does a loop of references at one value, which lint rejects.
+
+### Diagnostics of a schema
+
+A schema that fails values closed says why with an `:error` [diagnostic](#diagnostics), once per datafile revision, so a new datafile reports again:
+
+| Code                         | Reported when                                                                   |
+| ---------------------------- | ------------------------------------------------------------------------------- |
+| `schema_pattern_unsupported` | A pattern does not compile, once per pattern                                    |
+| `schema_mutation_error`      | A mutation cannot be applied, with the error in `original_error`                |
+| `schema_reference_depth`     | A value nests a schema's references to itself more than 128 deep                |
+| `schema_check_error`         | A [check in code](#check-in-code) or a lookup raises, exits or answers an error |
+
+`schema_check_error` is reported once per schema and check key. Its `details` are `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string. A `schema_not_found` warning is once per key and revision too.
 
 ## Close
 
@@ -985,7 +1006,7 @@ FEATUREVISOR_SCHEMAS_PATH=.. mix escript.build
 
 `mix escript.build` at the root builds the same CLI without schemas, where each schema spec case fails asking for them.
 
-The native test runner requires `@featurevisor/cli` 4.0.0 or later and Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
+The native test runner requires Node.js 24 or later. Install the Node.js CLI in your Featurevisor project:
 
 ```bash
 npm install --save-dev @featurevisor/cli@^4.0.0

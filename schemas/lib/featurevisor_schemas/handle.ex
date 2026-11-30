@@ -338,20 +338,26 @@ defmodule FeaturevisorSchemas.Handle do
   defp apply_rules(handle, value, run) do
     case locate(handle, value, run) do
       nil ->
-        Store.report_missing(run.store, handle.key)
+        # A field the schema lacks is not a schema the datafile lacks.
+        if Store.entry(run.store, handle.key) == nil,
+          do: Store.report_missing(run.store, handle.key)
 
         params =
           if handle.steps == [],
             do: %{"schema" => handle.key},
             else: %{"schema" => handle.key, "field" => handle.path}
 
-        {Engine.report(run, Engine.position([], Messages.lookup()), "schemaNotFound", params),
-         nil}
+        {finish(
+           Engine.report(run, Engine.position([], Messages.lookup()), "schemaNotFound", params)
+         ), nil}
 
       {node, lookup} = located ->
-        {Engine.validate_node(node, value, run, Engine.position([], lookup)), located}
+        {finish(Engine.validate_node(node, value, run, Engine.position([], lookup))), located}
     end
   end
+
+  # Last, once mutations have named their issues, the application's translate function words them.
+  defp finish(run), do: Engine.translate(run, length(run.issues))
 
   defp root_view?(handle),
     do: handle.steps != [] and handle.view != nil and handle.view.start == 0
@@ -382,6 +388,7 @@ defmodule FeaturevisorSchemas.Handle do
         key: key,
         message: message,
         kind: kind,
+        path: path,
         steps: owner,
         reads: reads,
         callable: callable
@@ -419,7 +426,7 @@ defmodule FeaturevisorSchemas.Handle do
         if blocked?(target_path, check, rule_issues, read_issues) do
           issues
         else
-          case check_code(check, target, info) do
+          case check_code(check, target, info, handle) do
             nil -> issues
             code -> issues ++ report_check(run, node, lookup, code, check, target_path)
           end
@@ -428,20 +435,24 @@ defmodule FeaturevisorSchemas.Handle do
     end)
   end
 
-  defp check_code(check, target, info) do
-    answer = check.callable.(target, info)
-
-    case {check.kind, answer} do
-      {_, {:error, _}} -> "refineError"
+  defp check_code(check, target, info, handle) do
+    case {check.kind, check.callable.(target, info)} do
+      {_, {:error, reason}} -> broke(handle, check, reason)
       {:refine, true} -> nil
       {:refine, _} -> "refine"
       {:lookup, {:ok, _}} -> nil
       {:lookup, _} -> "enum"
     end
   rescue
-    _ -> "refineError"
+    error -> broke(handle, check, error)
   catch
-    _, _ -> "refineError"
+    _kind, value -> broke(handle, check, value)
+  end
+
+  # A check that raises, throws, exits or answers an error fails closed, and says why once.
+  defp broke(handle, check, error) do
+    Store.check_failed(store(handle), handle.key, check.key, check.path, error)
+    "refineError"
   end
 
   # The concrete paths a check's steps reach in a value, with the value at each.
@@ -509,7 +520,8 @@ defmodule FeaturevisorSchemas.Handle do
     own = if code == "refineError", do: nil, else: check.message
     reporting = %{run | issues: []}
 
-    Engine.report(reporting, Engine.position(path, lookup), code, params, own).issues
+    reported = Engine.report(reporting, Engine.position(path, lookup), code, params, own)
+    Engine.translate(reported, length(reported.issues)).issues
   end
 
   defp source(handle, function) do

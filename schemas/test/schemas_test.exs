@@ -572,6 +572,213 @@ defmodule FeaturevisorSchemas.SchemasTest do
     assert count_diagnostics("schema_reference_depth") == 1
   end
 
+  # An instance whose diagnostics reach the test whole.
+  defp watched(schemas) do
+    parent = self()
+
+    Featurevisor.create_featurevisor(
+      datafile: datafile("1", schemas),
+      log_level: :warn,
+      on_diagnostic: fn diagnostic -> send(parent, {:reported, diagnostic}) end
+    )
+  end
+
+  defp reported(code, found \\ []) do
+    receive do
+      {:reported, %{code: ^code} = diagnostic} -> reported(code, [diagnostic | found])
+    after
+      0 -> Enum.reverse(found)
+    end
+  end
+
+  test "reports a check that raises, exits or answers an error once per revision" do
+    f = watched(@schemas)
+    schemas = FeaturevisorSchemas.create(f)
+
+    sign_up =
+      FeaturevisorSchemas.get(schemas, "signUp",
+        refine: [
+          %Refinement{key: "down", path: "city", check: fn _value, _info -> raise "down" end},
+          %Refinement{
+            key: "slow",
+            path: "country",
+            check: fn _value, _info -> {:error, :late} end
+          },
+          %Refinement{key: "quits", path: "", check: fn _value, _info -> exit(:gone) end}
+        ]
+      )
+
+    value = Map.merge(@valid, %{"city" => "Utrecht", "country" => "nl"})
+    assert codes(Handle.validate(sign_up, value)) == ["refineError", "refineError", "refineError"]
+    Handle.validate(sign_up, value)
+
+    found = Enum.sort_by(reported("schema_check_error"), & &1.details.check)
+    assert Enum.map(found, & &1.details.check) == ["down", "quits", "slow"]
+    assert Enum.map(found, & &1.level) == [:error, :error, :error]
+
+    [down, quits, slow] = found
+
+    assert down.message ==
+             ~s(Check "down" of schema "signUp" threw or rejected, so the value it checks fails closed.)
+
+    assert down.details == %{schemaKey: "signUp", check: "down", path: "city"}
+    assert %RuntimeError{message: "down"} = down.original_error
+    assert quits.details.path == ""
+    assert quits.original_error == :gone
+    assert slow.original_error == :late
+
+    # A new datafile revision reports again.
+    Featurevisor.set_datafile(f, datafile("2", @schemas))
+    Handle.validate(sign_up, value)
+    assert length(reported("schema_check_error")) == 3
+  end
+
+  test "reports a pattern and a missing schema again for a new revision" do
+    f = watched(@schemas)
+    schemas = FeaturevisorSchemas.create(f)
+
+    for revision <- ["1", "2"] do
+      Featurevisor.set_datafile(f, datafile(revision, @schemas))
+      FeaturevisorSchemas.validate(schemas, "broken", "ab")
+      FeaturevisorSchemas.validate(schemas, "broken", "ab")
+      FeaturevisorSchemas.validate(schemas, "nothing", %{})
+    end
+
+    assert length(reported("schema_pattern_unsupported")) == 2
+    assert length(reported("schema_not_found")) == 2
+  end
+
+  test "words the reference depth limit as a nesting limit" do
+    schemas =
+      FeaturevisorSchemas.create(
+        watched(%{
+          "nest" => %{"hash" => "n1", "type" => "array", "items" => %{"schema" => "nest"}}
+        })
+      )
+
+    nested = fn depth -> Enum.reduce(1..depth, [], fn _, inner -> [inner] end) end
+    assert FeaturevisorSchemas.valid?(schemas, "nest", nested.(128))
+    refute FeaturevisorSchemas.valid?(schemas, "nest", nested.(130))
+
+    assert [%{message: message}] = reported("schema_reference_depth")
+
+    assert message ==
+             ~s(Schema "nest" fails the value closed, since the value is nested more than 128 references deep.)
+  end
+
+  test "the translator runs last, so it sees the mutation that changed a rule" do
+    parent = self()
+
+    schemas = %{
+      "profile" => %{
+        "hash" => "m1",
+        "type" => "object",
+        "properties" => %{"name" => %{"type" => "string"}},
+        "mutations" => [
+          %{
+            "key" => "strict",
+            "conditions" => [%{"attribute" => "strict", "operator" => "equals", "value" => true}],
+            "operations" => [
+              %{"op" => "set", "path" => ["properties", "name", "minLength"], "value" => 5}
+            ]
+          }
+        ]
+      }
+    }
+
+    translated =
+      FeaturevisorSchemas.create(instance(schemas),
+        translate: fn issue, _info ->
+          send(parent, {:translated, issue.code, issue.mutation})
+          nil
+        end
+      )
+
+    FeaturevisorSchemas.validate(translated, "profile", %{"name" => "ab"},
+      context: %{"strict" => true}
+    )
+
+    assert_received {:translated, "minLength", "strict"}
+  end
+
+  test "required holds whatever properties holds, and an unknown type fails every value" do
+    schemas =
+      FeaturevisorSchemas.create(
+        instance(%{
+          "bare" => %{"hash" => "r1", "type" => "object", "required" => ["a"]},
+          "open" => %{
+            "hash" => "r2",
+            "type" => "object",
+            "additionalProperties" => %{"type" => "string"},
+            "required" => ["en"]
+          },
+          "odd" => %{"hash" => "r3", "type" => "null"},
+          "address" => %{
+            "hash" => "r4",
+            "type" => "object",
+            "properties" => %{"city" => %{"type" => "string", "minLength" => 2}},
+            "required" => ["city"]
+          },
+          "checkout" => %{
+            "hash" => "r5",
+            "type" => "object",
+            "properties" => %{
+              "billing" => %{"schema" => "address"},
+              "shipping" => %{"schema" => "address"}
+            }
+          }
+        })
+      )
+
+    assert {:error, [%{path: ["a"], params: %{"key" => "a"}}]} =
+             FeaturevisorSchemas.validate(schemas, "bare", %{})
+
+    assert {:error, [%{path: ["en"]}]} =
+             FeaturevisorSchemas.validate(schemas, "open", %{"nl" => "Hallo"})
+
+    assert {:error, [%{code: "type", params: %{"type" => "null"}}]} =
+             FeaturevisorSchemas.validate(schemas, "odd", nil)
+
+    checkout = FeaturevisorSchemas.get(schemas, "checkout")
+    constraints = Handle.field_constraints(checkout)
+    assert constraints["billing.city"].min_length == 2
+    assert constraints["shipping.city"] == constraints["billing.city"]
+    assert constraints["shipping.city"].required
+
+    # A key `required` lists is required beside properties as well.
+    open = FeaturevisorSchemas.get(schemas, "open")
+    assert Handle.constraints(Handle.at(open, "en")).required
+  end
+
+  test "a missing field is not a missing schema" do
+    schemas = FeaturevisorSchemas.create(watched(@schemas))
+
+    {:error, [issue]} =
+      schemas |> FeaturevisorSchemas.get("signUp") |> Handle.at("nowhere") |> Handle.validate("x")
+
+    assert issue.code == "schemaNotFound"
+    assert issue.params == %{"schema" => "signUp", "field" => "nowhere"}
+    assert reported("schema_not_found") == []
+
+    FeaturevisorSchemas.get(schemas, "absent") |> Handle.at("x") |> Handle.validate("x")
+    assert length(reported("schema_not_found")) == 1
+  end
+
+  test "caches each pattern once, failures too, and stays within its limit" do
+    {:ok, owner} = FeaturevisorSchemas.Owner.start()
+    table = FeaturevisorSchemas.Owner.table(owner)
+    alias FeaturevisorSchemas.Patterns
+
+    assert Patterns.compile("^a$", table) == Patterns.compile("^a$", table)
+    assert Patterns.compile("(?<=a+)b", table) == nil
+    assert [{_, nil}] = :ets.lookup(table, {:pattern, "(?<=a+)b"})
+
+    for index <- 1..5000, do: Patterns.compile("^a#{index}$", table)
+    patterns = :ets.select_count(table, [{{{:pattern, :_}, :_}, [], [true]}])
+    assert patterns <= 4096
+    FeaturevisorSchemas.Owner.stop(owner)
+  end
+
   test "shares a Featurevisor instance between instances and closes cleanly" do
     f = instance()
     first = FeaturevisorSchemas.create(f)

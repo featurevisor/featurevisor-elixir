@@ -10,9 +10,10 @@ defmodule FeaturevisorSchemas.Engine do
   # Issues after which an object's issues could not trust the values they compare, format among
   # them, since the operators that read timestamps and versions cannot compare a value that is neither.
   @shape_codes ~w(type required enum const additionalProperties oneOf schemaNotFound format)
-  @types ~w(string integer number boolean array object)
-  # References a walk follows inside one another. Only a schema that references
-  # itself without reading deeper into the value gets this far, so the walk fails closed there.
+  # The most references a validation follows inside one another, which limits how
+  # deep a value can nest through them: a tree whose nodes each reference the tree's
+  # schema can be 128 levels deep. A loop of references at one value, which lint
+  # rejects, reaches the limit too. Past it, the walk fails closed.
   @max_reference_depth 128
 
   # match answers conditions in the schema's package evaluation, with the context its
@@ -58,14 +59,30 @@ defmodule FeaturevisorSchemas.Engine do
 
       issue = %Issue{message: message, path: path, code: code, params: params, schema: run.schema}
 
-      issue =
-        case run.translate && run.translate.(issue, run.sources.info) do
+      %{run | issues: [issue | run.issues]}
+    end
+  end
+
+  # Hands the newest `count` issues, oldest first, to the instance's translate
+  # function, the last step of their wording, once mutations have named theirs, so
+  # a translator sees `mutation` too.
+  def translate(%{translate: nil} = run, _count), do: run
+
+  def translate(run, count) do
+    {fresh, earlier} = Enum.split(run.issues, count)
+
+    fresh =
+      fresh
+      |> Enum.reverse()
+      |> Enum.map(fn issue ->
+        case run.translate.(issue, run.sources.info) do
           translated when is_binary(translated) -> %{issue | message: translated}
           _ -> issue
         end
+      end)
+      |> Enum.reverse()
 
-      %{run | issues: [issue | run.issues]}
-    end
+    %{run | issues: fresh ++ earlier}
   end
 
   # A node's annotations, over those of the schema it references, so the reference's own win.
@@ -360,27 +377,28 @@ defmodule FeaturevisorSchemas.Engine do
     end)
   end
 
+  # A missing key's issue is at the key, worded by the messages for that field, with its title.
+  def report_missing(run, path, key, %{mpath: mpath, scopes: scopes}, field) do
+    scopes = own_scopes(field, length(mpath), run.store, scopes)
+    found = Messages.lookup(mpath, scopes, title_of(field, run.store))
+    report(run, position(path, found), "required", %{"key" => key})
+  end
+
   defp validate_object(node, value, run, at) do
     properties = Values.map(node, "properties")
     required = Enum.filter(Values.list(node, "required") || [], &is_binary/1)
     additional = Map.get(node, "additionalProperties", :absent)
 
+    # Each key `required` lists must be there, whatever `properties` holds.
     run =
-      if properties do
-        Enum.reduce(required, run, fn key, run ->
-          if Map.has_key?(value, key) do
-            run
-          else
-            # A missing key's issue is at the key, worded by the messages for that field, with its title.
-            mpath = at.lookup.mpath ++ [key]
-            scopes = own_scopes(properties[key], length(mpath), run.store, at.lookup.scopes)
-            found = Messages.lookup(mpath, scopes, title_of(properties[key], run.store))
-            report(run, position(at.path ++ [key], found), "required", %{"key" => key})
-          end
-        end)
-      else
-        run
-      end
+      Enum.reduce(required, run, fn key, run ->
+        if Map.has_key?(value, key) do
+          run
+        else
+          found = %{at.lookup | mpath: at.lookup.mpath ++ [key]}
+          report_missing(run, at.path ++ [key], key, found, properties[key])
+        end
+      end)
 
     Enum.reduce(value, run, fn {key, child}, run ->
       cond do
@@ -417,7 +435,8 @@ defmodule FeaturevisorSchemas.Engine do
   defp type_matches?("boolean", value), do: is_boolean(value)
   defp type_matches?("array", value), do: is_list(value)
   defp type_matches?("object", value), do: is_map(value)
-  defp type_matches?(_type, _value), do: true
+  # A type nobody knows fails every value.
+  defp type_matches?(_type, _value), do: false
 
   defp validate_rules(node, value, run, at) do
     cond do
@@ -479,10 +498,10 @@ defmodule FeaturevisorSchemas.Engine do
 
   # A node's rules by its type: the type itself, then the keywords that type takes.
   defp validate_typed(node, value, run, at) do
-    type = if is_binary(node["type"]), do: node["type"]
+    type = node["type"]
 
     cond do
-      type in @types and not type_matches?(type, value) ->
+      Map.has_key?(node, "type") and not type_matches?(type, value) ->
         report(run, at, "type", %{"type" => type, "received" => Values.kind_of(value)})
 
       # With a type, only its own keywords can apply.

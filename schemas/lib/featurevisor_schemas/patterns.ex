@@ -16,7 +16,11 @@ defmodule FeaturevisorSchemas.Patterns do
   @not_digits "\\x{00}-\\x{2F}\\x{3A}-\\x{10FFFF}"
   @not_word "\\x{00}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{5E}\\x{60}\\x{7B}-\\x{10FFFF}"
 
-  # The pattern compiled, or nil when :re cannot compile it, kept in the owner's table.
+  @cache_limit 4096
+
+  # The pattern compiled, or nil when :re cannot compile it, kept in the owner's
+  # table by source, failures too, so each compiles once. At the limit the
+  # table forgets its patterns and starts again, which bounds it.
   def compile(source, cache) do
     case lookup(cache, source) do
       {:ok, compiled} ->
@@ -50,7 +54,13 @@ defmodule FeaturevisorSchemas.Patterns do
   defp store(nil, _source, _compiled), do: :ok
 
   defp store(cache, source, compiled) do
-    if :ets.info(cache, :size) < 4096, do: :ets.insert(cache, {{:pattern, source}, compiled})
+    if :ets.update_counter(cache, :patterns, 1, {:patterns, 0}) > @cache_limit do
+      :ets.match_delete(cache, {{:pattern, :_}, :_})
+      :ets.insert(cache, {:patterns, 1})
+    end
+
+    :ets.insert(cache, {{:pattern, source}, compiled})
+    :ok
   rescue
     ArgumentError -> :ok
   end
