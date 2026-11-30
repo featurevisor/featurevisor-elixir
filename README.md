@@ -642,8 +642,8 @@ They are a separate Hex package, released with the same version as the SDK:
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.0"},
-    {:featurevisor_schemas, "~> 2.0"}
+    {:featurevisor, "~> 2.1"},
+    {:featurevisor_schemas, "~> 2.1"}
   ]
 end
 ```
@@ -1112,7 +1112,7 @@ make check
 mix hex.publish --dry-run
 ```
 
-The repository publishes `featurevisor` and `featurevisor_openfeature` with the same version. The release workflow verifies the tag, package contents, documentation, and `example-1` integration, then publishes the base package before the provider package.
+The repository publishes `featurevisor`, `featurevisor_openfeature` and `featurevisor_schemas` with the same version. The release workflow verifies the tag, package contents, documentation, and `example-1` integration, then publishes the base package before the provider and schemas packages.
 
 Hex can only resolve the provider's exact base package dependency after the matching `featurevisor` release is visible. The workflow waits for that release before it performs the final provider dry run and publication.
 
