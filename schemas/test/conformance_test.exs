@@ -153,12 +153,12 @@ defmodule FeaturevisorSchemas.ConformanceTest do
 
     handles = %{
       "signUp" => sign_up,
-      "accountType" => Handle.at(sign_up, "accountType"),
-      "displayName" => Handle.at(sign_up, "displayName"),
-      "taxId" => Handle.at(sign_up, "taxId"),
-      "businessTaxId" => Handle.at(business, "taxId"),
-      "newsletter" => Handle.at(sign_up, "newsletter"),
-      "businessNewsletter" => Handle.at(business, "newsletter"),
+      "accountType" => Handle.field(sign_up, "accountType"),
+      "displayName" => Handle.field(sign_up, "displayName"),
+      "taxId" => Handle.field(sign_up, "taxId"),
+      "businessTaxId" => Handle.field(business, "taxId"),
+      "newsletter" => Handle.field(sign_up, "newsletter"),
+      "businessNewsletter" => Handle.field(business, "newsletter"),
       "business" => business,
       "checkout" => FeaturevisorSchemas.get(schemas, "checkout"),
       "register" => FeaturevisorSchemas.get(schemas, "register"),

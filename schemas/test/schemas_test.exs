@@ -104,7 +104,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
              [{"refine", "name"}]
 
     handle =
-      s |> FeaturevisorSchemas.get("signUp") |> Handle.with_input(%{}) |> Handle.at("taxId")
+      s |> FeaturevisorSchemas.get("signUp") |> Handle.with_input(%{}) |> Handle.field("taxId")
 
     assert Handle.constraints(handle).required
     # One evaluation per validation and per view, each the schema's own.
@@ -290,8 +290,8 @@ defmodule FeaturevisorSchemas.SchemasTest do
     handle = FeaturevisorSchemas.get(schemas, "account")
     fields = Handle.fields(handle)
 
-    assert Enum.find(fields, &(Handle.name(&1) == "2fa")) == Handle.at(handle, "2fa")
-    assert Enum.find(fields, &(Handle.name(&1) == "2024")) != Handle.at(handle, "2024")
+    assert Enum.find(fields, &(Handle.name(&1) == "2fa")) == Handle.field(handle, "2fa")
+    assert Enum.find(fields, &(Handle.name(&1) == "2024")) != Handle.field(handle, "2024")
   end
 
   test "selects a oneOf branch by kind, and reports no match for another kind" do
@@ -388,14 +388,14 @@ defmodule FeaturevisorSchemas.SchemasTest do
         option_sources: [source]
       )
 
-    city = Handle.at(sign_up, "city")
+    city = Handle.field(sign_up, "city")
     assert Handle.searchable?(city)
-    refute Handle.searchable?(Handle.at(sign_up, "username"))
+    refute Handle.searchable?(Handle.field(sign_up, "username"))
     assert {:ok, [%Option{value: "utrecht", title: "Utrecht"}]} = Handle.search(city, "ut")
     assert {:ok, %Option{title: "Rotterdam"}} = Handle.lookup(city, "rotterdam")
     assert Handle.lookup(city, "amstelveen") == :error
     # The schema's own choices come first.
-    assert {:ok, %Option{value: "nl"}} = Handle.lookup(Handle.at(sign_up, "country"), "nl")
+    assert {:ok, %Option{value: "nl"}} = Handle.lookup(Handle.field(sign_up, "country"), "nl")
 
     {:error, [issue]} =
       Handle.validate(sign_up, %{
@@ -458,7 +458,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
     {:error, [field]} =
       schemas
       |> FeaturevisorSchemas.get("signUp")
-      |> Handle.at("address.city")
+      |> Handle.field("address.city")
       |> Handle.validate("x")
 
     assert field.params == %{"schema" => "signUp", "field" => "address.city"}
@@ -481,7 +481,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
     sign_up = FeaturevisorSchemas.get(FeaturevisorSchemas.create(f), "signUp")
     parent = self()
     stop = Handle.subscribe(sign_up, fn -> send(parent, :changed) end)
-    assert Handle.constraints(Handle.at(sign_up, "username")).min_length == 3
+    assert Handle.constraints(Handle.field(sign_up, "username")).min_length == 3
     # A datafile that leaves the schema alone changes nothing.
     Featurevisor.set_datafile(f, datafile("2", %{}))
     refute_received :changed
@@ -498,7 +498,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
     )
 
     assert_received :changed
-    assert Handle.constraints(Handle.at(sign_up, "username")).min_length == 5
+    assert Handle.constraints(Handle.field(sign_up, "username")).min_length == 5
     assert codes(Handle.validate(sign_up, %{"username" => "ada"})) == ["minLength"]
     stop.()
 
@@ -747,20 +747,23 @@ defmodule FeaturevisorSchemas.SchemasTest do
 
     # A key `required` lists is required beside properties as well.
     open = FeaturevisorSchemas.get(schemas, "open")
-    assert Handle.constraints(Handle.at(open, "en")).required
+    assert Handle.constraints(Handle.field(open, "en")).required
   end
 
   test "a missing field is not a missing schema" do
     schemas = FeaturevisorSchemas.create(watched(@schemas))
 
     {:error, [issue]} =
-      schemas |> FeaturevisorSchemas.get("signUp") |> Handle.at("nowhere") |> Handle.validate("x")
+      schemas
+      |> FeaturevisorSchemas.get("signUp")
+      |> Handle.field("nowhere")
+      |> Handle.validate("x")
 
     assert issue.code == "schemaNotFound"
     assert issue.params == %{"schema" => "signUp", "field" => "nowhere"}
     assert reported("schema_not_found") == []
 
-    FeaturevisorSchemas.get(schemas, "absent") |> Handle.at("x") |> Handle.validate("x")
+    FeaturevisorSchemas.get(schemas, "absent") |> Handle.field("x") |> Handle.validate("x")
     assert length(reported("schema_not_found")) == 1
   end
 

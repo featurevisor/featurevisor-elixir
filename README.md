@@ -727,7 +727,7 @@ A handle reads the current datafile whenever it is used, so keep one for the lif
 | Function                                            | What it gives                                                                                              |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | `validate`, `valid?`, `validate!`                   | As on `FeaturevisorSchemas`, without the key                                                               |
-| `at(handle, path)`                                  | The handle of one field, such as `at(sign_up, "displayName")`                                              |
+| `field(handle, path)`                               | The handle of one field, such as `field(sign_up, "displayName")`                                           |
 | `fields`                                            | An object's fields' handles, in [order](#read-annotations), each with its `name`                           |
 | `constraints`, `field_constraints`                  | HTML validation attributes, by field path with `field_constraints`, [below](#read-constraints-and-choices) |
 | `options`, `field_options`, `option(handle, value)` | Its choices, by field path with `field_options`, and one choice by value                                   |
@@ -738,7 +738,7 @@ A handle reads the current datafile whenever it is used, so keep one for the lif
 | `subscribe(handle, listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                       |
 | `key`, `path`, `name`                               | The schema's key, and the field's path and own name                                                        |
 
-`at` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`, with the `field` in its params, and with no `schema_not_found` diagnostic, since the schema itself is there.
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references and stops at `oneOf`. A path the schema lacks fails closed with `schemaNotFound`, with the `field` in its params, and with no `schema_not_found` diagnostic, since the schema itself is there.
 
 A field's handle always has a value to validate, since `nil` is the JSON `null`, which is a value. It has no way to be given no value, as JavaScript's `undefined` does for a form library's empty field. To leave a field out, validate the object around it, where a missing key reports `required` only when the schema requires it.
 
@@ -747,7 +747,7 @@ A field's handle always has a value to validate, since `nil` is the JSON `null`,
 `Handle.constraints/1` gives a `FeaturevisorSchemas.Constraints`, named after HTML attributes:
 
 ```elixir
-constraints = sign_up |> Handle.at("displayName") |> Handle.constraints()
+constraints = sign_up |> Handle.field("displayName") |> Handle.constraints()
 # %FeaturevisorSchemas.Constraints{required: true, min_length: 2, max_length: 40}
 
 FeaturevisorSchemas.Constraints.attributes(constraints)
@@ -763,7 +763,7 @@ FeaturevisorSchemas.Constraints.attributes(constraints)
 `Handle.options/1` lists a field's choices in the order of its rules, each a `FeaturevisorSchemas.Option` with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `Handle.option/2` finds one, for showing a value saved earlier:
 
 ```elixir
-country = Handle.at(sign_up, "country")
+country = Handle.field(sign_up, "country")
 
 Handle.options(country)             # nl, de and be
 Handle.option(country, "nl").title  # "Netherlands"
@@ -795,8 +795,8 @@ values = %{
   "country" => "nl"
 }
 
-(sign_up |> Handle.at("taxId") |> Handle.constraints()).required                                 # false
-(sign_up |> Handle.with_input(values) |> Handle.at("taxId") |> Handle.constraints()).required    # true
+(sign_up |> Handle.field("taxId") |> Handle.constraints()).required                                 # false
+(sign_up |> Handle.with_input(values) |> Handle.field("taxId") |> Handle.constraints()).required    # true
 ```
 
 Every function follows the input, at every depth. `Handle.reads/1` lists the fields the conditions of a handle's mutations and issues read, `["accountType", "country", "confirmEmail", "email", "displayName", "invites[].admin"]` for `signUp`, so a LiveView can validate again only when one of them changes.
@@ -839,7 +839,7 @@ Handle.validate(sign_up, value)
 ```
 
 - A check gets the value at its path, and a `FeaturevisorSchemas.CheckInfo` with the `input` and the `context`. It returns `true` when the value passes.
-- `input` is the whole value on the schema's handle, and the field's own value on a field's handle, such as `Handle.at(sign_up, "displayName")`. A field's handle from [`with_input`](#follow-the-values-typed-so-far) is the exception: its checks get the whole input, with the field's value in its place.
+- `input` is the whole value on the schema's handle, and the field's own value on a field's handle, such as `Handle.field(sign_up, "displayName")`. A field's handle from [`with_input`](#follow-the-values-typed-so-far) is the exception: its checks get the whole input, with the field's value in its place.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns `{:error, reason}`, raises or exits gives `refineError`, and validation fails closed, with a `schema_check_error` [diagnostic](#diagnostics) that carries the error.
 - Without a path, the check gets the whole value, and runs only when the value has no issue at all. `reads: ["country"]` names other fields whose issues hold it back too.
@@ -868,7 +868,7 @@ city =
   s
   |> FeaturevisorSchemas.get("signUp", option_sources: [cities])
   |> Handle.with_input(%{"country" => "nl"})
-  |> Handle.at("city")
+  |> Handle.field("city")
 
 {:ok, suggestions} = Handle.search(city, "am")
 # Amsterdam and Amersfoort

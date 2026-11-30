@@ -152,7 +152,7 @@ defmodule FeaturevisorSchemas.Views do
   defp join(at, path), do: at <> "." <> path
 
   # The fields, relative to a node, that the conditions of its mutations and
-  # issues read, at any depth and through references, as at takes paths.
+  # issues read, at any depth and through references, as field takes paths.
   def reads_of(node, store), do: node |> visit("", [], store, []) |> Enum.reverse()
 
   defp visit(current, at, seen, store, reads) when is_map(current) do

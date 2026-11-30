@@ -89,8 +89,8 @@ defmodule FeaturevisorSchemas.Handle do
   def valid?(handle, value, options \\ []), do: match?({:ok, _}, validate(handle, value, options))
 
   @doc "The handle for a field at a path, such as `address.city`, `items[].name` or `labels.*`."
-  @spec at(t(), String.t()) :: t()
-  def at(%__MODULE__{} = handle, path),
+  @spec field(t(), String.t()) :: t()
+  def field(%__MODULE__{} = handle, path),
     do:
       new(
         handle.schemas,
@@ -100,13 +100,13 @@ defmodule FeaturevisorSchemas.Handle do
         handle.view
       )
 
-  # The handle for one of an object's fields by its key, the same handle `at/2`
+  # The handle for one of an object's fields by its key, the same handle `field/2`
   # gives when the key reads as itself, and its own for a key such as `a.b`,
   # `*` or `2024`, which a path would read otherwise.
   defp child(handle, key) do
     if key != "" and key != "*" and not Paths.index?(key) and
          not String.contains?(key, [".", "[", "]"]),
-       do: at(handle, key),
+       do: field(handle, key),
        else:
          new(
            handle.schemas,
