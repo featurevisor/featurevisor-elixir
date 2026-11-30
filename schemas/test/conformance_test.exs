@@ -172,12 +172,12 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       # Fields an order leaves out come in name order by code point, in every SDK.
       assert Enum.map(Handle.fields(handle), &Handle.name/1) == wanted["fieldKeys"], name
 
-      assert Handle.kind(handle) == wanted["kind"], name
+      assert Handle.render_as(handle) == wanted["renderAs"], name
       assert Enum.sort(Handle.reads(handle)) == Enum.sort(wanted["reads"]), name
       assert canonical(Handle.annotations(handle)) == canonical(wanted["annotations"]), name
 
       {constraints, options} =
-        if Handle.kind(handle) == "object" do
+        if Handle.render_as(handle) == "object" do
           {Map.new(Handle.field_constraints(handle), fn {path, value} ->
              {path, constraints_map(value)}
            end),

@@ -731,7 +731,7 @@ A handle reads the current datafile whenever it is used, so keep one for the lif
 | `fields`                                            | An object's fields' handles, in [order](#read-annotations), each with its `name`                           |
 | `constraints`, `field_constraints`                  | HTML validation attributes, by field path with `field_constraints`, [below](#read-constraints-and-choices) |
 | `options`, `field_options`, `option(handle, value)` | Its choices, by field path with `field_options`, and one choice by value                                   |
-| `kind`                                              | What its rules make the field, such as `"select"`                                                          |
+| `render_as`                                         | What its rules say the field renders as, such as `"select"`                                                |
 | `annotations`                                       | Its [annotations](#read-annotations)                                                                       |
 | `with_input(handle, input, context: context)`       | The same handle with an [input](#follow-the-values-typed-so-far)                                           |
 | `reads`                                             | The fields its rules' conditions read                                                                      |
@@ -770,7 +770,7 @@ Handle.option(country, "nl").title  # "Netherlands"
 Handle.option(country, "fr")        # nil
 ```
 
-A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `Handle.kind/1` answers the switch every generic form writes, from the field's rules alone: `text`, `date-time`, `version`, `number`, `boolean`, `select`, `multiselect`, `object` or `list`. Your own annotation, such as `input: select`, still wins over it.
+A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `Handle.render_as/1` answers the switch every generic form writes, from the field's rules alone: `text`, `date-time`, `version`, `number`, `boolean`, `select`, `multiselect`, `object` or `list`. Your own annotation, such as `input: select`, still wins over it.
 
 ### Read annotations
 

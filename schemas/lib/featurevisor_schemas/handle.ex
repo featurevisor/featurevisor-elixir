@@ -184,9 +184,10 @@ defmodule FeaturevisorSchemas.Handle do
     Enum.find(options(handle), &Values.same?(&1.value, value))
   end
 
-  @doc "What the rules make the field, such as `text`, `select` or `date-time`, or nil for a oneOf of shapes."
-  @spec kind(t()) :: String.t() | nil
-  def kind(handle), do: derive(handle, nil, fn node, _ -> Derived.kind(node, store(handle)) end)
+  @doc "What the rules say the field renders as, such as `text`, `select` or `date-time`, or nil for a oneOf of shapes."
+  @spec render_as(t()) :: String.t() | nil
+  def render_as(handle),
+    do: derive(handle, nil, fn node, _ -> Derived.render_as(node, store(handle)) end)
 
   @doc "Whether an option source suggests choices for this field."
   @spec searchable?(t()) :: boolean()

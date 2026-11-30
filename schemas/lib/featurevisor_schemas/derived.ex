@@ -1,7 +1,7 @@
 defmodule FeaturevisorSchemas.Derived do
   @moduledoc false
 
-  # What a handle derives from its node: constraints, choices, kind, field order and annotations.
+  # What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations.
 
   alias FeaturevisorSchemas.{Constraints, Engine, Option, Values}
 
@@ -214,8 +214,8 @@ defmodule FeaturevisorSchemas.Derived do
 
   def annotations(node, store), do: Engine.annotations_of(node, store) || %{}
 
-  # What a node's rules make a field, or nil for a oneOf of shapes.
-  def kind(node, store, depth \\ 0, chain \\ []) do
+  # What a node's rules say a field renders as, or nil for a oneOf of shapes.
+  def render_as(node, store, depth \\ 0, chain \\ []) do
     resolved = Engine.resolve_node(node, store)
 
     cond do
@@ -231,7 +231,7 @@ defmodule FeaturevisorSchemas.Derived do
         # A nullable field is what its other branch is.
         case non_null_branch(resolved, store) do
           nil -> nil
-          rules -> kind(rules, store, depth + 1, [resolved | chain])
+          rules -> render_as(rules, store, depth + 1, [resolved | chain])
         end
 
       true ->
@@ -240,7 +240,7 @@ defmodule FeaturevisorSchemas.Derived do
             %{"date-time" => "date-time", "semver" => "version"}[resolved["format"]] || "text"
 
           "array" ->
-            if kind(resolved["items"], store, depth + 1, [resolved | chain]) == "select",
+            if render_as(resolved["items"], store, depth + 1, [resolved | chain]) == "select",
               do: "multiselect",
               else: "list"
 
