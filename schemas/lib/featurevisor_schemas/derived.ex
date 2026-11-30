@@ -1,0 +1,258 @@
+defmodule FeaturevisorSchemas.Derived do
+  @moduledoc false
+
+  # What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations.
+
+  alias FeaturevisorSchemas.{Constraints, Engine, Option, Values}
+
+  @max_depth 64
+
+  defp non_null_branch(node, store) do
+    case Values.list(node, "oneOf") do
+      nil ->
+        node
+
+      branches ->
+        branches
+        |> Enum.map(&Engine.resolve_node(&1, store))
+        |> Enum.reject(&(is_nil(&1) or (Map.has_key?(&1, "const") and is_nil(&1["const"]))))
+        |> case do
+          [branch] -> branch
+          _ -> nil
+        end
+    end
+  end
+
+  defp object_node?(node),
+    do:
+      is_map(node) and
+        (node["type"] == "object" or
+           (not Map.has_key?(node, "type") and is_map(Values.map(node, "properties"))))
+
+  defp takes_null?(node, store, depth \\ 0) do
+    resolved = Engine.resolve_node(node, store)
+
+    cond do
+      is_nil(resolved) or depth > @max_depth ->
+        false
+
+      Map.has_key?(resolved, "const") ->
+        is_nil(resolved["const"])
+
+      is_list(resolved["enum"]) ->
+        nil in resolved["enum"]
+
+      is_list(resolved["oneOf"]) ->
+        Enum.any?(resolved["oneOf"], &takes_null?(&1, store, depth + 1))
+
+      true ->
+        false
+    end
+  end
+
+  defp boolean_choice?(nil), do: false
+
+  defp boolean_choice?(values),
+    do: Enum.any?(values, &is_boolean/1) and Enum.all?(values, &(is_boolean(&1) or is_nil(&1)))
+
+  defp empty_fails?(rules, store) do
+    case rules["type"] do
+      "boolean" ->
+        false
+
+      "array" ->
+        is_number(rules["minItems"]) and rules["minItems"] > 0
+
+      _ ->
+        values = values_of(rules, store)
+        not boolean_choice?(values) or false not in values
+    end
+  end
+
+  def constraints(node, required, store) do
+    resolved = Engine.resolve_node(node, store)
+    rules = resolved && non_null_branch(resolved, store)
+
+    required =
+      required and not takes_null?(resolved, store) and
+        (is_nil(rules) or empty_fails?(rules, store))
+
+    number = fn key -> Values.number(rules, key) end
+
+    case rules && rules["type"] do
+      "string" ->
+        %Constraints{
+          required: required,
+          min_length: number.("minLength") && trunc(number.("minLength")),
+          max_length: number.("maxLength") && trunc(number.("maxLength"))
+        }
+
+      type when type in ["integer", "number"] ->
+        %Constraints{
+          required: required,
+          min: number.("minimum"),
+          max: number.("maximum"),
+          step: if(type == "integer", do: 1)
+        }
+
+      type ->
+        %Constraints{required: required, multiple: type == "array"}
+    end
+  end
+
+  defp collect(node, store, visit) do
+    resolved = Engine.resolve_node(node, store)
+
+    if object_node?(resolved),
+      do: collect_object(resolved, "", 0, store, visit, %{}, []),
+      else: %{}
+  end
+
+  # Walks an object's fields, stopping at an object that comes back to itself along
+  # the way, while one two fields use, such as an address, is walked for each.
+  defp collect_object(current, prefix, depth, store, visit, result, chain) do
+    case if(current in chain, do: nil, else: Values.map(current, "properties")) do
+      properties when is_map(properties) and depth <= @max_depth ->
+        required = Values.list(current, "required") || []
+
+        Enum.reduce(properties, result, fn {key, child}, result ->
+          path = prefix <> key
+          result = visit.(result, path, child, key in required)
+          resolved = Engine.resolve_node(child, store)
+
+          if object_node?(resolved),
+            do:
+              collect_object(resolved, path <> ".", depth + 1, store, visit, result, [
+                current | chain
+              ]),
+            else: result
+        end)
+
+      _ ->
+        result
+    end
+  end
+
+  def field_constraints(node, store),
+    do:
+      collect(node, store, fn result, path, child, required ->
+        Map.put(result, path, constraints(child, required, store))
+      end)
+
+  # The nodes on the way are kept, so a loop stops while two branches naming one schema both count.
+  defp choices(node, store, branch \\ false, depth \\ 0, chain \\ []) do
+    resolved = Engine.resolve_node(node, store)
+
+    cond do
+      is_nil(resolved) or depth > @max_depth or resolved in chain ->
+        nil
+
+      is_list(resolved["enum"]) ->
+        Enum.map(resolved["enum"], &Option.build(&1, Engine.option_entry(resolved, &1)))
+
+      Map.has_key?(resolved, "const") ->
+        [Option.build(resolved["const"], if(branch, do: Engine.annotations_of(node, store)))]
+
+      is_list(resolved["oneOf"]) ->
+        # Only a list of choices gives its branches' annotations to the choices. Any other branch's are a field's.
+        listed = Engine.const_list?(resolved, store)
+
+        Enum.reduce_while(resolved["oneOf"], [], fn each, result ->
+          case choices(each, store, listed, depth + 1, [resolved | chain]) do
+            nil ->
+              {:halt, nil}
+
+            found ->
+              {:cont,
+               Enum.reduce(found, result, fn option, result ->
+                 if Enum.any?(result, &Values.same?(&1.value, option.value)),
+                   do: result,
+                   else: result ++ [option]
+               end)}
+          end
+        end)
+
+      resolved["type"] == "array" and Map.has_key?(resolved, "items") ->
+        choices(resolved["items"], store, false, depth + 1, [resolved | chain])
+
+      true ->
+        nil
+    end
+  end
+
+  defp values_of(node, store) do
+    case choices(node, store) do
+      nil -> nil
+      options -> Enum.map(options, & &1.value)
+    end
+  end
+
+  def options(node, store), do: choices(node, store) || []
+
+  def field_options(node, store),
+    do:
+      collect(node, store, fn result, path, child, _required ->
+        case choices(child, store) do
+          nil -> result
+          found -> Map.put(result, path, found)
+        end
+      end)
+
+  # The keys of an object's fields: those its order annotation lists, then the rest in key order.
+  def field_keys(node, store) do
+    case Values.map(Engine.resolve_node(node, store), "properties") do
+      nil ->
+        []
+
+      properties ->
+        keys = properties |> Map.keys() |> Enum.sort()
+        order = Values.list(Engine.annotations_of(node, store), "order") || []
+        first = order |> Enum.filter(&(&1 in keys)) |> Enum.uniq()
+        first ++ (keys -- first)
+    end
+  end
+
+  def annotations(node, store), do: Engine.annotations_of(node, store) || %{}
+
+  # What a node's rules say a field renders as, or nil for a oneOf of shapes.
+  def render_as(node, store, depth \\ 0, chain \\ []) do
+    resolved = Engine.resolve_node(node, store)
+
+    cond do
+      # A schema that comes back to itself, such as a list of such lists, stops.
+      is_nil(resolved) or depth > @max_depth or resolved in chain ->
+        nil
+
+      is_list(resolved["enum"]) or Map.has_key?(resolved, "const") or
+          Engine.const_list?(resolved, store) ->
+        if boolean_choice?(values_of(resolved, store)), do: "boolean", else: "select"
+
+      is_list(resolved["oneOf"]) ->
+        # A nullable field is what its other branch is.
+        case non_null_branch(resolved, store) do
+          nil -> nil
+          rules -> render_as(rules, store, depth + 1, [resolved | chain])
+        end
+
+      true ->
+        case resolved["type"] do
+          "string" ->
+            %{"date-time" => "date-time", "semver" => "version"}[resolved["format"]] || "text"
+
+          "array" ->
+            if render_as(resolved["items"], store, depth + 1, [resolved | chain]) == "select",
+              do: "multiselect",
+              else: "list"
+
+          type when type in ["integer", "number"] ->
+            "number"
+
+          "boolean" ->
+            "boolean"
+
+          _ ->
+            if object_node?(resolved), do: "object"
+        end
+    end
+  end
+end

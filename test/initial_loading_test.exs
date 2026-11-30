@@ -118,6 +118,9 @@ defmodule Featurevisor.InitialLoadingTest do
 
     test "a previous segment alone prevents the initial shortcut replace=#{replace}" do
       f = Featurevisor.create_featurevisor(%{log_level: :fatal})
+
+      # The index exists for datafile_set details, which a listener reads.
+      Featurevisor.on(f, :datafile_set, fn _details -> :ok end)
       trace_dependencies(f)
       initial = put_in(datafile(), ["segments", "retained"], %{"conditions" => "*"})
       assert Featurevisor.set_datafile(f, initial)

@@ -41,6 +41,10 @@ defmodule Featurevisor.Conditions do
 
   def parse_segments(value, _cache), do: value
 
+  @doc false
+  # JSON text decoded once per datafile through its cache, when there is one.
+  def decode_cached(value, cache), do: decode(value, cache)
+
   defp decode(value, nil), do: Jason.decode(value)
 
   defp decode(value, cache) do
@@ -277,16 +281,16 @@ defmodule Featurevisor.Conditions do
           not regex_match?(cache, value, Map.get(condition, "regexFlags", ""), context_value)
 
       "greaterThan" ->
-        numbers?(context_value, value) and context_value > value
+        numbers?(context_value, value) and binary64(context_value) > binary64(value)
 
       "greaterThanOrEquals" ->
-        numbers?(context_value, value) and context_value >= value
+        numbers?(context_value, value) and binary64(context_value) >= binary64(value)
 
       "lessThan" ->
-        numbers?(context_value, value) and context_value < value
+        numbers?(context_value, value) and binary64(context_value) < binary64(value)
 
       "lessThanOrEquals" ->
-        numbers?(context_value, value) and context_value <= value
+        numbers?(context_value, value) and binary64(context_value) <= binary64(value)
 
       "includes" ->
         is_list(context_value) and primitive?(value) and
@@ -326,9 +330,20 @@ defmodule Featurevisor.Conditions do
     end
   end
 
-  defp strict_equal?(left, right) when is_integer(left) and is_float(right), do: left == right
-  defp strict_equal?(left, right) when is_float(left) and is_integer(right), do: left == right
+  defp strict_equal?(left, right) when is_number(left) and is_number(right),
+    do: binary64(left) == binary64(right)
+
   defp strict_equal?(left, right), do: left === right
+
+  # A number as JavaScript reads it, a double, so integers above 2^53 compare as JavaScript
+  # compares them. An integer beyond any double stays as it is.
+  defp binary64(value) when is_integer(value) do
+    :erlang.float(value)
+  rescue
+    ArgumentError -> value
+  end
+
+  defp binary64(value), do: value
 
   defp primitive?(value),
     do: is_binary(value) or is_number(value) or is_boolean(value) or is_nil(value)
@@ -355,6 +370,9 @@ defmodule Featurevisor.Conditions do
       _ -> false
     end
   end
+
+  @doc false
+  def portable_date(value), do: date_time(value)
 
   defp date_time(%DateTime{} = value), do: bounded_date(value)
   defp date_time(value) when is_binary(value), do: iso_date(value)
@@ -426,7 +444,10 @@ defmodule Featurevisor.Conditions do
             flags |> String.graphemes() |> Enum.reject(&(&1 == "g")) |> Enum.map(&regex_option!/1)
 
           {:ok, regex} =
-            Regex.compile("(*UTF)" <> normalize_portable_regex(pattern), Enum.join(options))
+            Regex.compile(
+              "(*UTF)" <> normalize_portable_regex(pattern, flags),
+              Enum.join(options)
+            )
 
           :ets.insert_new(cache, {key, regex})
           regex
@@ -442,41 +463,63 @@ defmodule Featurevisor.Conditions do
   defp regex_option!(flag),
     do: raise(ArgumentError, "unsupported regular expression flag #{flag}")
 
-  defp normalize_portable_regex(pattern) do
+  # JavaScript's whitespace and line terminators, for \\s, and everything else, for \\S in a class.
+  @portable_spaces "\\t\\n\\x{0B}\\f\\r \\x{A0}\\x{1680}\\x{2000}-\\x{200A}\\x{2028}\\x{2029}\\x{202F}\\x{205F}\\x{3000}\\x{FEFF}"
+  @portable_not_spaces "\\x{00}-\\x{08}\\x{0E}-\\x{1F}\\x{21}-\\x{9F}\\x{A1}-\\x{167F}\\x{1681}-\\x{1FFF}\\x{200B}-\\x{2027}" <>
+                         "\\x{202A}-\\x{202E}\\x{2030}-\\x{205E}\\x{2060}-\\x{2FFF}\\x{3001}-\\x{FEFE}\\x{FF00}-\\x{10FFFF}"
+
+  # A portable pattern in PCRE's syntax, meaning what it means in JavaScript with the same flags:
+  # \\d and \\w are ASCII, \\s is JavaScript's whitespace, a dot refuses only JavaScript's line
+  # terminators, and without m a $ matches at the very end, never before a final line break as
+  # PCRE's does. It walks code points, so a combining mark never hides a bracket.
+  defp normalize_portable_regex(pattern, flags) do
+    options = %{multiline: String.contains?(flags, "m"), dot_all: String.contains?(flags, "s")}
+
     pattern
-    |> String.graphemes()
-    |> normalize_regex_chars(false, [])
+    |> String.codepoints()
+    |> normalize_regex_chars(false, options, [])
     |> Enum.reverse()
     |> IO.iodata_to_binary()
   end
 
-  defp normalize_regex_chars([], _in_class, result), do: result
+  defp normalize_regex_chars([], _in_class, _options, result), do: result
 
-  defp normalize_regex_chars(["\\", code | rest], in_class, result) do
+  defp normalize_regex_chars(["\\", code | rest], in_class, options, result) do
     replacement =
       case {in_class, code} do
         {true, "d"} -> "0-9"
         {true, "D"} -> "\\x{0}-\\x{2F}\\x{3A}-\\x{10FFFF}"
         {true, "w"} -> "A-Za-z0-9_"
         {true, "W"} -> "\\x{0}-\\x{2F}\\x{3A}-\\x{40}\\x{5B}-\\x{5E}\\x{60}\\x{7B}-\\x{10FFFF}"
+        {true, "s"} -> @portable_spaces
+        {true, "S"} -> @portable_not_spaces
         {false, "d"} -> "[0-9]"
         {false, "D"} -> "[^0-9]"
         {false, "w"} -> "(?-i:[A-Za-z0-9_])"
         {false, "W"} -> "(?-i:[^A-Za-z0-9_])"
+        {false, "s"} -> "[" <> @portable_spaces <> "]"
+        {false, "S"} -> "[^" <> @portable_spaces <> "]"
         _ -> "\\" <> code
       end
 
-    normalize_regex_chars(rest, in_class, [replacement | result])
+    normalize_regex_chars(rest, in_class, options, [replacement | result])
   end
 
-  defp normalize_regex_chars([char | rest], in_class, result) do
-    next_class =
-      cond do
-        char == "[" and not in_class -> true
-        char == "]" and in_class -> false
-        true -> in_class
-      end
+  defp normalize_regex_chars(["]" | rest], true, options, result),
+    do: normalize_regex_chars(rest, false, options, ["]" | result])
 
-    normalize_regex_chars(rest, next_class, [char | result])
-  end
+  defp normalize_regex_chars([char | rest], true, options, result),
+    do: normalize_regex_chars(rest, true, options, [char | result])
+
+  defp normalize_regex_chars(["[" | rest], false, options, result),
+    do: normalize_regex_chars(rest, true, options, ["[" | result])
+
+  defp normalize_regex_chars(["$" | rest], false, %{multiline: false} = options, result),
+    do: normalize_regex_chars(rest, false, options, ["\\z" | result])
+
+  defp normalize_regex_chars(["." | rest], false, %{dot_all: false} = options, result),
+    do: normalize_regex_chars(rest, false, options, ["[^\\n\\r\\x{2028}\\x{2029}]" | result])
+
+  defp normalize_regex_chars([char | rest], false, options, result),
+    do: normalize_regex_chars(rest, false, options, [char | result])
 end

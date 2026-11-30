@@ -221,6 +221,10 @@ defmodule Featurevisor.SDKStatefulTest do
     details
     |> Enum.map(fn {key, value} -> {to_string(key), value} end)
     |> Map.new()
+    # The historical stateful cases predate segments and sections in datafile_set,
+    # which the events and sections conformance fixtures pin instead.
+    |> Map.delete("sections")
+    |> Map.delete("segments")
     |> normalize_keyset("features")
     |> normalize_keyset("variables")
   end

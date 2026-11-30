@@ -994,6 +994,9 @@ defmodule Featurevisor.CLITest do
       elif args[:3] == ["list", "--features", "--without-tests"]: value = [{"key": "unused"}]
       elif args[:3] == ["list", "--variables", "--without-tests"]: value = [{"key": "unusedValue"}]
       elif args[:2] == ["list", "--tests"]:
+          if os.environ["FAKE_MODE"] == "old-cli" and "--with-schemas" in args:
+              sys.stderr.write(json.dumps({"error": {"code": "invalid_cli_arguments", "message": "Unknown arguments: with-schemas, withSchemas", "details": {}}}))
+              raise SystemExit(1)
           if os.environ["FAKE_MODE"] == "protocol": value = []
           else:
               fixture = "FAKE_VARIABLE_PREFLIGHT" if os.environ["FAKE_MODE"] == "variable-preflight" else ("FAKE_VARIABLE" if os.environ["FAKE_MODE"] == "variable" else ("FAKE_PREFLIGHT" if os.environ["FAKE_MODE"] == "preflight" else ("FAKE_PASSING" if os.environ["FAKE_MODE"] == "pass" else ("FAKE_MALFORMED" if os.environ["FAKE_MODE"] == "malformed" else "FAKE_FAILING"))))
@@ -1026,6 +1029,14 @@ defmodule Featurevisor.CLITest do
 
       assert File.read!(log) =~ "--entityType=scenario"
       assert File.read!(log) =~ "--set=staging"
+
+      # A CLI from before schema specs rejects the option, so the runner asks again without it.
+      File.write!(log, "")
+      {output, _status} = run_cli_process(directory, [{"FAKE_MODE", "old-cli"} | base_env])
+      listings = log |> File.read!() |> String.split("\n") |> Enum.filter(&(&1 =~ "list --tests"))
+      assert length(listings) == 2, output
+      assert Enum.at(listings, 0) =~ "--with-schemas"
+      refute Enum.at(listings, 1) =~ "--with-schemas"
 
       {output, status} =
         run_cli_process(directory, [{"FAKE_MODE", "variable"} | base_env], [], "variable")
@@ -1133,7 +1144,7 @@ defmodule Featurevisor.CLITest do
 
       {output, status} = run_cli_process(directory, [{"FAKE_MODE", "malformed"} | base_env])
       assert status == 1, output
-      assert output =~ "requires exactly one of feature, variable, segment or scenario"
+      assert output =~ "requires exactly one of feature, variable, segment, scenario or schema"
 
       File.write!(log, "")
 

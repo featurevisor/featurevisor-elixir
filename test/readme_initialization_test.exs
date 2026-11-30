@@ -5,7 +5,7 @@ defmodule Featurevisor.ReadmeInitializationTest do
 
   setup do
     readme = File.read!(Path.expand("../README.md", __DIR__))
-    [_, source] = Regex.run(~r/## Initialization\n.*?```elixir\n(.*?)\n```/s, readme)
+    [_, source] = Regex.run(~r/## Create an instance\n.*?```elixir\n(.*?)\n```/s, readme)
     assert length(String.split(source, "featurevisor-all.json")) == 2
 
     directory =

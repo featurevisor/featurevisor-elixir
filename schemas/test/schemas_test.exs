@@ -1,0 +1,817 @@
+defmodule FeaturevisorSchemas.SchemasTest do
+  # What is the Elixir package's own: values, results, messages, checks in code, patterns, lifecycle and processes.
+  use ExUnit.Case, async: true
+
+  alias FeaturevisorSchemas.{CheckInfo, Handle, Option, OptionSource, Refinement, ValidationError}
+
+  @schemas %{
+    "signUp" => %{
+      "hash" => "s1",
+      "type" => "object",
+      "properties" => %{
+        "username" => %{
+          "type" => "string",
+          "minLength" => 3,
+          "annotations" => %{"title" => "Username"}
+        },
+        "password" => %{"type" => "string", "minLength" => 8},
+        "confirm" => %{"type" => "string"},
+        "city" => %{"type" => "string"},
+        "country" => %{"type" => "string", "enum" => ["nl", "de"]},
+        "code" => %{"type" => "string", "pattern" => "^[A-Z]{2}$"},
+        "tags" => %{"type" => "array", "items" => %{"type" => "string"}}
+      },
+      "required" => ["username", "password"]
+    },
+    "spaced" => %{"hash" => "p1", "type" => "string", "pattern" => "^a\\sb$"},
+    "braces" => %{"hash" => "b1", "type" => "string", "pattern" => "^a{$"},
+    "dots" => %{"hash" => "d1", "type" => "string", "pattern" => "^a.b$"},
+    "hexless" => %{"hash" => "h1", "type" => "string", "pattern" => "^\\h$"},
+    "broken" => %{"hash" => "x1", "type" => "string", "pattern" => "(?<=a+)b"}
+  }
+
+  @valid %{"username" => "ada", "password" => "long enough", "confirm" => "long enough"}
+
+  defmodule Request do
+    @moduledoc false
+    defstruct [:username, :password]
+  end
+
+  test "gives the context a module adds to mutations, issue entries and views, as it gives it to flags" do
+    parent = self()
+    dutch = [%{"attribute" => "country", "operator" => "equals", "value" => "nl"}]
+
+    sign_up = %{
+      "hash" => "s1",
+      "type" => "object",
+      "properties" => %{"taxId" => %{"type" => "string"}, "name" => %{"type" => "string"}},
+      "mutations" => [
+        %{
+          "key" => "dutch",
+          "conditions" => dutch,
+          "operations" => [%{"op" => "appendUnique", "path" => ["required"], "value" => "taxId"}]
+        }
+      ],
+      "issues" => [
+        %{
+          "key" => "noAda",
+          "conditions" => [
+            "dutch",
+            %{"input" => "name", "operator" => "equals", "value" => "Ada"}
+          ],
+          "path" => "name",
+          "message" => "Pick another name"
+        }
+      ]
+    }
+
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: %{
+          "schemaVersion" => "4",
+          "revision" => "1",
+          "features" => %{},
+          "variables" => %{},
+          "segments" => %{"dutch" => %{"conditions" => dutch}},
+          "schemas" => %{"signUp" => sign_up}
+        },
+        log_level: :fatal,
+        modules: [
+          %Featurevisor.Module{
+            name: "geo",
+            before_evaluation: fn options ->
+              send(parent, {:evaluated, options[:type], options[:key]})
+              Map.update!(options, :context, &Map.put(&1, "country", "nl"))
+            end
+          }
+        ]
+      )
+
+    s = FeaturevisorSchemas.create(f)
+
+    codes = fn
+      {:error, issues} -> Enum.map(issues, &{&1.code, Enum.join(&1.path, ".")})
+      {:ok, _} -> []
+    end
+
+    # The entry about the name reads no field, so a missing VAT number does not hold it back.
+    assert codes.(FeaturevisorSchemas.validate(s, "signUp", %{"name" => "Ada"})) == [
+             {"required", "taxId"},
+             {"refine", "name"}
+           ]
+
+    assert codes.(FeaturevisorSchemas.validate(s, "signUp", %{"name" => "Ada", "taxId" => "x"})) ==
+             [{"refine", "name"}]
+
+    handle =
+      s |> FeaturevisorSchemas.get("signUp") |> Handle.with_input(%{}) |> Handle.field("taxId")
+
+    assert Handle.constraints(handle).required
+    # One evaluation per validation and per view, each the schema's own.
+    seen = collect_evaluations([])
+    assert seen != []
+    assert Enum.uniq(seen) == [{"schema", "signUp"}]
+    Featurevisor.close(f)
+  end
+
+  defp collect_evaluations(seen) do
+    receive do
+      {:evaluated, type, key} -> collect_evaluations([{type, key} | seen])
+    after
+      0 -> seen
+    end
+  end
+
+  defp datafile(revision, schemas),
+    do: %{
+      "schemaVersion" => "4",
+      "revision" => revision,
+      "segments" => %{},
+      "features" => %{},
+      "variables" => %{},
+      "schemas" => schemas
+    }
+
+  defp instance(schemas \\ @schemas) do
+    parent = self()
+
+    Featurevisor.create_featurevisor(
+      datafile: datafile("1", schemas),
+      log_level: :warn,
+      on_diagnostic: fn diagnostic -> send(parent, {:diagnostic, diagnostic.code}) end
+    )
+  end
+
+  defp codes({:ok, _}), do: []
+  defp codes({:error, issues}), do: Enum.map(issues, & &1.code)
+
+  defp count_diagnostics(code, count \\ 0) do
+    receive do
+      {:diagnostic, ^code} -> count_diagnostics(code, count + 1)
+    after
+      0 -> count
+    end
+  end
+
+  test "validates maps with string or atom keys, structs and lists" do
+    schemas = FeaturevisorSchemas.create(instance())
+    assert {:ok, @valid} = FeaturevisorSchemas.validate(schemas, "signUp", @valid)
+
+    assert FeaturevisorSchemas.valid?(schemas, "signUp", %{
+             username: "ada",
+             password: "long enough"
+           })
+
+    assert codes(
+             FeaturevisorSchemas.validate(schemas, "signUp", %Request{
+               username: "ad",
+               password: "short"
+             })
+           ) == ["minLength", "minLength"]
+
+    {:error, [issue]} =
+      FeaturevisorSchemas.validate(schemas, "signUp", %{
+        "username" => 5,
+        "password" => "long enough"
+      })
+
+    assert issue.params["received"] == "number"
+    # An empty map is an object and an empty list an array.
+    assert codes(FeaturevisorSchemas.validate(schemas, "signUp", %{})) == ["required", "required"]
+    {:error, [issue]} = FeaturevisorSchemas.validate(schemas, "signUp", [])
+    assert issue.params["received"] == "array"
+  end
+
+  test "raises from validate! with the issues, and flattens and encodes them" do
+    schemas = FeaturevisorSchemas.create(instance())
+    assert FeaturevisorSchemas.validate!(schemas, "signUp", @valid) == @valid
+
+    error =
+      assert_raise ValidationError, fn ->
+        FeaturevisorSchemas.validate!(schemas, "signUp", %{"password" => "x"})
+      end
+
+    assert error.schema == "signUp"
+    assert Exception.message(error) == ~s(signUp: 2 issues. Value at "username" is required.)
+
+    flattened = FeaturevisorSchemas.flatten(error.issues)
+
+    assert flattened.field_errors["password"] == [
+             ~s|Value at "password" must be at least 8 characters long (got 1).|
+           ]
+
+    assert flattened.form_errors == []
+
+    {:error, [issue]} =
+      FeaturevisorSchemas.validate(schemas, "signUp", %{"password" => "long enough"})
+
+    assert Jason.decode!(Jason.encode!(issue)) == %{
+             "message" => ~s(Value at "username" is required.),
+             "path" => ["username"],
+             "code" => "required",
+             "params" => %{"key" => "username", "title" => "Username"},
+             "schema" => "signUp",
+             "mutation" => nil
+           }
+
+    assert to_string(issue) == ~s|username: Value at "username" is required. (required)|
+  end
+
+  test "words issues from the form, the application and the translator" do
+    f = instance()
+
+    schemas =
+      FeaturevisorSchemas.create(f,
+        messages: %{
+          required: "{title} is needed",
+          minLength: fn params, _info -> "At least #{params["minLength"]}" end
+        }
+      )
+
+    {:error, issues} = FeaturevisorSchemas.validate(schemas, "signUp", %{"password" => "x"})
+    assert Enum.sort(Enum.map(issues, & &1.message)) == ["At least 8", "Username is needed"]
+
+    form =
+      FeaturevisorSchemas.get(schemas, "signUp",
+        messages: %{"password" => %{"minLength" => "Use {minLength} characters or more"}}
+      )
+
+    {:error, issues} = Handle.validate(form, %{"password" => "x"})
+
+    assert Enum.sort(Enum.map(issues, & &1.message)) == [
+             "Use 8 characters or more",
+             "Username is needed"
+           ]
+
+    translated =
+      FeaturevisorSchemas.create(f,
+        translate: fn issue, _info -> if issue.code == "required", do: "Vereist" end
+      )
+
+    {:error, [issue]} =
+      FeaturevisorSchemas.validate(translated, "signUp", %{"password" => "long enough"})
+
+    assert issue.message == "Vereist"
+  end
+
+  test "passes over an application or form message that is neither text nor a function" do
+    f = instance()
+    schemas = FeaturevisorSchemas.create(f, messages: %{required: nil, minLength: 5})
+
+    {:error, issues} = FeaturevisorSchemas.validate(schemas, "signUp", %{"password" => "x"})
+
+    assert Enum.sort(Enum.map(issues, & &1.message)) == [
+             ~s|Value at "password" must be at least 8 characters long (got 1).|,
+             ~s|Value at "username" is required.|
+           ]
+
+    form =
+      FeaturevisorSchemas.get(schemas, "signUp", messages: %{"password" => %{"minLength" => 7}})
+
+    {:error, issues} = Handle.validate(form, %{"password" => "x", "username" => "ada"})
+
+    assert Enum.map(issues, & &1.message) == [
+             ~s|Value at "password" must be at least 8 characters long (got 1).|
+           ]
+  end
+
+  test "gives a field whose key starts with a digit the handle at gives" do
+    schemas =
+      FeaturevisorSchemas.create(
+        instance(%{
+          "account" => %{
+            "hash" => "a1",
+            "type" => "object",
+            "properties" => %{"2fa" => %{"type" => "boolean"}, "2024" => %{"type" => "string"}}
+          }
+        })
+      )
+
+    handle = FeaturevisorSchemas.get(schemas, "account")
+    fields = Handle.fields(handle)
+
+    assert Enum.find(fields, &(Handle.name(&1) == "2fa")) == Handle.field(handle, "2fa")
+    assert Enum.find(fields, &(Handle.name(&1) == "2024")) != Handle.field(handle, "2024")
+  end
+
+  test "selects a oneOf branch by kind, and reports no match for another kind" do
+    schemas =
+      FeaturevisorSchemas.create(
+        instance(%{
+          "either" => %{
+            "hash" => "e1",
+            "oneOf" => [%{"type" => "string", "minLength" => 2}, %{"type" => "number"}]
+          }
+        })
+      )
+
+    assert codes(FeaturevisorSchemas.validate(schemas, "either", "a")) == ["minLength"]
+    assert codes(FeaturevisorSchemas.validate(schemas, "either", 3)) == []
+    assert codes(FeaturevisorSchemas.validate(schemas, "either", true)) == ["oneOf"]
+  end
+
+  test "runs refinements after the rules where they found nothing" do
+    sign_up =
+      FeaturevisorSchemas.get(FeaturevisorSchemas.create(instance()), "signUp",
+        refine: [
+          %Refinement{
+            key: "passwordsMatch",
+            path: "confirm",
+            reads: ["password"],
+            message: "Passwords must match",
+            check: fn value, info -> value == CheckInfo.read(info, "password") end
+          },
+          %Refinement{
+            key: "usernameFree",
+            path: "username",
+            check: fn value, _info -> value != "taken" end
+          },
+          %Refinement{
+            key: "unreachable",
+            path: "city",
+            check: fn _value, _info -> {:error, :timeout} end
+          },
+          %Refinement{key: "broken", path: "country", check: fn _value, _info -> raise "down" end}
+        ]
+      )
+
+    assert {:ok, _} = Handle.validate(sign_up, @valid)
+
+    {:error, issues} =
+      Handle.validate(sign_up, %{
+        "username" => "taken",
+        "password" => "long enough",
+        "confirm" => "other",
+        "city" => "Utrecht",
+        "country" => "nl"
+      })
+
+    assert Enum.map(issues, & &1.code) == ["refine", "refine", "refineError", "refineError"]
+    assert Enum.at(issues, 0).message == "Passwords must match"
+    assert Enum.at(issues, 1).params == %{"refine" => "usernameFree", "title" => "Username"}
+    assert Enum.at(issues, 2).message == ~s(Value at "city" could not be checked.)
+
+    # A rule's issue at the field, or in a field a check reads, holds the check back.
+    assert codes(
+             Handle.validate(sign_up, %{
+               "username" => "ab",
+               "password" => "short",
+               "confirm" => "other"
+             })
+           ) == ["minLength", "minLength"]
+  end
+
+  test "looks up values and suggests choices from option sources" do
+    cities = %{"utrecht" => "Utrecht", "rotterdam" => "Rotterdam", "amsterdam" => "Amsterdam"}
+
+    source = %OptionSource{
+      key: "cities",
+      path: "city",
+      search: fn query, _info ->
+        {:ok,
+         for(
+           {value, title} <- cities,
+           String.starts_with?(String.downcase(title), String.downcase(query)),
+           do: %{"value" => value, "title" => title}
+         )}
+      end,
+      lookup: fn value, _info ->
+        case Map.fetch(cities, value) do
+          {:ok, title} -> {:ok, %{"title" => title}}
+          :error -> :error
+        end
+      end
+    }
+
+    sign_up =
+      FeaturevisorSchemas.get(FeaturevisorSchemas.create(instance()), "signUp",
+        option_sources: [source]
+      )
+
+    city = Handle.field(sign_up, "city")
+    assert Handle.searchable?(city)
+    refute Handle.searchable?(Handle.field(sign_up, "username"))
+    assert {:ok, [%Option{value: "utrecht", title: "Utrecht"}]} = Handle.search(city, "ut")
+    assert {:ok, %Option{title: "Rotterdam"}} = Handle.lookup(city, "rotterdam")
+    assert Handle.lookup(city, "amstelveen") == :error
+    # The schema's own choices come first.
+    assert {:ok, %Option{value: "nl"}} = Handle.lookup(Handle.field(sign_up, "country"), "nl")
+
+    {:error, [issue]} =
+      Handle.validate(sign_up, %{
+        "username" => "ada",
+        "password" => "long enough",
+        "city" => "amstelveen"
+      })
+
+    assert issue.code == "enum"
+    assert issue.params == %{"optionSource" => "cities"}
+    assert issue.message == ~s(Value at "city" is not one of its choices.)
+  end
+
+  test "reads patterns as JavaScript does" do
+    schemas = FeaturevisorSchemas.create(instance())
+    code = &Map.put(@valid, "code", &1)
+    # Anchors are the start and end of the value, never of a line.
+    assert FeaturevisorSchemas.valid?(schemas, "signUp", code.("DE"))
+    refute FeaturevisorSchemas.valid?(schemas, "signUp", code.("DE\n"))
+    refute FeaturevisorSchemas.valid?(schemas, "signUp", code.("x\nDE"))
+    # A whitespace class takes JavaScript's whitespace, such as a no break space and the BOM.
+    assert FeaturevisorSchemas.valid?(schemas, "spaced", "a b")
+    assert FeaturevisorSchemas.valid?(schemas, "spaced", "a﻿b")
+    # A brace that starts no quantifier does not compile with the u flag, so it fails every value,
+    # as in JavaScript.
+    refute FeaturevisorSchemas.valid?(schemas, "braces", "a{")
+    assert FeaturevisorSchemas.valid?(schemas, "dots", "a\u0085b")
+    refute FeaturevisorSchemas.valid?(schemas, "dots", "a\rb")
+    # The u flag reads code points, so a dot takes an emoji whole.
+    assert FeaturevisorSchemas.valid?(schemas, "dots", "a\u{1F600}b")
+    # An escape without a meaning, such as \h, PCRE's horizontal space, does not compile with u.
+    refute FeaturevisorSchemas.valid?(schemas, "hexless", "h")
+    refute FeaturevisorSchemas.valid?(schemas, "hexless", " ")
+    # Text that is not UTF-8 matches no pattern.
+    refute FeaturevisorSchemas.valid?(schemas, "signUp", code.(<<0xC3>>))
+
+    # A pattern :re cannot compile, here a lookbehind of varying length, fails every value, and says so once.
+    assert codes(FeaturevisorSchemas.validate(schemas, "broken", "ab")) == ["pattern"]
+    FeaturevisorSchemas.validate(schemas, "broken", "b")
+    assert count_diagnostics("schema_pattern_unsupported") == 3
+  end
+
+  test "counts lengths in code points, not graphemes" do
+    schemas =
+      FeaturevisorSchemas.create(instance(%{"short" => %{"type" => "string", "maxLength" => 1}}))
+
+    # é written as e and a combining accent is one grapheme and two code points.
+    refute FeaturevisorSchemas.valid?(schemas, "short", "é")
+    assert FeaturevisorSchemas.valid?(schemas, "short", "é")
+  end
+
+  test "reports a missing schema or field as an issue, once" do
+    schemas = FeaturevisorSchemas.create(instance())
+    {:error, [missing]} = FeaturevisorSchemas.validate(schemas, "nothing", %{})
+    assert missing.code == "schemaNotFound"
+    assert missing.message == ~s(Schema "nothing" was not found.)
+    FeaturevisorSchemas.validate(schemas, "nothing", %{})
+    assert count_diagnostics("schema_not_found") == 1
+
+    {:error, [field]} =
+      schemas
+      |> FeaturevisorSchemas.get("signUp")
+      |> Handle.field("address.city")
+      |> Handle.validate("x")
+
+    assert field.params == %{"schema" => "signUp", "field" => "address.city"}
+
+    assert FeaturevisorSchemas.keys(schemas) == [
+             "braces",
+             "broken",
+             "dots",
+             "hexless",
+             "signUp",
+             "spaced"
+           ]
+
+    assert FeaturevisorSchemas.has?(schemas, "signUp")
+    refute FeaturevisorSchemas.has?(schemas, "nothing")
+  end
+
+  test "reads the current datafile and tells when a schema changes" do
+    f = instance()
+    sign_up = FeaturevisorSchemas.get(FeaturevisorSchemas.create(f), "signUp")
+    parent = self()
+    stop = Handle.subscribe(sign_up, fn -> send(parent, :changed) end)
+    assert Handle.constraints(Handle.field(sign_up, "username")).min_length == 3
+    # A datafile that leaves the schema alone changes nothing.
+    Featurevisor.set_datafile(f, datafile("2", %{}))
+    refute_received :changed
+
+    Featurevisor.set_datafile(
+      f,
+      datafile("3", %{
+        "signUp" => %{
+          "hash" => "s2",
+          "type" => "object",
+          "properties" => %{"username" => %{"type" => "string", "minLength" => 5}}
+        }
+      })
+    )
+
+    assert_received :changed
+    assert Handle.constraints(Handle.field(sign_up, "username")).min_length == 5
+    assert codes(Handle.validate(sign_up, %{"username" => "ada"})) == ["minLength"]
+    stop.()
+
+    Featurevisor.set_datafile(
+      f,
+      datafile("4", %{"signUp" => %{"hash" => "s3", "type" => "object"}})
+    )
+
+    refute_received :changed
+  end
+
+  test "rules change with the context and the input" do
+    profile = %{
+      "hash" => "a1",
+      "type" => "object",
+      "properties" => %{},
+      "required" => [],
+      "mutations" => [
+        %{
+          "key" => "nl",
+          "conditions" => [%{"attribute" => "country", "operator" => "equals", "value" => "nl"}],
+          "operations" => [
+            %{
+              "op" => "set",
+              "path" => ["properties", "postcode"],
+              "value" => %{"type" => "string", "pattern" => "^[0-9]{4}[A-Z]{2}$"}
+            },
+            %{"op" => "append", "path" => ["required"], "value" => "postcode"}
+          ]
+        }
+      ]
+    }
+
+    schemas = FeaturevisorSchemas.create(instance(%{"profile" => profile}))
+    assert FeaturevisorSchemas.valid?(schemas, "profile", %{})
+
+    {:error, [issue]} =
+      FeaturevisorSchemas.validate(schemas, "profile", %{}, context: %{"country" => "nl"})
+
+    assert {issue.code, issue.path, issue.mutation} == {"required", ["postcode"], "nl"}
+
+    assert FeaturevisorSchemas.valid?(schemas, "profile", %{"postcode" => "1234AB"},
+             context: %{"country" => "nl"}
+           )
+
+    view =
+      schemas
+      |> FeaturevisorSchemas.get("profile")
+      |> Handle.with_input(%{}, context: %{"country" => "nl"})
+
+    assert Enum.map(Handle.fields(view), &Handle.name/1) == ["postcode"]
+  end
+
+  test "a schema that references itself follows the value and fails closed in a loop" do
+    schemas =
+      FeaturevisorSchemas.create(
+        instance(%{
+          "list" => %{
+            "hash" => "l1",
+            "type" => "array",
+            "items" => %{"oneOf" => [%{"schema" => "list"}, %{"type" => "string"}]}
+          },
+          "tree" => %{"hash" => "t1", "oneOf" => [%{"schema" => "tree"}, %{"type" => "string"}]}
+        })
+      )
+
+    assert FeaturevisorSchemas.valid?(schemas, "list", ["a", ["b", ["c"]]])
+    assert codes(FeaturevisorSchemas.validate(schemas, "list", [1])) == ["oneOf"]
+    assert FeaturevisorSchemas.valid?(schemas, "tree", "a")
+    assert codes(FeaturevisorSchemas.validate(schemas, "tree", 1)) == ["oneOf"]
+    assert count_diagnostics("schema_reference_depth") == 1
+  end
+
+  # An instance whose diagnostics reach the test whole.
+  defp watched(schemas) do
+    parent = self()
+
+    Featurevisor.create_featurevisor(
+      datafile: datafile("1", schemas),
+      log_level: :warn,
+      on_diagnostic: fn diagnostic -> send(parent, {:reported, diagnostic}) end
+    )
+  end
+
+  defp reported(code, found \\ []) do
+    receive do
+      {:reported, %{code: ^code} = diagnostic} -> reported(code, [diagnostic | found])
+    after
+      0 -> Enum.reverse(found)
+    end
+  end
+
+  test "reports a check that raises, exits or answers an error once per revision" do
+    f = watched(@schemas)
+    schemas = FeaturevisorSchemas.create(f)
+
+    sign_up =
+      FeaturevisorSchemas.get(schemas, "signUp",
+        refine: [
+          %Refinement{key: "down", path: "city", check: fn _value, _info -> raise "down" end},
+          %Refinement{
+            key: "slow",
+            path: "country",
+            check: fn _value, _info -> {:error, :late} end
+          },
+          %Refinement{key: "quits", path: "", check: fn _value, _info -> exit(:gone) end}
+        ]
+      )
+
+    value = Map.merge(@valid, %{"city" => "Utrecht", "country" => "nl"})
+    assert codes(Handle.validate(sign_up, value)) == ["refineError", "refineError", "refineError"]
+    Handle.validate(sign_up, value)
+
+    found = Enum.sort_by(reported("schema_check_error"), & &1.details.check)
+    assert Enum.map(found, & &1.details.check) == ["down", "quits", "slow"]
+    assert Enum.map(found, & &1.level) == [:error, :error, :error]
+
+    [down, quits, slow] = found
+
+    assert down.message ==
+             ~s(Check "down" of schema "signUp" threw or rejected, so the value it checks fails closed.)
+
+    assert down.details == %{schemaKey: "signUp", check: "down", path: "city"}
+    assert %RuntimeError{message: "down"} = down.original_error
+    assert quits.details.path == ""
+    assert quits.original_error == :gone
+    assert slow.original_error == :late
+
+    # A new datafile revision reports again.
+    Featurevisor.set_datafile(f, datafile("2", @schemas))
+    Handle.validate(sign_up, value)
+    assert length(reported("schema_check_error")) == 3
+  end
+
+  test "reports a pattern and a missing schema again for a new revision" do
+    f = watched(@schemas)
+    schemas = FeaturevisorSchemas.create(f)
+
+    for revision <- ["1", "2"] do
+      Featurevisor.set_datafile(f, datafile(revision, @schemas))
+      FeaturevisorSchemas.validate(schemas, "broken", "ab")
+      FeaturevisorSchemas.validate(schemas, "broken", "ab")
+      FeaturevisorSchemas.validate(schemas, "nothing", %{})
+    end
+
+    assert length(reported("schema_pattern_unsupported")) == 2
+    assert length(reported("schema_not_found")) == 2
+  end
+
+  test "words the reference depth limit as a nesting limit" do
+    schemas =
+      FeaturevisorSchemas.create(
+        watched(%{
+          "nest" => %{"hash" => "n1", "type" => "array", "items" => %{"schema" => "nest"}}
+        })
+      )
+
+    nested = fn depth -> Enum.reduce(1..depth, [], fn _, inner -> [inner] end) end
+    assert FeaturevisorSchemas.valid?(schemas, "nest", nested.(128))
+    refute FeaturevisorSchemas.valid?(schemas, "nest", nested.(130))
+
+    assert [%{message: message}] = reported("schema_reference_depth")
+
+    assert message ==
+             ~s(Schema "nest" fails the value closed, since the value is nested more than 128 references deep.)
+  end
+
+  test "the translator runs last, so it sees the mutation that changed a rule" do
+    parent = self()
+
+    schemas = %{
+      "profile" => %{
+        "hash" => "m1",
+        "type" => "object",
+        "properties" => %{"name" => %{"type" => "string"}},
+        "mutations" => [
+          %{
+            "key" => "strict",
+            "conditions" => [%{"attribute" => "strict", "operator" => "equals", "value" => true}],
+            "operations" => [
+              %{"op" => "set", "path" => ["properties", "name", "minLength"], "value" => 5}
+            ]
+          }
+        ]
+      }
+    }
+
+    translated =
+      FeaturevisorSchemas.create(instance(schemas),
+        translate: fn issue, _info ->
+          send(parent, {:translated, issue.code, issue.mutation})
+          nil
+        end
+      )
+
+    FeaturevisorSchemas.validate(translated, "profile", %{"name" => "ab"},
+      context: %{"strict" => true}
+    )
+
+    assert_received {:translated, "minLength", "strict"}
+  end
+
+  test "required holds whatever properties holds, and an unknown type fails every value" do
+    schemas =
+      FeaturevisorSchemas.create(
+        instance(%{
+          "bare" => %{"hash" => "r1", "type" => "object", "required" => ["a"]},
+          "open" => %{
+            "hash" => "r2",
+            "type" => "object",
+            "additionalProperties" => %{"type" => "string"},
+            "required" => ["en"]
+          },
+          "odd" => %{"hash" => "r3", "type" => "null"},
+          "address" => %{
+            "hash" => "r4",
+            "type" => "object",
+            "properties" => %{"city" => %{"type" => "string", "minLength" => 2}},
+            "required" => ["city"]
+          },
+          "checkout" => %{
+            "hash" => "r5",
+            "type" => "object",
+            "properties" => %{
+              "billing" => %{"schema" => "address"},
+              "shipping" => %{"schema" => "address"}
+            }
+          }
+        })
+      )
+
+    assert {:error, [%{path: ["a"], params: %{"key" => "a"}}]} =
+             FeaturevisorSchemas.validate(schemas, "bare", %{})
+
+    assert {:error, [%{path: ["en"]}]} =
+             FeaturevisorSchemas.validate(schemas, "open", %{"nl" => "Hallo"})
+
+    assert {:error, [%{code: "type", params: %{"type" => "null"}}]} =
+             FeaturevisorSchemas.validate(schemas, "odd", nil)
+
+    checkout = FeaturevisorSchemas.get(schemas, "checkout")
+    constraints = Handle.field_constraints(checkout)
+    assert constraints["billing.city"].min_length == 2
+    assert constraints["shipping.city"] == constraints["billing.city"]
+    assert constraints["shipping.city"].required
+
+    # A key `required` lists is required beside properties as well.
+    open = FeaturevisorSchemas.get(schemas, "open")
+    assert Handle.constraints(Handle.field(open, "en")).required
+  end
+
+  test "a missing field is not a missing schema" do
+    schemas = FeaturevisorSchemas.create(watched(@schemas))
+
+    {:error, [issue]} =
+      schemas
+      |> FeaturevisorSchemas.get("signUp")
+      |> Handle.field("nowhere")
+      |> Handle.validate("x")
+
+    assert issue.code == "schemaNotFound"
+    assert issue.params == %{"schema" => "signUp", "field" => "nowhere"}
+    assert reported("schema_not_found") == []
+
+    FeaturevisorSchemas.get(schemas, "absent") |> Handle.field("x") |> Handle.validate("x")
+    assert length(reported("schema_not_found")) == 1
+  end
+
+  test "caches each pattern once, failures too, and stays within its limit" do
+    {:ok, owner} = FeaturevisorSchemas.Owner.start()
+    table = FeaturevisorSchemas.Owner.table(owner)
+    alias FeaturevisorSchemas.Patterns
+
+    assert Patterns.compile("^a$", table) == Patterns.compile("^a$", table)
+    assert Patterns.compile("(?<=a+)b", table) == nil
+    assert [{_, nil}] = :ets.lookup(table, {:pattern, "(?<=a+)b"})
+
+    for index <- 1..5000, do: Patterns.compile("^a#{index}$", table)
+    patterns = :ets.select_count(table, [{{{:pattern, :_}, :_}, [], [true]}])
+    assert patterns <= 4096
+    FeaturevisorSchemas.Owner.stop(owner)
+  end
+
+  test "shares a Featurevisor instance between instances and closes cleanly" do
+    f = instance()
+    first = FeaturevisorSchemas.create(f)
+    second = FeaturevisorSchemas.create(f)
+
+    assert FeaturevisorSchemas.valid?(first, "signUp", @valid) and
+             FeaturevisorSchemas.valid?(second, "signUp", @valid)
+
+    assert Featurevisor.has_module?(f, "@featurevisor/schemas")
+    FeaturevisorSchemas.close(first)
+    refute Featurevisor.has_module?(f, "@featurevisor/schemas")
+    assert FeaturevisorSchemas.valid?(second, "signUp", @valid)
+    third = FeaturevisorSchemas.create(f)
+    assert FeaturevisorSchemas.valid?(third, "signUp", @valid)
+    FeaturevisorSchemas.close(third)
+    assert count_diagnostics("duplicate_module") == 0
+  end
+
+  test "validates from many processes at once" do
+    sign_up = FeaturevisorSchemas.get(FeaturevisorSchemas.create(instance()), "signUp")
+
+    results =
+      1..200
+      |> Task.async_stream(fn step ->
+        if rem(step, 2) == 0,
+          do: Handle.valid?(sign_up, @valid),
+          else: not Handle.valid?(sign_up, %{"username" => "a", "password" => "b"})
+      end)
+      |> Enum.map(fn {:ok, result} -> result end)
+
+    assert Enum.all?(results)
+  end
+end

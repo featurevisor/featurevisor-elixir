@@ -1,0 +1,161 @@
+defmodule FeaturevisorSchemas do
+  @moduledoc """
+  Validates data against the schemas a Featurevisor datafile carries, with the
+  same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
+
+      schemas = FeaturevisorSchemas.create(f)
+
+      case FeaturevisorSchemas.validate(schemas, "signUp", params) do
+        {:ok, params} -> create_account(params)
+        {:error, issues} -> render_errors(FeaturevisorSchemas.flatten(issues))
+      end
+
+  It holds no copy of the schemas: every call reads the current datafile, so a
+  new datafile takes effect at the next validation. The struct is a plain term,
+  safe to share between processes.
+  """
+
+  alias FeaturevisorSchemas.{Handle, Issue, Owner, Store}
+
+  @name "@featurevisor/schemas"
+
+  @enforce_keys [:store]
+  defstruct [:store, :translate, messages: %{}]
+
+  @type message :: String.t() | (map(), FeaturevisorSchemas.MessageInfo.t() -> String.t())
+  @typedoc "A Schemas instance. Read it through this module's functions, since its fields may change."
+  @type t :: %__MODULE__{store: struct(), translate: function() | nil, messages: map()}
+
+  @doc """
+  Schemas for a Featurevisor instance, not a child. Pass a child's context to validate instead.
+
+  Options:
+
+    * `:messages` - the application's messages by issue code, such as
+      `%{"required" => "{title} is required"}`, text with placeholders or a
+      function of the params and the `FeaturevisorSchemas.MessageInfo`.
+    * `:translate` - a function of the issue and the `MessageInfo` that words
+      every issue, returning nil to keep the chosen message.
+  """
+  @spec create(Featurevisor.t(), keyword() | map()) :: t()
+  def create(featurevisor, options \\ []) do
+    options = Map.new(options)
+    {:ok, owner} = Owner.start()
+    ref = make_ref()
+
+    # Only one module on an instance can hold the package's name, so later instances register unnamed.
+    named = not Featurevisor.has_module?(featurevisor, @name)
+
+    module = %Featurevisor.Module{
+      name: if(named, do: @name),
+      setup: fn api -> send(self(), {ref, api}) end,
+      close: fn -> Owner.stop(owner) end
+    }
+
+    # A module without evaluation hooks costs evaluations nothing.
+    remove =
+      Featurevisor.add_module(featurevisor, module) ||
+        (named && Featurevisor.add_module(featurevisor, %{module | name: nil}))
+
+    api =
+      receive do
+        {^ref, api} -> api
+      after
+        0 -> nil
+      end
+
+    if !remove or is_nil(api) do
+      Owner.stop(owner)
+      raise ArgumentError, "FeaturevisorSchemas needs an open Featurevisor instance"
+    end
+
+    store = %Store{
+      instance: featurevisor,
+      api: api,
+      table: Owner.table(owner),
+      owner: owner,
+      remove: remove
+    }
+
+    %__MODULE__{
+      store: store,
+      translate: options[:translate],
+      messages:
+        Map.new(options[:messages] || %{}, fn {code, message} -> {to_string(code), message} end)
+    }
+  end
+
+  @doc """
+  A schema's handle, or one with a form's messages by field path (`:messages`),
+  refinements (`:refine`) and option sources (`:option_sources`).
+  """
+  @spec get(t(), String.t(), keyword()) :: Handle.t()
+  def get(%__MODULE__{} = schemas, key, options \\ []),
+    do: Handle.new(schemas, key, Map.new(options))
+
+  @doc """
+  Validates a value: `{:ok, value}` when it passes, or `{:error, issues}`.
+
+  A `:context` given is merged over the instance's, for rules that change by segment.
+  """
+  @spec validate(t(), String.t(), term(), keyword()) :: {:ok, term()} | {:error, [Issue.t()]}
+  def validate(schemas, key, value, options \\ []),
+    do: schemas |> get(key) |> Handle.validate(value, options)
+
+  @doc "The value when it passes, or raises `FeaturevisorSchemas.ValidationError` with the issues."
+  @spec validate!(t(), String.t(), term(), keyword()) :: term()
+  def validate!(schemas, key, value, options \\ []),
+    do: schemas |> get(key) |> Handle.validate!(value, options)
+
+  @doc "Whether a value passes."
+  @spec valid?(t(), String.t(), term(), keyword()) :: boolean()
+  def valid?(schemas, key, value, options \\ []),
+    do: schemas |> get(key) |> Handle.valid?(value, options)
+
+  @doc "The keys of the schemas the datafile carries, sorted."
+  @spec keys(t()) :: [String.t()]
+  def keys(%__MODULE__{store: store}), do: Store.keys(store)
+
+  @doc "Whether the datafile carries a schema."
+  @spec has?(t(), String.t()) :: boolean()
+  def has?(%__MODULE__{store: store}, key), do: Store.entry(store, key) != nil
+
+  @doc "Removes the module from the Featurevisor instance."
+  @spec close(t()) :: :ok
+  def close(%__MODULE__{store: store}) do
+    store.remove.()
+    Owner.stop(store.owner)
+    :ok
+  end
+
+  @doc """
+  Issues' messages grouped by field, in the shape of Zod's flattenError:
+  `%{form_errors: [...], field_errors: %{"items.0.name" => [...]}}`.
+  """
+  @spec flatten([Issue.t()]) :: %{
+          form_errors: [String.t()],
+          field_errors: %{String.t() => [String.t()]}
+        }
+  def flatten(issues) do
+    Enum.reduce(issues, %{form_errors: [], field_errors: %{}}, fn
+      %Issue{path: []} = issue, flattened ->
+        %{flattened | form_errors: flattened.form_errors ++ [issue.message]}
+
+      issue, flattened ->
+        field = Issue.field(issue)
+
+        %{
+          flattened
+          | field_errors:
+              Map.update(flattened.field_errors, field, [issue.message], &(&1 ++ [issue.message]))
+        }
+    end)
+  end
+
+  @doc false
+  def store(%__MODULE__{store: store}), do: store
+  @doc false
+  def app_messages(%__MODULE__{messages: messages}), do: messages
+  @doc false
+  def translator(%__MODULE__{translate: translate}), do: translate
+end

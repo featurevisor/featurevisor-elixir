@@ -6,6 +6,11 @@ defmodule Featurevisor.DatafileStore do
   # shutdown. BEAM releases table fixations automatically if a reader dies.
   def start(owner), do: GenServer.start(__MODULE__, owner)
 
+  # What a removed section entry holds, which reads answer as no entry.
+  @removed :__featurevisor_removed_entry__
+  @doc false
+  def removed, do: @removed
+
   def create(pid, datafile, previous \\ nil, incoming \\ nil) do
     input = if previous, do: incoming, else: datafile
     GenServer.call(pid, {:create, input, previous}, :infinity)
@@ -106,9 +111,32 @@ defmodule Featurevisor.DatafileStore do
         do: {state.current, state.obsolete},
         else: {%{}, retire_entities(state.current, state.obsolete, generation)}
 
+    # A section is stored by entry like an entity, under the kind {:section, name}.
+    kinds =
+      Enum.map(["features", "variables", "segments"], &{&1, datafile[&1] || %{}}) ++
+        Enum.map(Featurevisor.Server.section_names(datafile), &{{:section, &1}, datafile[&1]})
+
+    # A section a merge replaces with a value that is not an object loses every entry.
+    removed =
+      datafile
+      |> Enum.reject(fn {_name, value} -> is_map(value) end)
+      |> Enum.map(fn {name, _value} ->
+        kind = {:section, name}
+
+        entries =
+          current
+          |> Enum.filter(fn {{entry_kind, _key}, _version} -> entry_kind == kind end)
+          |> Map.new(fn {{_kind, key}, _version} -> {key, @removed} end)
+
+        {kind, entries}
+      end)
+      |> Enum.reject(fn {_kind, entries} -> entries == %{} end)
+
+    kinds = kinds ++ removed
+
     {current, obsolete} =
-      Enum.reduce(["features", "variables", "segments"], {current, obsolete}, fn kind, slots ->
-        Enum.reduce(datafile[kind] || %{}, slots, fn {key, value}, {current, obsolete} ->
+      Enum.reduce(kinds, {current, obsolete}, fn {kind, entries}, slots ->
+        Enum.reduce(entries, slots, fn {key, value}, {current, obsolete} ->
           obsolete =
             case Map.fetch(current, {kind, key}) do
               {:ok, version} -> Map.put(obsolete, {kind, key, version}, generation)
@@ -212,9 +240,12 @@ defmodule Featurevisor.EntityCollection do
   @behaviour Access
   defstruct [:table, :kind]
 
+  @removed Featurevisor.DatafileStore.removed()
+
   @impl true
   def fetch(%__MODULE__{table: table, kind: kind}, key) do
     case Featurevisor.DatafileStore.entity(table, kind, key) do
+      {_token, @removed} -> :error
       {_token, value} -> {:ok, value}
       nil -> :error
     end
@@ -225,13 +256,20 @@ defmodule Featurevisor.EntityCollection do
   @impl true
   def pop(_collection, _key), do: raise(ArgumentError, "Read only collection")
 
+  # A section's keys leave out the entries a merge removed.
+  def keys(%__MODULE__{kind: {:section, _}} = collection),
+    do: collection |> materialize() |> Map.keys()
+
   def keys(%__MODULE__{table: table, kind: kind}),
     do: Featurevisor.DatafileStore.keys(table, kind)
 
   def keys(map), do: Map.keys(map)
 
   def materialize(%__MODULE__{table: table, kind: kind}),
-    do: Featurevisor.DatafileStore.materialize(table, kind)
+    do:
+      table
+      |> Featurevisor.DatafileStore.materialize(kind)
+      |> Map.reject(fn {_key, value} -> value == @removed end)
 
   def materialize(map), do: map
 end

@@ -145,6 +145,8 @@ defmodule Featurevisor.EvaluationSession do
     %{type: options.type}
     |> maybe_put(:feature_key, options[:feature_key])
     |> maybe_put(:variable_key, options[:variable_key])
+    # A package's entry, such as a schema, is the requester of the leaves its conditions read.
+    |> maybe_put(:key, options[:entry_key])
   end
 
   defp maybe_put(map, _key, nil), do: map

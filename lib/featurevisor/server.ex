@@ -22,6 +22,7 @@ defmodule Featurevisor.Server do
     log_level: :fatal,
     on_diagnostic: nil,
     modules: [],
+    evaluation_modules: [],
     pending_modules: [],
     subscriptions: [],
     listeners: %{},
@@ -70,6 +71,7 @@ defmodule Featurevisor.Server do
       log_level: Map.get(options, :log_level, :info),
       on_diagnostic: Map.get(options, :on_diagnostic),
       modules: [],
+      evaluation_modules: [],
       pending_modules: [],
       subscriptions: [],
       listeners: %{},
@@ -99,8 +101,14 @@ defmodule Featurevisor.Server do
       previous = state.snapshot.datafile
       current = if replace, do: incoming, else: merge_datafile(previous, incoming)
 
+      # Only a datafile_set listener or an info diagnostic receiver reads the
+      # details, so only then are they and the dependency closure worked out.
+      # Without them the index is dropped, and the next update that is read
+      # builds it again from the datafile it has.
       {details, index} =
-        datafile_details(previous, current, replace, state.dependency_index, incoming)
+        if receives?(state.snapshot, :datafile_set, :info),
+          do: datafile_details(previous, current, replace, state.dependency_index, incoming),
+          else: {nil, nil}
 
       handle_call(
         {:update,
@@ -185,6 +193,7 @@ defmodule Featurevisor.Server do
       snapshot
       | closed: true,
         modules: [],
+        evaluation_modules: [],
         subscriptions: [],
         listeners: %{},
         generation: snapshot.generation + 1
@@ -209,6 +218,7 @@ defmodule Featurevisor.Server do
           snapshot
           | closed: true,
             modules: [],
+            evaluation_modules: [],
             subscriptions: [],
             listeners: %{}
         })
@@ -392,6 +402,13 @@ defmodule Featurevisor.Server do
     ArgumentError -> :ok
   end
 
+  # The datafile's own keys. Every other top level key is a section, or carried as it is.
+  @datafile_keys ~w(schemaVersion revision featurevisorVersion segments features variables)
+
+  @doc false
+  def section_names(datafile),
+    do: for({name, value} <- datafile, name not in @datafile_keys, is_map(value), do: name)
+
   def materialize_datafile(datafile) do
     Enum.reduce(["features", "variables", "segments"], datafile, fn kind, result ->
       Map.put(result, kind, EntityCollection.materialize(datafile[kind] || %{}))
@@ -402,6 +419,15 @@ defmodule Featurevisor.Server do
     datafile =
       Enum.reduce(["features", "variables", "segments"], snapshot.datafile, fn kind, result ->
         Map.put(result, kind, %EntityCollection{table: snapshot.regex_cache, kind: kind})
+      end)
+
+    # Sections are read by entry from the store, so a snapshot read copies none of them.
+    datafile =
+      Enum.reduce(section_names(snapshot.datafile), datafile, fn name, result ->
+        Map.put(result, name, %EntityCollection{
+          table: snapshot.regex_cache,
+          kind: {:section, name}
+        })
       end)
 
     published = %{
@@ -435,7 +461,7 @@ defmodule Featurevisor.Server do
   end
 
   def merge_datafile(existing, incoming) do
-    %{
+    merged = %{
       "schemaVersion" => incoming["schemaVersion"],
       "revision" => incoming["revision"],
       "featurevisorVersion" => incoming["featurevisorVersion"],
@@ -443,6 +469,63 @@ defmodule Featurevisor.Server do
       "features" => Map.merge(existing["features"] || %{}, incoming["features"] || %{}),
       "variables" => Map.merge(existing["variables"] || %{}, incoming["variables"] || %{})
     }
+
+    # Sections merge by entry, as segments do. A top level value that is not an object is replaced whole.
+    extras = fn datafile -> Map.drop(datafile, @datafile_keys) end
+
+    Map.merge(extras.(existing), extras.(incoming), fn _name, previous, next ->
+      if is_map(previous) and is_map(next), do: Map.merge(previous, next), else: next
+    end)
+    |> Map.merge(merged)
+  end
+
+  @doc false
+  # The entries of each section whose hash changed, by section name, for modules that cache by entry.
+  def changed_sections(previous, current) do
+    Enum.uniq(section_names(previous) ++ section_names(current))
+    |> Map.new(fn name ->
+      before = if is_map(previous[name]), do: previous[name], else: %{}
+      next = if is_map(current[name]), do: current[name], else: %{}
+      hash = fn entry -> if is_map(entry), do: entry["hash"], else: nil end
+
+      changed =
+        Enum.filter(Map.keys(before), fn key ->
+          old = hash.(before[key])
+          new = hash.(next[key])
+          not Map.has_key?(next, key) or old in [nil, ""] or new in [nil, ""] or old != new
+        end)
+
+      {name, Enum.sort(changed ++ (Map.keys(next) -- Map.keys(before)))}
+    end)
+  end
+
+  @doc false
+  # Whether an event's details reach anyone: a listener, or a receiver of the
+  # diagnostic the SDK reports with them, at its level.
+  def receives?(snapshot, event, level) do
+    Map.get(snapshot.listeners, event, []) != [] or
+      Featurevisor.Diagnostic.allowed?(snapshot.log_level, level) or
+      Enum.any?(snapshot.subscriptions, &Featurevisor.Diagnostic.allowed?(&1.log_level, level))
+  end
+
+  @doc false
+  # The top level keys whose values differ between two contexts, sorted. A merge
+  # can change only the keys it carries, given as incoming, and a replace any key
+  # of either context. nil is a value, so a key set to nil where it was absent
+  # has changed. `!=` compares numbers by value, so 30 and 30.0 are the same,
+  # and maps key by key and lists item by item.
+  def changed_context_keys(previous, next, nil) do
+    changed =
+      Enum.filter(Map.keys(previous), &(not Map.has_key?(next, &1) or previous[&1] != next[&1]))
+
+    Enum.sort(changed ++ Enum.reject(Map.keys(next), &Map.has_key?(previous, &1)))
+  end
+
+  def changed_context_keys(previous, next, incoming) do
+    incoming
+    |> Map.keys()
+    |> Enum.filter(&(not Map.has_key?(previous, &1) or previous[&1] != next[&1]))
+    |> Enum.sort()
   end
 
   def datafile_details(previous, current, replace, index \\ nil, incoming \\ nil) do
@@ -455,7 +538,9 @@ defmodule Featurevisor.Server do
          revisionChanged: previous["revision"] != current["revision"],
          features: current["features"] |> Map.keys() |> Enum.sort(),
          variables: (current["variables"] || %{}) |> Map.keys() |> Enum.sort(),
-         replaced: replace
+         segments: (current["segments"] || %{}) |> Map.keys() |> Enum.sort(),
+         replaced: replace,
+         sections: changed_sections(previous, current)
        }, index}
     else
       dependent_datafile_details(previous, current, replace, index, incoming)
@@ -490,7 +575,11 @@ defmodule Featurevisor.Server do
        revisionChanged: previous["revision"] != current["revision"],
        features: Enum.sort(features),
        variables: Enum.sort(variables),
-       replaced: replace
+       # The dependency expansion adds features and variables only, so these are
+       # the changed definitions.
+       segments: Enum.sort(segments),
+       replaced: replace,
+       sections: changed_sections(previous, current)
      }, index}
   end
 

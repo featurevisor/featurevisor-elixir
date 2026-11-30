@@ -137,6 +137,9 @@ defmodule Featurevisor.IncrementalDependencyIndexTest do
             datafile: %{datafile | "features" => features, "segments" => segments}
           })
 
+        # The index exists for datafile_set details, which a listener reads.
+        Featurevisor.on(sdk, :datafile_set, fn _details -> :ok end)
+
         assert :erlang.trace_info(target, :call_count) == {:call_count, 0}
 
         for revision <- 1..2 do
@@ -175,6 +178,9 @@ defmodule Featurevisor.IncrementalDependencyIndexTest do
             }
         }
       })
+
+    # The index exists for datafile_set details, which a listener reads.
+    Featurevisor.on(sdk, :datafile_set, fn _details -> :ok end)
 
     assert Featurevisor.set_datafile(sdk, %{
              datafile()

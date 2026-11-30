@@ -46,9 +46,19 @@ defmodule Featurevisor.Child do
     details =
       Agent.get_and_update(child.agent, fn state ->
         value = if replace, do: context, else: Map.merge(state.context, context)
+        details = %{context: value, replaced: replace}
 
-        {%{context: value, replaced: replace},
-         %{state | context: value, generation: state.generation + 1}}
+        # Only a listener reads the changed keys, so only then are they worked out.
+        details =
+          if Map.get(state.listeners, :context_set, []) != [] do
+            incoming = if replace, do: nil, else: context
+            keys = Featurevisor.Server.changed_context_keys(state.context, value, incoming)
+            Map.put(details, :keys, keys)
+          else
+            details
+          end
+
+        {details, %{state | context: value, generation: state.generation + 1}}
       end)
 
     trigger(child, :context_set, details)

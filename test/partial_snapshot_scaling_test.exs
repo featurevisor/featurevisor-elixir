@@ -96,6 +96,9 @@ defmodule Featurevisor.PartialSnapshotScalingTest do
         features = Map.new(1..size, &{"f#{&1}", definition})
         sdk = Featurevisor.create_featurevisor(%{log_level: :fatal})
 
+        # The index exists for datafile_set details, which a listener reads.
+        Featurevisor.on(sdk, :datafile_set, fn _details -> :ok end)
+
         try do
           assert Featurevisor.set_datafile(sdk, %{datafile(version) | "features" => features})
           assert Featurevisor.set_datafile(sdk, patch(version, 1))
