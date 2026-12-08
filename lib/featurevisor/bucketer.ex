@@ -32,7 +32,24 @@ defmodule Featurevisor.Bucketer do
     end
   end
 
-  def context_value(context, path) do
+  # What a context holds at a dot separated path, or :missing. Most attribute names
+  # have no dot, and are read with one lookup rather than a split.
+  def context_value(context, path) when is_map(context) and is_binary(path) do
+    case :binary.match(path, ".") do
+      :nomatch ->
+        case context do
+          %{^path => value} -> value
+          _ -> :missing
+        end
+
+      _ ->
+        dotted_value(context, path)
+    end
+  end
+
+  def context_value(context, path), do: dotted_value(context, path)
+
+  defp dotted_value(context, path) do
     path
     |> String.split(".")
     |> Enum.reduce_while(context, fn part, current ->
