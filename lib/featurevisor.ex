@@ -1247,20 +1247,16 @@ defmodule Featurevisor do
   # A variable compared with a literal value. A variable with no value has always
   # compared as null with a literal, read whole, with no path or an empty one.
   defp condition_leaf?(instance, %{"variable" => _} = condition, dependencies) do
-    case read_variable(instance, condition, dependencies) do
-      :missing ->
-        whole = Map.get(condition, "path", []) == []
-        Conditions.value_matches?(nil, condition, dependencies.regex_cache, whole)
+    Featurevisor.RequirementError.wrap(fn ->
+      case read_variable(instance, condition, dependencies) do
+        :missing ->
+          whole = Map.get(condition, "path", []) == []
+          Conditions.value_matches?(nil, condition, dependencies.regex_cache, whole)
 
-      value ->
-        Conditions.value_matches?(value, condition, dependencies.regex_cache, true)
-    end
-  rescue
-    error in [Featurevisor.RequirementCycleError, Featurevisor.RequirementError] ->
-      reraise error, __STACKTRACE__
-
-    error ->
-      reraise Featurevisor.RequirementError, [message: Exception.message(error)], __STACKTRACE__
+        value ->
+          Conditions.value_matches?(value, condition, dependencies.regex_cache, true)
+      end
+    end)
   end
 
   defp condition_leaf?(instance, %{"feature" => _} = condition, dependencies) do
@@ -1290,7 +1286,10 @@ defmodule Featurevisor do
           value
       end
 
-    if value == @no_value, do: :missing, else: value
+    case value do
+      @no_value -> :missing
+      value -> value
+    end
   end
 
   defp dependency_value(instance, reference, dependencies, purpose) do

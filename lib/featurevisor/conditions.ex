@@ -1,7 +1,7 @@
 defmodule Featurevisor.Conditions do
   @moduledoc false
 
-  alias Featurevisor.{Bucketer, Semver}
+  alias Featurevisor.{Bucketer, RequirementError, Semver}
 
   # The one condition engine, for flags, variables and a package's own conditions.
   # options carry the context and the instance's reads, and a package's readers in
@@ -87,16 +87,12 @@ defmodule Featurevisor.Conditions do
   # valueFrom reads, with the safe rule for a missing side. Nothing on the other
   # side is read when the left side is missing, since nothing can match.
   defp reads?(leaf, from, options) do
-    case read(leaf, options) do
-      :missing -> false
-      value -> reads_matched?(value, read(from, options), Map.get(leaf, "operator"))
-    end
-  rescue
-    error in [Featurevisor.RequirementCycleError, Featurevisor.RequirementError] ->
-      reraise error, __STACKTRACE__
-
-    error ->
-      reraise Featurevisor.RequirementError, [message: Exception.message(error)], __STACKTRACE__
+    RequirementError.wrap(fn ->
+      case read(leaf, options) do
+        :missing -> false
+        value -> reads_matched?(value, read(from, options), Map.get(leaf, "operator"))
+      end
+    end)
   end
 
   # What one side of a comparison reads: an attribute from the context, a key a
@@ -164,15 +160,7 @@ defmodule Featurevisor.Conditions do
 
   defp reader_leaf?(_leaf, _kind, _readers, _options), do: false
 
-  defp read_other(from, options) do
-    read(from, options)
-  rescue
-    error in [Featurevisor.RequirementCycleError, Featurevisor.RequirementError] ->
-      reraise error, __STACKTRACE__
-
-    error ->
-      reraise Featurevisor.RequirementError, [message: Exception.message(error)], __STACKTRACE__
-  end
+  defp read_other(from, options), do: RequirementError.wrap(fn -> read(from, options) end)
 
   # A package's read compared with a value that may be missing, as JavaScript
   # compares with undefined: equals matches only an absent read, notEquals only a

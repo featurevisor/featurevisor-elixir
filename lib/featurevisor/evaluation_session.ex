@@ -6,6 +6,20 @@ end
 defmodule Featurevisor.RequirementError do
   @moduledoc false
   defexception [:message]
+
+  @doc false
+  # Runs fun, raising anything that fails in it as a RequirementError, so the
+  # evaluation that reads a condition fails with reason error, even under not.
+  # Cycles and requirement errors already raised pass through as they are.
+  def wrap(fun) do
+    fun.()
+  rescue
+    error in [Featurevisor.RequirementCycleError, __MODULE__] ->
+      reraise error, __STACKTRACE__
+
+    error ->
+      reraise __MODULE__, [message: Exception.message(error)], __STACKTRACE__
+  end
 end
 
 defmodule Featurevisor.EvaluationSession do
@@ -225,8 +239,12 @@ defmodule Featurevisor.EvaluationSession do
   defp minimal(_, _), do: nil
 
   defp normalize_getter(%Featurevisor.Evaluation{type: :variable} = evaluation, options) do
-    # While the definitions are whole, before the memo keeps a smaller copy.
-    evaluation = %{evaluation | __no_value: Featurevisor.Evaluation.no_value?(evaluation)}
+    # Whether a condition's read has no value, worked out while the definitions are
+    # whole, before the memo keeps a smaller copy. A composition holds null instead.
+    no_value =
+      if options[:dependency_purpose] != :composition,
+        do: Featurevisor.Evaluation.no_value?(evaluation)
+
     schema = evaluation.variable_schema || evaluation.variable || %{}
     value = evaluation.variable_value
 
@@ -251,7 +269,7 @@ defmodule Featurevisor.EvaluationSession do
         value
       end
 
-    %{evaluation | variable_value: value, __getter_value_normalized: true}
+    %{evaluation | variable_value: value, __getter_value_normalized: true, __no_value: no_value}
   end
 
   defp normalize_getter(evaluation, _options), do: evaluation
