@@ -60,6 +60,7 @@ The Featurevisor Elixir SDK evaluates flags, variations and variables in Elixir 
 - [GitHub repositories](#github-repositories)
 - [Development](#development)
 - [Publishing](#publishing)
+  - [Release notes](#release-notes)
 - [License](#license)
 
 <!-- FEATUREVISOR_DOCS_BEGIN -->
@@ -491,6 +492,8 @@ f = Featurevisor.create_featurevisor(%{
 Featurevisor.set_log_level(f, :debug)
 ```
 
+The Elixir SDK does not report `condition_read_missing`, the optional `:debug` diagnostic for a comparison that [reads its other side](https://featurevisor.com/docs/conditions/#compare-with-another-value) and finds nothing on one side.
+
 Every `Featurevisor.Diagnostic` has a `level`, a `code`, a `message` and a `details` map. Values about an evaluation, such as `featureKey`, `variableKey`, `reason` and `evaluation`, are in `details`. The module, module name and original error say where an error came from, when known.
 
 ### Evaluation errors
@@ -498,6 +501,8 @@ Every `Featurevisor.Diagnostic` has a `level`, a `code`, a `message` and a `deta
 `conditions_parse_error` is an `:error` diagnostic for malformed stringified conditions. It fires once per selector per datafile load, on first read for v4 datafiles and during `set_datafile` for v3 datafiles. Its `details` contain `conditions` with the raw string, `entityType` and `entityKey`.
 
 The whole malformed selector evaluates to `false`, even under `not`, while other entities keep working and `set_datafile` returns `true` for an otherwise valid datafile. A malformed root gate is unmet and reports `:conditions_unmet`.
+
+`condition_unsupported` is a `:warn` diagnostic for conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know. Its `details` contain `entityType`, `entityKey`, `construct`, naming what the SDK did not know, and the datafile's `featurevisorVersion`. It fires once per definition and datafile, and a package's conditions, such as a schema's, report it too. The whole conditions block that holds the construct evaluates to `false`, even under `not`, as a parse failure does. Upgrade the SDK, or keep the construct out of the datafile with [`engines`](https://featurevisor.com/docs/targets/#applications-on-older-sdks) on its target.
 
 Regular expression conditions follow Featurevisor's portable subset, which project linting enforces. The `g` flag does nothing here, and an invalid pattern or flag reports `condition_match_error` and does not match.
 
@@ -624,7 +629,7 @@ A module whose name is already registered is not added, and reports `duplicate_m
 A package, such as [schemas](#schemas), reads the datafile through the API `setup` receives:
 
 - `api.get_entry.(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, or `nil`, and `api.get_entry_keys.(section)` lists a section's keys.
-- `api.match_conditions.(conditions, context, readers: readers)` answers the package's own conditions with the instance's engine, segments and feature leaves included. Readers answer leaves only the package knows, such as `input`, with `{:ok, value}`, or `:error` for no value.
+- `api.match_conditions.(conditions, context, readers: readers)` answers the package's own conditions with the instance's engine, segments and feature leaves included. Readers answer leaves only the package knows, such as `input`, with `{:ok, value}`, or `:error` for no value. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `%{"input" => "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered reports `evaluation_error` and does not match, and one the SDK does not know reports `condition_unsupported`. Conditions given as JSON text, as Core writes them, are parsed and checked once per text, up to 1,000 texts per datafile, after which the cache starts over. Conditions given as maps or lists are checked on each call.
 - `api.evaluate.(%{type: type, key: key, context: context}, fn scope -> ... end)` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the function answers with `Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)` read the context the modules leave, in one dependency session.
 
 Feature and variable leaves reach modules as dependencies, whose `dependency_of` names the package's entry by `type` and `key`.
@@ -1117,6 +1122,15 @@ The repository publishes `featurevisor`, `featurevisor_openfeature` and `feature
 Hex can only resolve the provider's exact base package dependency after the matching `featurevisor` release is visible. The workflow waits for that release before it performs the final provider dry run and publication.
 
 The published Hex package includes runtime source, tests, both canonical conformance fixtures, `mix.exs`, the README, and the licence so its source distribution can run the same verification.
+
+### Release notes
+
+Changes since 2.1.0 that an application may notice:
+
+- Conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know, fail closed and report [`condition_unsupported`](#evaluation-errors), in definitions and in a package's conditions alike. Before, an unknown key was ignored and an unknown operator answered `false`, which `not` turned into a match.
+- A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
+- A package's conditions holding a segment that fails closed no longer match under `not`, and a reader's leaf with no `value` and no `valueFrom` answers `includes` and `notIncludes` with `false`, as JavaScript does.
+- A package's conditions given as JSON text are kept parsed for at most 1,000 texts per datafile, where before every text was kept.
 
 ## License
 
