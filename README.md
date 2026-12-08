@@ -1127,7 +1127,7 @@ Each published Hex package holds its runtime source, `mix.exs`, the README and t
 
 ### Release notes
 
-Changes since 2.1.0 that an application may notice:
+Changes in 2.2.0 that an application may notice:
 
 - Conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know, fail closed and report [`condition_unsupported`](#evaluation-errors), in definitions and in a package's conditions alike. Before, an unknown key was ignored and an unknown operator answered `false`, which `not` turned into a match.
 - A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
