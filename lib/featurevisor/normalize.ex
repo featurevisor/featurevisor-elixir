@@ -6,10 +6,12 @@ defmodule Featurevisor.Normalize do
 
   def datafile(datafile) do
     if datafile["schemaVersion"] == "2" do
+      version = datafile["featurevisorVersion"]
+
       Enum.reduce(@kinds, {datafile, []}, fn kind, {result, errors} ->
         {definitions, errors} =
           Enum.reduce(datafile[kind] || %{}, {%{}, errors}, fn {key, value}, {values, errors} ->
-            {value, found} = entity(kind, key, value, true)
+            {value, found} = entity(kind, key, value, true, version)
             {Map.put(values, key, value), errors ++ found}
           end)
 
@@ -22,7 +24,7 @@ defmodule Featurevisor.Normalize do
 
   def get(datafile, kind, key, nil, _report), do: datafile[kind][key]
 
-  def get(_datafile, kind, key, cache, report) do
+  def get(datafile, kind, key, cache, report) do
     cache_key = {:normalized, kind, key}
 
     case :ets.lookup(cache, cache_key) do
@@ -43,7 +45,7 @@ defmodule Featurevisor.Normalize do
                 value
 
               [] ->
-                {value, errors} = entity(kind, key, raw)
+                {value, errors} = entity(kind, key, raw, false, version(datafile))
                 first = :ets.insert_new(shared, {token, value})
                 :ets.insert_new(cache, {cache_key, value})
                 if first, do: Enum.each(errors, report)
@@ -53,7 +55,33 @@ defmodule Featurevisor.Normalize do
     end
   end
 
-  def entity(kind, key, value, legacy \\ false) do
+  # The datafile's release, for condition_unsupported, from a snapshot's datafile or a materialized one.
+  defp version(datafile) when is_map(datafile), do: datafile["featurevisorVersion"]
+  defp version(_datafile), do: nil
+
+  @doc """
+  Normalizes one definition. Diagnostics are returned so callers can cache
+  before reporting. Conditions holding a construct this SDK does not know become
+  invalid, so they never match, with one condition_unsupported diagnostic for the
+  definition.
+  """
+  def entity(kind, key, value, legacy \\ false, featurevisor_version \\ nil) do
+    {value, errors} = definition(kind, key, value, legacy)
+
+    case Enum.split_with(errors, &match?({:unsupported, _construct}, &1)) do
+      {[], errors} ->
+        {value, errors}
+
+      {[{:unsupported, construct} | _], errors} ->
+        entity_type = String.trim_trailing(kind, "s")
+
+        {value,
+         errors ++
+           [Featurevisor.Supported.diagnostic(entity_type, key, construct, featurevisor_version)]}
+    end
+  end
+
+  defp definition(kind, key, value, legacy) do
     parse = fn conditions -> parse(conditions, kind, key) end
 
     case kind do
@@ -195,11 +223,13 @@ defmodule Featurevisor.Normalize do
 
   def stringified?(value), do: is_binary(value) and Regex.match?(~r/^\s*[\{\[\"]/, value)
 
+  # Conditions as written, or decoded from JSON text, checked for a construct this
+  # SDK does not know before anything else reads them.
   defp parse(value, kind, key) do
     if stringified?(value) do
       case Jason.decode(value) do
         {:ok, parsed} ->
-          {parsed, []}
+          supported(parsed)
 
         {:error, error} ->
           {@invalid,
@@ -218,7 +248,14 @@ defmodule Featurevisor.Normalize do
            ]}
       end
     else
-      {value, []}
+      supported(value)
+    end
+  end
+
+  defp supported(conditions) do
+    case Featurevisor.Supported.find(conditions) do
+      nil -> {conditions, []}
+      construct -> {@invalid, [{:unsupported, construct}]}
     end
   end
 end

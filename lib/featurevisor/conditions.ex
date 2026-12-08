@@ -41,10 +41,6 @@ defmodule Featurevisor.Conditions do
 
   def parse_segments(value, _cache), do: value
 
-  @doc false
-  # JSON text decoded once per datafile through its cache, when there is one.
-  def decode_cached(value, cache), do: decode(value, cache)
-
   defp decode(value, nil), do: Jason.decode(value)
 
   defp decode(value, cache) do
@@ -66,6 +62,9 @@ defmodule Featurevisor.Conditions do
     end
   end
 
+  # The one condition engine, for flags, variables and a package's own conditions.
+  # options carry the context and the instance's reads, and a package's readers in
+  # :readers, for leaves only it knows, such as input.
   def matches?(conditions, options) do
     match_expression(conditions, options)
   catch
@@ -96,14 +95,31 @@ defmodule Featurevisor.Conditions do
     end
   end
 
-  defp match_expression(%{"variable" => _} = condition, options),
-    do: options.condition_leaf.(condition, options)
+  # Attributes first: after the unknown check nothing else sits beside one.
+  defp match_expression(%{"attribute" => _} = condition, options) do
+    case condition do
+      # Two attributes compared need only the context. Anything else on the other
+      # side is read through the dependency session.
+      %{"valueFrom" => %{"attribute" => _}} ->
+        attribute?(condition, options.context, options.regex_cache, options.report)
+
+      %{"valueFrom" => from} ->
+        reads?(condition, from, options)
+
+      _ ->
+        literal?(condition, options.context, options.regex_cache, options.report)
+    end
+  end
+
+  defp match_expression(%{"variable" => _} = condition, options) do
+    case condition do
+      %{"valueFrom" => from} -> reads?(condition, from, options)
+      _ -> options.condition_leaf.(condition, options)
+    end
+  end
 
   defp match_expression(%{"feature" => _} = condition, options),
     do: options.condition_leaf.(condition, options)
-
-  defp match_expression(%{"attribute" => _} = condition, options),
-    do: all_conditions?(condition, options.context, options.regex_cache, options.report)
 
   defp match_expression(%{"and" => values}, options) when is_list(values),
     do: values != [] and Enum.all?(values, &match_expression(&1, options))
@@ -114,7 +130,145 @@ defmodule Featurevisor.Conditions do
   defp match_expression(%{"not" => values}, options) when is_list(values),
     do: values != [] and not Enum.all?(values, &match_expression(&1, options))
 
+  # A leaf only a package knows, such as input, is read through the package's
+  # reader. The unknown check leaves one reader's key per leaf, so walking the
+  # readers, of which there are few, finds it.
+  defp match_expression(leaf, %{readers: readers} = options) when is_map(leaf) do
+    case Featurevisor.Supported.reader_key(leaf, readers) do
+      nil -> false
+      kind -> reader_leaf?(leaf, kind, readers, options)
+    end
+  end
+
   defp match_expression(_, _), do: false
+
+  # An attribute, a variable or a feature's variable compared with what its
+  # valueFrom reads, with the safe rule for a missing side. Nothing on the other
+  # side is read when the left side is missing, since nothing can match.
+  defp reads?(leaf, from, options) do
+    case read(leaf, options) do
+      :missing -> false
+      value -> reads_matched?(value, read(from, options), Map.get(leaf, "operator"))
+    end
+  rescue
+    error in [Featurevisor.RequirementCycleError, Featurevisor.RequirementError] ->
+      reraise error, __STACKTRACE__
+
+    error ->
+      reraise Featurevisor.RequirementError, [message: Exception.message(error)], __STACKTRACE__
+  end
+
+  # What one side of a comparison reads: an attribute from the context, a key a
+  # package's reader answers, or a global or feature's variable through the
+  # dependency session, with its compiled path. :missing when it reads nothing,
+  # as for a variable with no value.
+  defp read(%{"attribute" => attribute}, options) when is_binary(attribute),
+    do: Bucketer.context_value(options.context, attribute)
+
+  defp read(source, options) do
+    case Featurevisor.Supported.reader_key(source, Map.get(options, :readers)) do
+      nil ->
+        case source do
+          %{"variable" => variable} when is_binary(variable) ->
+            options.condition_leaf.({:read, source}, options)
+
+          _ ->
+            :missing
+        end
+
+      name ->
+        reader_read(options.readers, name, source)
+    end
+  end
+
+  defp reader_read(readers, name, source) do
+    case Map.fetch!(readers, name).(reader_path(Map.fetch!(source, name))) do
+      {:ok, value} -> value
+      _ -> :missing
+    end
+  end
+
+  defp reader_path(path) when is_binary(path), do: path
+  defp reader_path(path) when is_number(path) or is_boolean(path), do: to_string(path)
+  defp reader_path(_path), do: ""
+
+  # A leaf a package's reader answers, compared with a value or what its
+  # valueFrom reads. value is always a value, even a map naming a reader.
+  defp reader_leaf?(%{"operator" => operator} = leaf, kind, readers, options)
+       when is_binary(operator) do
+    value = reader_read(readers, kind, leaf)
+
+    case leaf do
+      %{"valueFrom" => from} ->
+        case Featurevisor.Supported.reader_key(from, readers) do
+          # An attribute, a variable or a feature's variable is read as any
+          # comparison reads them, with the safe rule for a missing side.
+          nil ->
+            value != :missing and reads_matched?(value, read_other(from, options), operator)
+
+          # Two of a package's reads keep the answers they have had since 4.14. A
+          # pattern read from a value is one nobody reviewed, so it never runs.
+          other ->
+            not String.ends_with?(operator, "atches") and
+              with_nothing?(value, operator, reader_read(readers, other, from), leaf, options)
+        end
+
+      %{"value" => compared} ->
+        package_compare(value, operator, compared, leaf, options)
+
+      _ ->
+        with_nothing?(value, operator, :missing, leaf, options)
+    end
+  end
+
+  defp reader_leaf?(_leaf, _kind, _readers, _options), do: false
+
+  defp read_other(from, options) do
+    read(from, options)
+  rescue
+    error in [Featurevisor.RequirementCycleError, Featurevisor.RequirementError] ->
+      reraise error, __STACKTRACE__
+
+    error ->
+      reraise Featurevisor.RequirementError, [message: Exception.message(error)], __STACKTRACE__
+  end
+
+  # A package's read compared with a value that may be missing, as JavaScript
+  # compares with undefined: equals matches only an absent read, notEquals only a
+  # present one, null included, includes and notIncludes find nothing to look
+  # for, and every other operator compares with null.
+  defp with_nothing?(value, "equals", :missing, _leaf, _options), do: value == :missing
+  defp with_nothing?(value, "notEquals", :missing, _leaf, _options), do: value != :missing
+  defp with_nothing?(_value, "includes", :missing, _leaf, _options), do: false
+  defp with_nothing?(_value, "notIncludes", :missing, _leaf, _options), do: false
+
+  defp with_nothing?(value, operator, :missing, leaf, options),
+    do: package_compare(value, operator, nil, leaf, options)
+
+  defp with_nothing?(value, operator, compared, leaf, options),
+    do: package_compare(value, operator, compared, leaf, options)
+
+  defp package_compare(:missing, operator, compared, leaf, options),
+    do: compare(nil, false, operator, compared, leaf, options.regex_cache)
+
+  defp package_compare(value, operator, compared, leaf, options),
+    do: compare(value, true, operator, compared, leaf, options.regex_cache)
+
+  # Operators that match when only the other side of a comparison is missing.
+  @negatives ~w(notEquals notIn notIncludes notIncludesAny notContains semverNotEquals)
+  # Patterns, which never read their pattern, and operators that take no value,
+  # which never compare with a read.
+  @no_read ~w(matches notMatches exists notExists isNull notNull empty notEmpty)
+
+  # Compares two reads, the left side and what valueFrom reads, which may be
+  # :missing. A missing side follows one safe rule: no operator matches a missing
+  # left side, which callers answer before reading the other side, and with only
+  # the other side missing, each negative operator matches as the complement of
+  # its positive one. Patterns are never read, and operators that take no value
+  # never compare with a read.
+  defp reads_matched?(_value, _other, operator) when operator in @no_read, do: false
+  defp reads_matched?(_value, :missing, operator), do: operator in @negatives
+  defp reads_matched?(value, other, operator), do: compare(value, true, operator, other, %{}, nil)
 
   defp read_segment(key, %{entity_source: read}), do: read.("segments", key)
 
@@ -129,7 +283,15 @@ defmodule Featurevisor.Conditions do
       )
 
   defp attribute_only?("*"), do: false
-  defp attribute_only?(%{"attribute" => _}), do: true
+
+  # A comparison whose other side reads a variable or a feature needs the dependency session.
+  defp attribute_only?(%{"attribute" => _} = leaf) do
+    case leaf do
+      %{"valueFrom" => from} -> is_map(from) and is_map_key(from, "attribute")
+      _ -> true
+    end
+  end
+
   defp attribute_only?(values) when is_list(values), do: Enum.all?(values, &attribute_only?/1)
 
   defp attribute_only?(value) when is_map(value) do
@@ -146,20 +308,8 @@ defmodule Featurevisor.Conditions do
     Enum.all?(conditions, &all_conditions?(&1, context, regex_cache, report))
   end
 
-  def all_conditions?(%{"attribute" => _} = condition, context, regex_cache, report) do
-    condition?(condition, context, regex_cache)
-  rescue
-    error ->
-      report.(%{
-        level: :warn,
-        code: "condition_match_error",
-        message: Exception.message(error),
-        originalError: error,
-        details: %{condition: condition, context: context}
-      })
-
-      false
-  end
+  def all_conditions?(%{"attribute" => _} = condition, context, regex_cache, report),
+    do: attribute?(condition, context, regex_cache, report)
 
   def all_conditions?(%{"and" => values}, context, cache, report) when is_list(values),
     do: Enum.all?(values, &all_conditions?(&1, context, cache, report))
@@ -207,20 +357,66 @@ defmodule Featurevisor.Conditions do
 
   def all_segments?(_, _, _, _, _), do: false
 
-  defp condition?(
-         %{"attribute" => attribute, "operator" => _operator} = condition,
-         context,
-         cache
-       ) do
-    context_value = Bucketer.context_value(context, attribute)
-    has_context = context_value != :missing
-
-    value_matches?(if(has_context, do: context_value, else: nil), condition, cache, has_context)
+  # An attribute compared with a literal value, or with another attribute. A
+  # comparison that raises reports condition_match_error and does not match.
+  defp attribute?(condition, context, cache, report) do
+    case condition do
+      %{"valueFrom" => from} -> attributes?(condition, from, context)
+      _ -> literal?(condition, context, cache, report)
+    end
+  rescue
+    error -> match_error(error, condition, context, report)
   end
 
-  def value_matches?(context_value, %{"operator" => operator} = condition, cache, present \\ true) do
-    value = Map.get(condition, "value")
+  # Two attributes compared. Only an attribute is read from the context alone, and
+  # nothing on the other side is read when the left side is missing.
+  defp attributes?(condition, %{"attribute" => source}, context) when is_binary(source) do
+    %{"attribute" => attribute, "operator" => operator} = condition
 
+    case Bucketer.context_value(context, attribute) do
+      :missing -> false
+      value -> reads_matched?(value, Bucketer.context_value(context, source), operator)
+    end
+  end
+
+  defp attributes?(_condition, _from, _context), do: false
+
+  # An attribute compared with a literal value, as conditions-today.json pins it.
+  defp literal?(condition, context, cache, report) do
+    %{"attribute" => attribute, "operator" => operator} = condition
+
+    case Bucketer.context_value(context, attribute) do
+      :missing -> compare(nil, false, operator, Map.get(condition, "value"), condition, cache)
+      value -> compare(value, true, operator, Map.get(condition, "value"), condition, cache)
+    end
+  rescue
+    error -> match_error(error, condition, context, report)
+  end
+
+  defp match_error(error, condition, context, report) do
+    report.(%{
+      level: :warn,
+      code: "condition_match_error",
+      message: Exception.message(error),
+      originalError: error,
+      details: %{condition: condition, context: context}
+    })
+
+    false
+  end
+
+  def value_matches?(
+        context_value,
+        %{"operator" => operator} = condition,
+        cache,
+        present \\ true
+      ),
+      do: compare(context_value, present, operator, Map.get(condition, "value"), condition, cache)
+
+  # A value read from the context, a variable or a package's reader, compared with
+  # what the condition compares it with. present is false for a missing read, and
+  # condition gives a pattern its regexFlags.
+  defp compare(context_value, present, operator, value, condition, cache) do
     case operator do
       "equals" ->
         present and strict_equal?(context_value, value)

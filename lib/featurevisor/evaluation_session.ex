@@ -225,6 +225,8 @@ defmodule Featurevisor.EvaluationSession do
   defp minimal(_, _), do: nil
 
   defp normalize_getter(%Featurevisor.Evaluation{type: :variable} = evaluation, options) do
+    # While the definitions are whole, before the memo keeps a smaller copy.
+    evaluation = %{evaluation | __no_value: Featurevisor.Evaluation.no_value?(evaluation)}
     schema = evaluation.variable_schema || evaluation.variable || %{}
     value = evaluation.variable_value
 
@@ -265,6 +267,7 @@ defmodule Featurevisor.EvaluationSession do
       variation: if(evaluation.variation, do: Map.take(evaluation.variation, ["value"])),
       variable_value: evaluation.variable_value,
       __getter_value_normalized: evaluation.__getter_value_normalized,
+      __no_value: evaluation.__no_value,
       variable_schema:
         if(evaluation.variable_schema, do: Map.take(evaluation.variable_schema, ["type"])),
       variable: if(evaluation.variable, do: Map.take(evaluation.variable, ["type", "compose"]))

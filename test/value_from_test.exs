@@ -1,0 +1,380 @@
+defmodule Featurevisor.ValueFromTest do
+  # What the conformance fixtures leave to each SDK: the dependency memo keeping a
+  # variable with no value, reports once per definition and per package entry,
+  # bounded caches, schema 2 and concurrent callers.
+  use ExUnit.Case, async: true
+
+  defp collect do
+    receive do
+      {:diagnostic, diagnostic} -> [diagnostic | collect()]
+    after
+      0 -> []
+    end
+  end
+
+  defp instance(datafile, options \\ []) do
+    parent = self()
+
+    Featurevisor.create_featurevisor(
+      Keyword.merge(
+        [
+          datafile: datafile,
+          log_level: :warn,
+          on_diagnostic: &send(parent, {:diagnostic, &1})
+        ],
+        options
+      )
+    )
+  end
+
+  defp package_api(f) do
+    parent = self()
+
+    Featurevisor.add_module(f, %Featurevisor.Module{
+      name: "package",
+      setup: &send(parent, {:api, &1})
+    })
+
+    assert_receive {:api, api}
+    api
+  end
+
+  defp flag(conditions, extra \\ %{}) do
+    Map.merge(
+      %{
+        "schemaVersion" => "4",
+        "revision" => "1",
+        "featurevisorVersion" => "4.99.0",
+        "segments" => %{},
+        "features" => %{
+          "subject" => %{
+            "bucketBy" => "userId",
+            "traffic" => [
+              %{"key" => "subject", "conditions" => conditions, "percentage" => 100_000}
+            ]
+          }
+        },
+        "variables" => %{}
+      },
+      extra,
+      fn _key, left, right -> Map.merge(left, right) end
+    )
+  end
+
+  test "two comparisons reading a variable with no value evaluate it once, as the memo keeps no value" do
+    parent = self()
+
+    datafile =
+      flag(
+        [
+          %{"attribute" => "a", "operator" => "notEquals", "valueFrom" => %{"variable" => "off"}},
+          # A null attribute equals no value only if the memo forgot there was none.
+          %{
+            "not" => [
+              %{"attribute" => "b", "operator" => "equals", "valueFrom" => %{"variable" => "off"}}
+            ]
+          }
+        ],
+        %{
+          "variables" => %{
+            "off" => %{
+              "type" => "string",
+              "conditions" => [%{"attribute" => "never", "operator" => "exists"}]
+            }
+          }
+        }
+      )
+
+    f =
+      instance(datafile,
+        modules: [
+          %Featurevisor.Module{
+            before_evaluation: fn options ->
+              if options[:variable_key] == "off", do: send(parent, :read_off)
+              options
+            end
+          }
+        ]
+      )
+
+    # A disabled global variable without a disabledValue has no value, so both reads miss,
+    # from one evaluation of the variable.
+    assert Featurevisor.enabled?(f, "subject", %{"userId" => "1", "a" => "x", "b" => nil})
+    assert_received :read_off
+    refute_received :read_off
+    assert collect() == []
+    Featurevisor.close(f)
+  end
+
+  test "the getter memo tells no value from null after a memo hit" do
+    datafile =
+      flag(
+        [
+          %{"attribute" => "a", "operator" => "equals", "valueFrom" => %{"variable" => "empty"}},
+          %{"attribute" => "a", "operator" => "equals", "valueFrom" => %{"variable" => "empty"}}
+        ],
+        %{"variables" => %{"empty" => %{"type" => "string", "defaultValue" => nil}}}
+      )
+
+    f = instance(datafile)
+    # A default of null is a value, which equals a null attribute both times.
+    assert Featurevisor.enabled?(f, "subject", %{"userId" => "1", "a" => nil})
+    refute Featurevisor.enabled?(f, "subject", %{"userId" => "1"})
+    Featurevisor.close(f)
+  end
+
+  test "an empty object fails closed, written in place or as JSON text, even under not" do
+    for conditions <- [%{"not" => [%{}]}, ~s({"not": [{}]}), ~s(  [{"not": [{}]}])] do
+      f = instance(flag(conditions))
+      refute Featurevisor.enabled?(f, "subject", %{"userId" => "1"}), inspect(conditions)
+      assert [%{code: "condition_unsupported", level: :warn}] = collect()
+      Featurevisor.close(f)
+    end
+  end
+
+  test "an unknown construct is reported once per definition and datafile, without featurevisorVersion when absent" do
+    datafile =
+      flag(%{"attribute" => "country", "operator" => "equalsIgnoringCase", "value" => "NL"})
+      |> Map.delete("featurevisorVersion")
+      |> put_in(["segments", "future"], %{
+        "conditions" =>
+          ~s([{"attribute": "country", "operator": "equals", "value": "nl", "locale": "nl"}])
+      })
+      |> put_in(["features", "other"], %{
+        "bucketBy" => "userId",
+        "traffic" => [%{"key" => "future", "conditions" => "future", "percentage" => 100_000}]
+      })
+
+    f = instance(datafile)
+
+    for _ <- 1..3 do
+      refute Featurevisor.enabled?(f, "subject", %{"userId" => "1", "country" => "nl"})
+      refute Featurevisor.enabled?(f, "other", %{"userId" => "1", "country" => "nl"})
+    end
+
+    reports = collect()
+    assert length(reports) == 2
+
+    assert Enum.sort(Enum.map(reports, &{&1.details.entityType, &1.details.entityKey})) == [
+             {"feature", "subject"},
+             {"segment", "future"}
+           ]
+
+    refute Enum.any?(reports, &Map.has_key?(&1.details, :featurevisorVersion))
+    assert Enum.all?(reports, &is_binary(&1.details.construct))
+
+    # A new datafile may check and report again.
+    Featurevisor.set_datafile(f, Map.put(datafile, "revision", "2"), true)
+    refute Featurevisor.enabled?(f, "subject", %{"userId" => "1", "country" => "nl"})
+
+    assert [%{code: "condition_unsupported"}] =
+             Enum.filter(collect(), &(&1.code != "datafile_set"))
+
+    Featurevisor.close(f)
+  end
+
+  test "a schema 2 datafile reads valueFrom and fails unknown constructs closed on loading" do
+    datafile = %{
+      "schemaVersion" => "2",
+      "revision" => "v3",
+      "featurevisorVersion" => "4.99.0",
+      "segments" => %{
+        "sameCountry" => %{
+          "key" => "sameCountry",
+          "conditions" =>
+            ~s([{"attribute":"country","operator":"equals","valueFrom":{"attribute":"billingCountry"}}])
+        },
+        "future" => %{
+          "key" => "future",
+          "conditions" => [
+            %{"attribute" => "country", "operator" => "equalsIgnoringCase", "value" => "NL"}
+          ]
+        }
+      },
+      "features" => %{
+        "same" => %{
+          "key" => "same",
+          "bucketBy" => "userId",
+          "traffic" => [%{"key" => "same", "segments" => "sameCountry", "percentage" => 100_000}]
+        },
+        "future" => %{
+          "key" => "future",
+          "bucketBy" => "userId",
+          "traffic" => [
+            %{"key" => "future", "segments" => %{"not" => ["future"]}, "percentage" => 100_000}
+          ]
+        }
+      }
+    }
+
+    f = instance(datafile)
+
+    assert [
+             %{
+               code: "condition_unsupported",
+               details: %{entityType: "segment", entityKey: "future"}
+             }
+           ] =
+             collect()
+
+    context = %{"userId" => "1", "country" => "nl", "billingCountry" => "nl"}
+    assert Featurevisor.enabled?(f, "same", context)
+    refute Featurevisor.enabled?(f, "same", Map.put(context, "billingCountry", "de"))
+    refute Featurevisor.enabled?(f, "future", context)
+    assert collect() == []
+    Featurevisor.close(f)
+  end
+
+  describe "package conditions" do
+    setup do
+      datafile =
+        flag("*", %{"variables" => %{"limit" => %{"type" => "integer", "defaultValue" => 3}}})
+
+      f = instance(datafile)
+      on_exit(fn -> Featurevisor.close(f) end)
+      %{f: f, api: package_api(f)}
+    end
+
+    defp input(values), do: %{"input" => fn path -> Map.fetch(values, path) end}
+
+    test "an unknown construct is reported once per entry and set of readers, whatever their order",
+         %{api: api} do
+      text = ~s({"input": "a", "operator": "equalsIgnoringCase", "value": "x"})
+      readers = Map.put(input(%{"a" => "x"}), "other", fn _ -> :error end)
+
+      for _ <- 1..3,
+          key <- ["one", "two"],
+          conditions <- [text, Jason.decode!(text)] do
+        refute api.match_conditions.(conditions, %{}, type: "schema", key: key, readers: readers)
+      end
+
+      # The same readers given again, in another order, are the same set.
+      reordered = Map.new(Enum.reverse(Map.to_list(readers)))
+      refute api.match_conditions.(text, %{}, type: "schema", key: "one", readers: reordered)
+
+      reports = collect()
+      assert Enum.map(reports, & &1.details.entityKey) |> Enum.sort() == ["one", "two"]
+      assert Enum.all?(reports, &(&1.details.entityType == "schema"))
+    end
+
+    test "no entity key is given when the package gives none", %{api: api} do
+      refute api.match_conditions.(%{"unknown" => "x"}, %{}, type: "schema", readers: %{})
+      assert [%{details: details}] = collect()
+      refute Map.has_key?(details, :entityKey)
+      assert details.featurevisorVersion == "4.99.0"
+    end
+
+    test "a leaf only a reader answers is unknown without that reader, and known with it",
+         %{api: api} do
+      text = ~s({"input": "a", "operator": "equals", "value": "x"})
+      refute api.match_conditions.(text, %{}, type: "schema", key: "k", readers: %{})
+
+      assert api.match_conditions.(text, %{},
+               type: "schema",
+               key: "k",
+               readers: input(%{"a" => "x"})
+             )
+
+      assert [%{code: "condition_unsupported"}] = collect()
+    end
+
+    test "texts past the bound start over, and nothing is reported twice", %{api: api} do
+      for index <- 1..1_100 do
+        text = ~s({"or": [{"input": "a", "operator": "equals", "value": #{index}}, {"x": 1}]})
+        refute api.match_conditions.(text, %{}, type: "schema", key: "k", readers: input(%{}))
+      end
+
+      # One construct for one entry and set of readers, however many texts held it.
+      assert [%{code: "condition_unsupported"}] = collect()
+
+      for index <- 1..1_100 do
+        text = ~s({"input": "a", "operator": "equals", "value": #{index}})
+
+        assert api.match_conditions.(text, %{},
+                 type: "schema",
+                 key: "k",
+                 readers: input(%{"a" => index})
+               )
+      end
+
+      assert collect() == []
+    end
+
+    test "a global variable and an attribute on either side of an input", %{api: api} do
+      readers = input(%{"guests" => 5, "country" => "nl"})
+
+      assert api.match_conditions.(
+               %{
+                 "variable" => "limit",
+                 "operator" => "lessThan",
+                 "valueFrom" => %{"input" => "guests"}
+               },
+               %{},
+               readers: readers
+             )
+
+      assert api.match_conditions.(
+               %{
+                 "input" => "guests",
+                 "operator" => "greaterThan",
+                 "valueFrom" => %{"variable" => "limit"}
+               },
+               %{},
+               readers: readers
+             )
+
+      assert api.match_conditions.(
+               %{
+                 "attribute" => "country",
+                 "operator" => "equals",
+                 "valueFrom" => %{"input" => "country"}
+               },
+               %{"country" => "nl"},
+               readers: readers
+             )
+
+      refute api.match_conditions.(
+               %{
+                 "attribute" => "country",
+                 "operator" => "equals",
+                 "valueFrom" => %{"input" => "country"}
+               },
+               %{},
+               readers: readers
+             )
+
+      assert collect() == []
+    end
+
+    test "concurrent callers each read with their own readers and conditions", %{api: api} do
+      results =
+        1..64
+        |> Task.async_stream(
+          fn worker ->
+            Enum.all?(1..50, fn round ->
+              # A literal of its own per leaf and caller, so shared state would show.
+              value = worker * 1_000 + round
+
+              conditions = [
+                %{"input" => "a", "operator" => "equals", "value" => value},
+                %{"input" => "b", "operator" => "equals", "valueFrom" => %{"input" => "a"}}
+              ]
+
+              text = Jason.encode!(conditions)
+              readers = input(%{"a" => value, "b" => value})
+              other = input(%{"a" => value + 1, "b" => value})
+
+              api.match_conditions.(conditions, %{}, readers: readers) and
+                api.match_conditions.(text, %{}, readers: readers) and
+                not api.match_conditions.(text, %{}, readers: other)
+            end)
+          end,
+          max_concurrency: 16
+        )
+        |> Enum.map(fn {:ok, result} -> result end)
+
+      assert Enum.all?(results)
+      assert collect() == []
+    end
+  end
+end

@@ -1,159 +1,148 @@
 defmodule Featurevisor.PackageConditions do
   @moduledoc false
 
-  # A package's conditions, such as a schema mutation's, as Core writes them.
-  # Groups, JSON text and leaves only the package knows, such as input, are
-  # answered here, and every other leaf by the instance's engine.
+  # A package's conditions, such as a schema mutation's, as Core writes them,
+  # answered by the instance's one engine. Text is parsed and checked here, and
+  # the engine answers every leaf, with the package's readers for leaves only the
+  # package knows, such as input. Conditions holding a construct neither this SDK
+  # nor the readers know do not match, even under not, and neither does a block
+  # holding a segment that fails closed.
 
-  alias Featurevisor.Conditions
+  alias Featurevisor.{Conditions, Supported}
 
-  @own_leaves ~w(attribute variable feature)
+  # Texts kept parsed and checked per datafile. Past it they start over, as
+  # JavaScript's parse cache does. Reports are kept apart, so starting over
+  # checks text again but never reports a construct twice.
+  @texts_limit 1000
 
-  def match("*", _dependencies, _readers), do: true
+  # Reports kept per datafile, since entry keys and constructs a package makes up
+  # at run time could grow them. Past it, a report is made but not kept, so it may
+  # be made again.
+  @reports_limit 1000
 
-  def match(conditions, dependencies, readers) when is_binary(conditions) do
+  def match(conditions, dependencies, readers, type, key) when is_binary(conditions) do
     text = String.trim_leading(conditions)
 
-    # Conditions written as JSON text, as Core writes them by default, decoded once
-    # per datafile. A bare segment key stays a key.
+    # Conditions written as JSON text, as Core writes them by default. A bare
+    # segment key stays a key.
     if String.starts_with?(text, ["{", "[", "\""]) do
-      case Conditions.decode_cached(text, Map.get(dependencies, :regex_cache)) do
-        {:ok, parsed} ->
-          match(parsed, dependencies, readers)
-
-        {:error, error} ->
-          # Reported on every call, as JavaScript does, and never kept.
-          if report = Map.get(dependencies, :report) do
-            report.(%{
-              level: :error,
-              code: "conditions_parse_error",
-              message: "Error parsing conditions",
-              originalError: error,
-              details: %{conditions: conditions}
-            })
-          end
-
-          false
+      case prepared(conditions, text, readers, dependencies) do
+        {parsed, found} -> answer(parsed, found, dependencies, readers, type, key)
+        :error -> false
       end
     else
       Conditions.matches?(conditions, dependencies)
     end
   end
 
-  def match([], _dependencies, _readers), do: false
+  # Conditions given as maps or lists have no identity to keep a check by, so they
+  # are checked on each call, and reported once all the same.
+  def match(conditions, dependencies, readers, type, key)
+      when is_map(conditions) or is_list(conditions),
+      do:
+        answer(
+          conditions,
+          Supported.find(conditions, readers),
+          dependencies,
+          readers,
+          type,
+          key
+        )
 
-  def match(conditions, dependencies, readers) when is_list(conditions),
-    do: Enum.all?(conditions, &match(&1, dependencies, readers))
+  def match(conditions, dependencies, _readers, _type, _key),
+    do: Conditions.matches?(conditions, dependencies)
 
-  def match(leaf, dependencies, readers) when is_map(leaf) do
-    cond do
-      Enum.any?(@own_leaves, &Map.has_key?(leaf, &1)) ->
-        Conditions.matches?(leaf, dependencies)
-
-      # A leaf only a package knows, such as input, is read through the package's reader.
-      kind = Enum.find(Map.keys(leaf), &Map.has_key?(readers, &1)) ->
-        reader_leaf(leaf, kind, dependencies, readers)
-
-      true ->
-        group(leaf, dependencies, readers)
-    end
+  defp answer(conditions, nil, dependencies, readers, _type, _key) do
+    # The readers go into this call's options alone, never into the evaluation's,
+    # so calls with different readers each read their own.
+    options = if readers == %{}, do: dependencies, else: Map.put(dependencies, :readers, readers)
+    Conditions.matches?(conditions, options)
   end
 
-  def match(_conditions, _dependencies, _readers), do: false
-
-  defp group(leaf, dependencies, readers) do
-    case Enum.find(["and", "or", "not"], &Map.has_key?(leaf, &1)) do
-      nil ->
-        false
-
-      name ->
-        case leaf[name] do
-          [_ | _] = children when name == "or" ->
-            Enum.any?(children, &match(&1, dependencies, readers))
-
-          [_ | _] = children when name == "not" ->
-            not Enum.all?(children, &match(&1, dependencies, readers))
-
-          [_ | _] = children ->
-            Enum.all?(children, &match(&1, dependencies, readers))
-
-          _ ->
-            false
-        end
-    end
+  defp answer(_conditions, construct, dependencies, readers, type, key) do
+    report_unsupported(construct, dependencies, readers, type, key)
+    false
   end
 
-  defp reader_leaf(%{"operator" => operator} = leaf, kind, dependencies, readers)
-       when is_binary(operator) do
-    read = read(readers, kind, leaf[kind])
+  # JSON text parsed and checked once per text and set of reader names for the
+  # current datafile, a later call costing one lookup. Text that does not parse
+  # is reported on every call, as JavaScript does, and never kept.
+  defp prepared(conditions, text, readers, dependencies) do
+    # The datafile's cache, which a closed instance has none of.
+    cache = dependencies.regex_cache
+    cache_key = {:package, conditions, names(readers)}
 
-    # value is always a value. valueFrom reads the other side, such as another input.
-    compared =
-      case leaf do
-        %{"valueFrom" => source} -> value_from(source, operator, readers)
-        %{"value" => value} -> {:ok, value}
-        _ -> :error
-      end
-
-    case compared do
-      :never ->
-        false
-
-      # Without a value to compare, JavaScript compares with undefined, which only an absent read equals.
-      :error when operator == "equals" ->
-        read == :error
-
-      :error when operator == "notEquals" ->
-        read != :error
+    case cache && :ets.lookup(cache, cache_key) do
+      [{_key, prepared}] ->
+        prepared
 
       _ ->
-        condition =
-          leaf
-          |> Map.take(["regexFlags"])
-          |> Map.put("operator", operator)
-          |> then(fn condition ->
-            case compared do
-              {:ok, value} -> Map.put(condition, "value", value)
-              :error -> condition
-            end
-          end)
+        case Jason.decode(text) do
+          {:ok, parsed} ->
+            prepared = {parsed, Supported.find(parsed, readers)}
+            if cache, do: keep(cache, cache_key, prepared)
+            prepared
 
-        case read do
-          {:ok, value} ->
-            Conditions.value_matches?(value, condition, dependencies.regex_cache, true)
+          {:error, error} ->
+            dependencies.report.(%{
+              level: :error,
+              code: "conditions_parse_error",
+              message: "Error parsing conditions",
+              originalError: error,
+              details: %{conditions: conditions}
+            })
 
-          :error ->
-            Conditions.value_matches?(nil, condition, dependencies.regex_cache, false)
+            :error
         end
     end
   end
 
-  defp reader_leaf(_leaf, _kind, _dependencies, _readers), do: false
-
-  # A source no reader answers matches nothing, and a pattern read from a value
-  # is one nobody reviewed, so it never runs.
-  defp value_from(source, operator, readers) when is_map(source) do
-    case Enum.find(Map.keys(source), &Map.has_key?(readers, &1)) do
-      nil ->
-        :never
-
-      other ->
-        if String.ends_with?(operator, "atches"),
-          do: :never,
-          else: read(readers, other, source[other])
+  # Text a package makes up at run time cannot grow the cache without bound. It
+  # holds parses and checks, not reports, so starting over costs nothing visible.
+  defp keep(cache, cache_key, prepared) do
+    if :ets.insert_new(cache, {cache_key, prepared}) and
+         :ets.update_counter(cache, :package_texts, 1, {:package_texts, 0}) > @texts_limit do
+      :ets.match_delete(cache, {{:package, :_, :_}, :_})
+      :ets.insert(cache, {:package_texts, 0})
     end
   end
 
-  defp value_from(_source, _operator, _readers), do: :never
+  # A construct is reported once per package entry, set of readers and construct
+  # for the datafile, apart from the conditions that held it, so the reports kept
+  # stay as few as the entries and constructs.
+  defp report_unsupported(construct, dependencies, readers, type, key) do
+    cache = dependencies.regex_cache
+    report_key = {:package_report, type, key, names(readers), construct}
 
-  defp read(readers, kind, path) do
-    case readers[kind].(path_of(path)) do
-      {:ok, value} -> {:ok, value}
-      _ -> :error
+    if is_nil(cache) or first_report?(cache, report_key) do
+      version = dependencies.datafile["featurevisorVersion"]
+
+      dependencies.report.(Supported.diagnostic(type, key, construct, version))
     end
   end
 
-  defp path_of(path) when is_binary(path), do: path
-  defp path_of(path) when is_number(path) or is_boolean(path), do: to_string(path)
-  defp path_of(_path), do: ""
+  defp first_report?(cache, report_key) do
+    cond do
+      :ets.member(cache, report_key) -> false
+      reports(cache) >= @reports_limit -> true
+      true -> :ets.insert_new(cache, {report_key}) and count_report(cache)
+    end
+  end
+
+  defp reports(cache) do
+    case :ets.lookup(cache, :package_reports) do
+      [{_key, count}] -> count
+      [] -> 0
+    end
+  end
+
+  defp count_report(cache) do
+    :ets.update_counter(cache, :package_reports, 1, {:package_reports, 0})
+    true
+  end
+
+  # The names of a package's readers apart from their order, as a check is kept by them.
+  defp names(readers) when map_size(readers) == 0, do: []
+  defp names(readers) when map_size(readers) == 1, do: Map.keys(readers)
+  defp names(readers), do: readers |> Map.keys() |> Enum.sort()
 end
