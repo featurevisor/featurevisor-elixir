@@ -97,14 +97,18 @@ defmodule Featurevisor.PackageConditions do
     end
   end
 
-  # Text a package makes up at run time cannot grow the cache without bound. It
-  # holds parses and checks, not reports, so starting over costs nothing visible.
+  # Text a package makes up at run time cannot grow the cache without bound. At its
+  # bound it starts over before keeping one more, as JavaScript's parse cache does,
+  # so it never holds more. It holds parses and checks, not reports, so starting
+  # over costs nothing visible.
   defp keep(cache, cache_key, prepared) do
-    if :ets.insert_new(cache, {cache_key, prepared}) and
-         :ets.update_counter(cache, :package_texts, 1, {:package_texts, 0}) > @texts_limit do
+    if count(cache, :package_texts) >= @texts_limit do
       :ets.match_delete(cache, {{:package, :_, :_}, :_})
       :ets.insert(cache, {:package_texts, 0})
     end
+
+    if :ets.insert_new(cache, {cache_key, prepared}),
+      do: :ets.update_counter(cache, :package_texts, 1, {:package_texts, 0})
   end
 
   # A construct is reported once per package entry, set of readers and construct
@@ -125,7 +129,7 @@ defmodule Featurevisor.PackageConditions do
     if :ets.member(cache, report_key) do
       false
     else
-      if reports(cache) >= @reports_limit do
+      if count(cache, :package_reports) >= @reports_limit do
         :ets.match_delete(cache, {{:package_report, :_, :_, :_, :_}})
         :ets.insert(cache, {:package_reports, 0})
       end
@@ -134,9 +138,10 @@ defmodule Featurevisor.PackageConditions do
     end
   end
 
-  defp reports(cache) do
-    case :ets.lookup(cache, :package_reports) do
-      [{_key, count}] -> count
+  # How many texts or reports the cache keeps now.
+  defp count(cache, name) do
+    case :ets.lookup(cache, name) do
+      [{_name, count}] -> count
       [] -> 0
     end
   end

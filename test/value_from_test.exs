@@ -344,14 +344,24 @@ defmodule Featurevisor.ValueFromTest do
       for index <- 1..1_100 do
         text = ~s({"or": [{"input": "a", "operator": "equals", "value": #{index}}, {"x": 1}]})
         refute api.match_conditions.(text, %{}, type: "schema", key: "k", readers: input(%{}))
+
+        # Never more than the bound, even for the call that reaches it.
+        assert rows(f, {{:package, :_, :_}, :_}) <= 1_000
       end
 
-      # The cache started over at its bound, so it holds fewer texts than were matched.
-      texts = rows(f, {{:package, :_, :_}, :_})
-      assert texts > 0 and texts <= 1_000
+      # The 1,001st text started the cache over, before it was kept.
+      assert rows(f, {{:package, :_, :_}, :_}) == 100
 
       # One construct for one entry and set of readers, however many texts held it.
       assert [%{code: "condition_unsupported"}] = collect()
+
+      # A construct not seen before still reports past the bound, once.
+      for index <- 1..3 do
+        text = ~s({"or": [{"input": "a", "operator": "equals", "value": #{index}}, {"y": 1}]})
+        refute api.match_conditions.(text, %{}, type: "schema", key: "k", readers: input(%{}))
+      end
+
+      assert [%{details: %{construct: "comparison y"}}] = collect()
 
       for index <- 1..1_100 do
         text = ~s({"input": "a", "operator": "equals", "value": #{index}})
@@ -371,8 +381,13 @@ defmodule Featurevisor.ValueFromTest do
         refute api.match_conditions.(%{"unknown" => 1}, %{}, type: "schema", key: "k#{key}")
       end
 
-      # Each entry reports once. The 1,001st starts the kept reports over.
-      Enum.each(1..1_100, report)
+      # Each entry reports once, new ones past the bound too. The 1,001st starts the
+      # kept reports over, and they never hold more than the bound.
+      Enum.each(1..1_100, fn key ->
+        report.(key)
+        assert rows(f, {{:package_report, :_, :_, :_, :_}}) <= 1_000
+      end)
+
       assert length(collect()) == 1_100
       assert rows(f, {{:package_report, :_, :_, :_, :_}}) == 100
 
