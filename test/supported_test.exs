@@ -96,7 +96,16 @@ defmodule Featurevisor.SupportedTest do
     defp text(key), do: inspect(key)
   end
 
-  @readers [nil, [], ["input"], ["input", "other"], ["and"], ["variable"]]
+  @readers [
+    nil,
+    [],
+    ["input"],
+    ["input", "other"],
+    ["and"],
+    ["variable"],
+    ["value"],
+    ["operator"]
+  ]
 
   defp agree(conditions) do
     for readers <- @readers do

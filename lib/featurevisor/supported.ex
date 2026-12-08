@@ -20,6 +20,9 @@ defmodule Featurevisor.Supported do
     before after includes notIncludes includesAny notIncludesAny matches notMatches in notIn
   )
 
+  # Keys a reader's name can never be, since a group or a leaf's own key comes first.
+  @not_reader_keys ~w(and or not operator value valueFrom regexFlags)
+
   # Whether the condition engine compares with an operator, one clause each.
   for operator <- @operators do
     defp operator?(unquote(operator)), do: true
@@ -81,8 +84,7 @@ defmodule Featurevisor.Supported do
   # A package's own leaf, its first reader's key compared with a value or with what
   # its valueFrom reads, and no other key.
   def find(%{"operator" => operator} = leaf, [name | _] = readers)
-      when map_size(leaf) == 3 and is_map_key(leaf, name) and name != "and" and name != "or" and
-             name != "not" do
+      when map_size(leaf) == 3 and is_map_key(leaf, name) and name not in @not_reader_keys do
     case leaf do
       %{"value" => _} -> operator_found(operator)
       %{"valueFrom" => from} -> operator_found(operator) || source_found(from, readers)
@@ -102,9 +104,10 @@ defmodule Featurevisor.Supported do
       nil ->
         "comparison " <> Enum.map_join(Map.keys(record), ",", &key_text/1)
 
+      # A reader named as one of a leaf's own keys, such as value, counts once.
       own ->
-        count = 1 + count(record, "operator") + count(record, "value")
-        count = count + count(record, "valueFrom") + count(record, "regexFlags")
+        count = 1 + other(record, own, "operator") + other(record, own, "value")
+        count = count + other(record, own, "valueFrom") + other(record, own, "regexFlags")
         leaf_found(record, count, own, readers)
     end
   end
@@ -137,6 +140,7 @@ defmodule Featurevisor.Supported do
   end
 
   defp count(map, key), do: if(is_map_key(map, key), do: 1, else: 0)
+  defp other(map, own, key), do: if(key != own and is_map_key(map, key), do: 1, else: 0)
 
   defp key_found(record, kind) do
     case Enum.find(Map.keys(record), &(not known_key?(kind, &1))) do
