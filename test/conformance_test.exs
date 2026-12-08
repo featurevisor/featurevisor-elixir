@@ -1,11 +1,11 @@
 defmodule Featurevisor.ConformanceTest do
   use ExUnit.Case, async: true
-  alias Featurevisor.{Bucketer, Module, TestConditions}
+  alias Featurevisor.{Bucketer, Module, MurmurHash, TestConditions}
 
   @fixture Path.expand("../conformance/sdk-v3.json", __DIR__) |> File.read!() |> Jason.decode!()
 
   test "executes the canonical fixture version and bucket boundaries" do
-    assert @fixture["version"] == 15
+    assert @fixture["version"] == 16
     assert is_binary(@fixture["description"])
 
     assert Enum.sort(Map.keys(@fixture)) ==
@@ -23,6 +23,7 @@ defmodule Featurevisor.ConformanceTest do
                "requiredVariables",
                "diagnostics",
                "numericBucketKeys",
+               "bucketedNumbers",
                "portableConditions",
                "conditionCases",
                "childInstances",
@@ -233,6 +234,18 @@ defmodule Featurevisor.ConformanceTest do
       assert TestConditions.matches?(item["condition"], item["context"], cache, report) ==
                item["expected"],
              item["name"]
+    end)
+  end
+
+  # Keys of every length remainder and script, hashed as their UTF-8 bytes with seed 1.
+  test "hashes and buckets the portable keys as the contract pins them" do
+    assert length(@fixture["bucketedNumbers"]) == 18
+
+    Enum.each(@fixture["bucketedNumbers"], fn item ->
+      assert MurmurHash.hash(item["bucketKey"], 1) == item["hash"], inspect(item["bucketKey"])
+
+      assert Bucketer.bucketed_number(item["bucketKey"]) == item["bucketedNumber"],
+             inspect(item["bucketKey"])
     end)
   end
 

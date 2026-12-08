@@ -6,11 +6,14 @@ defmodule Featurevisor.ConditionsValueFromTest do
   @fixture "conformance/conditions-value-from.json" |> File.read!() |> Jason.decode!()
 
   test "is the version this runner knows" do
-    assert @fixture["version"] == 1
+    assert @fixture["version"] == 2
 
     # By group rather than by count, so a case added to a group needs no change here.
     assert @fixture["cases"] |> Enum.map(& &1["group"]) |> Enum.uniq() |> Enum.sort() ==
-             ["attribute", "feature", "known", "unsupported", "variable"]
+             ["attribute", "feature", "known", "unsupported", "update", "variable"]
+
+    names = Enum.map(@fixture["cases"], & &1["name"])
+    assert length(Enum.uniq(names)) == length(names)
   end
 
   for test_case <- @fixture["cases"] do
@@ -33,7 +36,28 @@ defmodule Featurevisor.ConditionsValueFromTest do
 
     # A datafile that fails to load must never pass as an evaluation error.
     assert Featurevisor.get_revision(f) == test_case["datafile"]["revision"]
-    expected = test_case["expected"]
+    check(f, test_case, test_case)
+
+    # Each update is applied in turn, then answers and reports as its own step, its loading
+    # included. Diagnostics are reported in the calling process, so the mailbox holds them all.
+    for update <- test_case["updates"] || [] do
+      assert Featurevisor.set_datafile(
+               f,
+               Jason.encode!(update["datafile"]),
+               update["replace"] == true
+             )
+
+      assert Featurevisor.get_revision(f) == update["datafile"]["revision"]
+      check(f, test_case, update)
+    end
+
+    Featurevisor.close(f)
+  end
+
+  # Evaluates subject twice, compares the step's expected fields, then the
+  # condition_unsupported diagnostics reported since the step began.
+  defp check(f, test_case, step) do
+    expected = step["expected"]
 
     # Twice, so a cached answer is the answer and each diagnostic comes once.
     for _ <- 1..2 do
@@ -56,13 +80,13 @@ defmodule Featurevisor.ConditionsValueFromTest do
       end
     end
 
-    Featurevisor.close(f)
     diagnostics = diagnostics()
     {unsupported, others} = Enum.split_with(diagnostics, &(&1.code == "condition_unsupported"))
 
-    assert length(unsupported) == length(test_case["diagnostics"])
+    assert length(unsupported) == length(step["diagnostics"]),
+           "condition_unsupported: #{inspect(Enum.map(unsupported, & &1.details))}"
 
-    for {actual, wanted} <- Enum.zip(unsupported, test_case["diagnostics"]) do
+    for {actual, wanted} <- Enum.zip(unsupported, step["diagnostics"]) do
       assert actual.code == wanted["code"]
       assert Atom.to_string(actual.level) == wanted["level"]
       details = actual.details |> Jason.encode!() |> Jason.decode!()
