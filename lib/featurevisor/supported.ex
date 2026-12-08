@@ -137,12 +137,19 @@ defmodule Featurevisor.Supported do
   defp group(_record), do: nil
 
   # The key of a map one of a package's readers answers. A package has few
-  # readers, so walking them is cheaper than walking the map.
+  # readers, so walking them is cheaper than walking the map, and an iterator
+  # walks them without a closure.
   @doc false
   def reader_key(_record, nil), do: nil
 
   def reader_key(record, readers) when is_map(readers),
-    do: Enum.find_value(readers, fn {name, _reader} -> Map.has_key?(record, name) && name end)
+    do: reader_key_in(record, :maps.next(:maps.iterator(readers)))
+
+  defp reader_key_in(_record, :none), do: nil
+
+  defp reader_key_in(record, {name, _reader, iterator}) do
+    if is_map_key(record, name), do: name, else: reader_key_in(record, :maps.next(iterator))
+  end
 
   # Whether a valueFrom names one source the SDK or a reader reads, as text, with
   # only the keys that source takes. { feature, variable } reads a feature's
