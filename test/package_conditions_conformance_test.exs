@@ -14,11 +14,16 @@ defmodule Featurevisor.PackageConditionsConformanceTest do
     parent = self()
 
     for test_case <- @fixture["cases"] do
+      # Any warning or error other than an unknown construct failed the case for another reason.
       f =
         Featurevisor.create_featurevisor(
           datafile: @fixture["datafile"],
           context: @fixture["context"],
-          log_level: :fatal
+          log_level: :warn,
+          on_diagnostic: fn diagnostic ->
+            if diagnostic.code != "condition_unsupported",
+              do: send(parent, {:other, test_case["name"], diagnostic.code})
+          end
         )
 
       case test_case["module"] do
@@ -51,21 +56,25 @@ defmodule Featurevisor.PackageConditionsConformanceTest do
 
       request = %{type: "schema", key: "subject", context: test_case["context"] || %{}}
 
-      # Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
-      for _ <- 1..2 do
+      # As written, and as JSON text, which Core writes and the check per text and set
+      # of reader names serves. Conditions already written as text, or a segment key,
+      # are passed as they are.
+      conditions = test_case["conditions"]
+      text = if is_binary(conditions), do: conditions, else: Jason.encode!(conditions)
+
+      for {form, conditions} <- [{"as written", conditions}, {"as text", text}],
+          # Twice, so a cached answer is the answer, each in a package evaluation as a package makes one.
+          _ <- 1..2 do
         matched =
           api.evaluate.(request, fn scope ->
-            Featurevisor.PackageEvaluationScope.match_conditions(
-              scope,
-              test_case["conditions"],
-              readers
-            )
+            Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)
           end)
 
-        assert matched == test_case["expected"], test_case["name"]
+        assert matched == test_case["expected"], "#{test_case["name"]} #{form}"
       end
 
       Featurevisor.close(f)
+      refute_received {:other, _name, _code}
     end
   end
 end
