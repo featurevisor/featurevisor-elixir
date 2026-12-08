@@ -1761,10 +1761,21 @@ defmodule Featurevisor do
       package_conditions_failed(instance, module, type_of(options, module), options, error)
   end
 
-  # A package's readers by name, such as "input".
+  # A package's readers by name as text, such as "input", as a leaf names them.
+  # Readers given as a keyword list or with atom names, such as input:, are named
+  # as text once per call, and a map named as text already is kept as it is.
   defp readers(nil), do: %{}
-  defp readers(readers) when is_map(readers), do: readers
-  defp readers(readers), do: Map.new(readers)
+
+  defp readers(readers) when is_map(readers) do
+    if Enum.all?(readers, fn {name, _reader} -> is_binary(name) end),
+      do: readers,
+      else: named_readers(readers)
+  end
+
+  defp readers(readers), do: named_readers(readers)
+
+  defp named_readers(readers),
+    do: Map.new(readers, fn {name, reader} -> {to_string(name), reader} end)
 
   defp type_of(options, module),
     do: to_string(normalize_options(options || %{})[:type] || module.name || "package")

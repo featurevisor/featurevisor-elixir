@@ -259,6 +259,23 @@ defmodule Featurevisor.ValueFromTest do
       assert Enum.all?(reports, &(&1.details.entityType == "schema"))
     end
 
+    test "readers named by atoms or in a keyword list answer leaves named as text",
+         %{api: api} do
+      text = ~s({"input": "a", "operator": "equals", "value": "x"})
+      read = fn path -> Map.fetch(%{"a" => "x"}, path) end
+
+      for readers <- [%{input: read}, [input: read], %{"input" => read}],
+          conditions <- [text, Jason.decode!(text)] do
+        assert api.match_conditions.(conditions, %{}, type: "schema", key: "k", readers: readers)
+
+        assert api.evaluate.(%{type: "schema", key: "k"}, fn scope ->
+                 Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)
+               end)
+      end
+
+      assert collect() == []
+    end
+
     test "no entity key is given when the package gives none", %{api: api} do
       refute api.match_conditions.(%{"unknown" => "x"}, %{}, type: "schema", readers: %{})
       assert [%{details: details}] = collect()
