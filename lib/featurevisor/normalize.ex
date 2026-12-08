@@ -46,6 +46,7 @@ defmodule Featurevisor.Normalize do
 
               [] ->
                 {value, errors} = entity(kind, key, raw, false, version(datafile))
+                value = read_flags(kind, value)
                 first = :ets.insert_new(shared, {token, value})
                 :ets.insert_new(cache, {cache_key, value})
                 if first, do: Enum.each(errors, report)
@@ -54,6 +55,19 @@ defmodule Featurevisor.Normalize do
         end
     end
   end
+
+  # A segment read for evaluation keeps whether its conditions read attributes alone,
+  # so a reference to it need not walk them on every evaluation. Stored datafiles
+  # and the definitions modules see never carry it.
+  defp read_flags("segments", segment) when is_map(segment),
+    do:
+      Map.put(
+        segment,
+        :attribute_only,
+        Featurevisor.Conditions.attribute_only?(segment["conditions"])
+      )
+
+  defp read_flags(_kind, value), do: value
 
   # The datafile's release, for condition_unsupported, from a snapshot's datafile or a materialized one.
   defp version(datafile) when is_map(datafile), do: datafile["featurevisorVersion"]
@@ -214,6 +228,10 @@ defmodule Featurevisor.Normalize do
   defp legacy(value), do: value
 
   def public(:invalid_conditions), do: %{"or" => []}
+
+  def public(%{attribute_only: _} = segment),
+    do: segment |> Map.delete(:attribute_only) |> public()
+
   def public(value) when is_list(value), do: Enum.map(value, &public/1)
 
   def public(value) when is_map(value),

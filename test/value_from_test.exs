@@ -175,6 +175,43 @@ defmodule Featurevisor.ValueFromTest do
     Featurevisor.close(f)
   end
 
+  test "a segment reading a variable through valueFrom is read in the session, and keeps its flag to itself" do
+    datafile =
+      flag("underLimit", %{
+        "segments" => %{
+          "underLimit" => %{
+            "conditions" => [
+              %{
+                "attribute" => "guests",
+                "operator" => "lessThan",
+                "valueFrom" => %{"variable" => "limit"}
+              }
+            ]
+          },
+          "dutch" => %{
+            "conditions" => [%{"attribute" => "country", "operator" => "equals", "value" => "nl"}]
+          }
+        },
+        "variables" => %{"limit" => %{"type" => "integer", "defaultValue" => 3}}
+      })
+
+    f = instance(datafile)
+
+    for _ <- 1..2 do
+      assert Featurevisor.enabled?(f, "subject", %{"userId" => "1", "guests" => 2})
+      refute Featurevisor.enabled?(f, "subject", %{"userId" => "1", "guests" => 3})
+    end
+
+    # Whether a segment reads attributes alone is kept for evaluations, never shown.
+    for key <- ["underLimit", "dutch"] do
+      assert [_ | _] = Featurevisor.get_segment(f, key)["conditions"]
+      refute Map.has_key?(Featurevisor.get_segment(f, key), :attribute_only)
+    end
+
+    assert collect() == []
+    Featurevisor.close(f)
+  end
+
   test "a schema 2 datafile reads valueFrom and fails unknown constructs closed on loading" do
     datafile = %{
       "schemaVersion" => "2",

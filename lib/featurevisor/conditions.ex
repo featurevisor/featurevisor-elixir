@@ -27,7 +27,14 @@ defmodule Featurevisor.Conditions do
       segment ->
         conditions = segment["conditions"]
 
-        if attribute_only?(conditions),
+        # A segment read through the datafile's cache knows already.
+        attribute_only =
+          case segment do
+            %{attribute_only: attribute_only} -> attribute_only
+            _ -> attribute_only?(conditions)
+          end
+
+        if attribute_only,
           do: match_expression(conditions, options),
           else:
             Featurevisor.EvaluationSession.segment(options.session, key, fn ->
@@ -211,25 +218,27 @@ defmodule Featurevisor.Conditions do
         options.report
       )
 
-  defp attribute_only?("*"), do: false
+  @doc false
+  # Whether conditions read attributes alone, which need no dependency session.
+  def attribute_only?("*"), do: false
 
   # A comparison whose other side reads a variable or a feature needs the dependency session.
-  defp attribute_only?(%{"attribute" => _} = leaf) do
+  def attribute_only?(%{"attribute" => _} = leaf) do
     case leaf do
       %{"valueFrom" => from} -> is_map(from) and is_map_key(from, "attribute")
       _ -> true
     end
   end
 
-  defp attribute_only?(values) when is_list(values), do: Enum.all?(values, &attribute_only?/1)
+  def attribute_only?(values) when is_list(values), do: Enum.all?(values, &attribute_only?/1)
 
-  defp attribute_only?(value) when is_map(value) do
+  def attribute_only?(value) when is_map(value) do
     Enum.any?(["and", "or", "not"], fn key ->
       is_list(value[key]) and attribute_only?(value[key])
     end)
   end
 
-  defp attribute_only?(_), do: false
+  def attribute_only?(_), do: false
 
   # An attribute compared with a literal value, or with another attribute. A
   # comparison that raises reports condition_match_error and does not match.
