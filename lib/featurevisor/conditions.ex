@@ -5,7 +5,8 @@ defmodule Featurevisor.Conditions do
 
   # The one condition engine, for flags, variables and a package's own conditions.
   # options carry the context and the instance's reads, and a package's readers in
-  # :readers, for leaves only it knows, such as input.
+  # :readers, as their names and the readers by name, for leaves only it knows, such
+  # as input.
   def matches?(conditions, options) do
     match_expression(conditions, options)
   catch
@@ -80,11 +81,11 @@ defmodule Featurevisor.Conditions do
 
   # A leaf only a package knows, such as input, is read through the package's
   # reader. The unknown check leaves one reader's key per leaf, so walking the
-  # readers, of which there are few, finds it.
-  defp match_expression(leaf, %{readers: readers} = options) when is_map(leaf) do
-    case Featurevisor.Supported.reader_key(leaf, readers) do
+  # readers' names, of which there are few, finds it.
+  defp match_expression(leaf, %{readers: {names, readers}} = options) when is_map(leaf) do
+    case Featurevisor.Supported.reader_key(leaf, names) do
       nil -> false
-      kind -> reader_leaf?(leaf, kind, readers, options)
+      kind -> reader_leaf?(leaf, kind, names, readers, options)
     end
   end
 
@@ -110,7 +111,9 @@ defmodule Featurevisor.Conditions do
     do: Bucketer.context_value(options.context, attribute)
 
   defp read(source, options) do
-    case Featurevisor.Supported.reader_key(source, Map.get(options, :readers)) do
+    {names, readers} = Map.get(options, :readers, {nil, nil})
+
+    case Featurevisor.Supported.reader_key(source, names) do
       nil ->
         case source do
           %{"variable" => variable} when is_binary(variable) ->
@@ -121,7 +124,7 @@ defmodule Featurevisor.Conditions do
         end
 
       name ->
-        reader_read(options.readers, name, source)
+        reader_read(readers, name, source)
     end
   end
 
@@ -138,13 +141,13 @@ defmodule Featurevisor.Conditions do
 
   # A leaf a package's reader answers, compared with a value or what its
   # valueFrom reads. value is always a value, even a map naming a reader.
-  defp reader_leaf?(%{"operator" => operator} = leaf, kind, readers, options)
+  defp reader_leaf?(%{"operator" => operator} = leaf, kind, names, readers, options)
        when is_binary(operator) do
     value = reader_read(readers, kind, leaf)
 
     case leaf do
       %{"valueFrom" => from} ->
-        case Featurevisor.Supported.reader_key(from, readers) do
+        case Featurevisor.Supported.reader_key(from, names) do
           # An attribute, a variable or a feature's variable is read as any
           # comparison reads them, with the safe rule for a missing side.
           nil ->
@@ -165,7 +168,7 @@ defmodule Featurevisor.Conditions do
     end
   end
 
-  defp reader_leaf?(_leaf, _kind, _readers, _options), do: false
+  defp reader_leaf?(_leaf, _kind, _names, _readers, _options), do: false
 
   defp read_other(from, options), do: RequirementError.wrap(fn -> read(from, options) end)
 
