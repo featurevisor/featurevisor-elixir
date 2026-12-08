@@ -3,6 +3,10 @@ defmodule Featurevisor.PackageEvaluationScope do
   What a package evaluation's callback reads with: the context after every
   module's `before_evaluation`, as a getter's conditions see it, and conditions
   answered with it in the evaluation's one dependency session.
+
+  A scope is for the process that runs the callback, while it runs. Its
+  dependency session belongs to that process, so pass the scope to no other
+  process, and keep it no longer than the callback.
   """
 
   @type t :: %__MODULE__{context: map(), match: (term(), map() -> boolean())}

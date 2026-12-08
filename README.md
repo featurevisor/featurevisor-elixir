@@ -629,7 +629,7 @@ A module whose name is already registered is not added, and reports `duplicate_m
 A package, such as [schemas](#schemas), reads the datafile through the API `setup` receives:
 
 - `api.get_entry.(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, or `nil`, and `api.get_entry_keys.(section)` lists a section's keys.
-- `api.match_conditions.(conditions, context, readers: readers)` answers the package's own conditions with the instance's engine, segments and feature leaves included. Readers answer leaves only the package knows, such as `input`, with `{:ok, value}`, or `:error` for no value. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `%{"input" => "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered reports `evaluation_error` and does not match, and one the SDK does not know reports `condition_unsupported`. Conditions given as JSON text, as Core writes them, are parsed and checked once per text, up to 1,000 texts per datafile, after which the cache starts over. Conditions given as maps or lists are checked on each call.
+- `api.match_conditions.(conditions, context, type: type, key: key, readers: readers)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `context` is merged over the instance's. `type:` and `key:` name the package's entry, `type` falling back to the module's name, as `dependency_of` and as `condition_unsupported`'s `entityType` and `entityKey`. Readers answer leaves only the package knows, such as `input`, with `{:ok, value}`, or `:error` for no value, and may be named by text or atoms. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `%{"input" => "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered reports `evaluation_error` and does not match, and one the SDK does not know reports `condition_unsupported`. Conditions given as JSON text, as Core writes them, are parsed and checked once per text, up to 1,000 texts per datafile, after which the cache starts over. Conditions given as maps or lists are checked on each call.
 - `api.evaluate.(%{type: type, key: key, context: context}, fn scope -> ... end)` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the function answers with `Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)` read the context the modules leave, in one dependency session.
 
 Feature and variable leaves reach modules as dependencies, whose `dependency_of` names the package's entry by `type` and `key`.
@@ -1121,7 +1121,7 @@ The repository publishes `featurevisor`, `featurevisor_openfeature` and `feature
 
 Hex can only resolve the provider's exact base package dependency after the matching `featurevisor` release is visible. The workflow waits for that release before it performs the final provider dry run and publication.
 
-The published Hex package includes runtime source, tests, both canonical conformance fixtures, `mix.exs`, the README, and the licence so its source distribution can run the same verification.
+Each published Hex package holds its runtime source, `mix.exs`, the README and the licence. Tests and conformance fixtures stay in the repository, which is where the verification runs.
 
 ### Release notes
 
@@ -1131,6 +1131,7 @@ Changes since 2.1.0 that an application may notice:
 - A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
 - A package's conditions holding a segment that fails closed no longer match under `not`, and a reader's leaf with no `value` and no `valueFrom` answers `includes` and `notIncludes` with `false`, as JavaScript does.
 - A package's conditions given as JSON text are kept parsed for at most 1,000 texts per datafile, where before every text was kept.
+- A package's readers may be named by atoms or given as a keyword list, where before only names as text answered a leaf.
 
 ## License
 
