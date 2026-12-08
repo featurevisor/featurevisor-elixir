@@ -256,8 +256,9 @@ defmodule Featurevisor.Conditions do
 
   # Two attributes compared. Only an attribute is read from the context alone, and
   # nothing on the other side is read when the left side is missing.
-  defp attributes?(condition, %{"attribute" => source}, context) when is_binary(source) do
-    %{"attribute" => attribute, "operator" => operator} = condition
+  defp attributes?(%{"operator" => operator} = condition, %{"attribute" => source}, context)
+       when is_binary(source) do
+    %{"attribute" => attribute} = condition
 
     case Bucketer.context_value(context, attribute) do
       :missing -> false
@@ -268,8 +269,8 @@ defmodule Featurevisor.Conditions do
   defp attributes?(_condition, _from, _context), do: false
 
   # An attribute compared with a literal value, as conditions-today.json pins it.
-  defp literal?(condition, context, cache, report) do
-    %{"attribute" => attribute, "operator" => operator} = condition
+  defp literal?(%{"operator" => operator} = condition, context, cache, report) do
+    %{"attribute" => attribute} = condition
 
     case Bucketer.context_value(context, attribute) do
       :missing -> compare(nil, false, operator, Map.get(condition, "value"), condition, cache)
@@ -278,6 +279,10 @@ defmodule Featurevisor.Conditions do
   rescue
     error -> match_error(error, condition, context, report)
   end
+
+  # A comparison with no operator is malformed: it matches nothing, without a warning,
+  # and never fails the evaluation.
+  defp literal?(_condition, _context, _cache, _report), do: false
 
   defp match_error(error, condition, context, report) do
     report.(%{
@@ -291,13 +296,14 @@ defmodule Featurevisor.Conditions do
     false
   end
 
-  def value_matches?(
-        context_value,
-        %{"operator" => operator} = condition,
-        cache,
-        present \\ true
-      ),
-      do: compare(context_value, present, operator, Map.get(condition, "value"), condition, cache)
+  # A comparison with no operator is malformed: it matches nothing, as an operator
+  # this SDK does not compare with does, and never fails the evaluation.
+  def value_matches?(context_value, condition, cache, present \\ true)
+
+  def value_matches?(context_value, %{"operator" => operator} = condition, cache, present),
+    do: compare(context_value, present, operator, Map.get(condition, "value"), condition, cache)
+
+  def value_matches?(_context_value, _condition, _cache, _present), do: false
 
   # A value read from the context, a variable or a package's reader, compared with
   # what the condition compares it with. present is false for a missing read, and

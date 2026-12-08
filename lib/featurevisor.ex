@@ -1377,23 +1377,20 @@ defmodule Featurevisor do
     end
   end
 
+  # A negative number or a fraction in a path is malformed, and so is a part that is
+  # neither text nor a number: each reads nothing, so the comparison does not match
+  # and never fails the evaluation.
   defp required_path_part(value, part) when is_number(part) do
     case safe_array_index(part) do
       {:ok, index} when is_list(value) ->
         if index < length(value), do: {:ok, Enum.at(value, index)}, else: :missing
 
-      {:ok, _index} ->
+      _ ->
         :missing
-
-      :error ->
-        raise ArgumentError, "Invalid variable requirement path"
     end
   end
 
-  defp required_path_part(_value, part) when is_binary(part), do: :missing
-
-  defp required_path_part(_value, _part),
-    do: raise(ArgumentError, "Invalid variable requirement path")
+  defp required_path_part(_value, _part), do: :missing
 
   defp safe_array_index(value)
        when is_integer(value) and value >= 0 and value <= 9_007_199_254_740_991,

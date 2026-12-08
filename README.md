@@ -1134,6 +1134,7 @@ Changes in 2.2.0 that an application may notice:
 - A package's conditions holding a segment that fails closed no longer match under `not`, and a reader's leaf with no `value` and no `valueFrom` answers `includes` and `notIncludes` with `false`, as JavaScript does.
 - A package's conditions given as JSON text are kept parsed for at most 1,000 texts per datafile, where before every text was kept.
 - A package's readers may be named by atoms or given as a keyword list, where before only names as text answered a leaf.
+- A comparison lint refuses and Core never writes, such as one with no operator or a negative number or a fraction in a variable's path, does not match and never fails the evaluation, so the next rule is tried and `not` around it matches. Before, such a path failed the evaluation with reason `:error`, and a comparison with no operator reported `condition_match_error`.
 
 ## License
 

@@ -6,11 +6,11 @@ defmodule Featurevisor.ConditionsValueFromTest do
   @fixture "conformance/conditions-value-from.json" |> File.read!() |> Jason.decode!()
 
   test "is the version this runner knows" do
-    assert @fixture["version"] == 2
+    assert @fixture["version"] == 3
 
     # By group rather than by count, so a case added to a group needs no change here.
     assert @fixture["cases"] |> Enum.map(& &1["group"]) |> Enum.uniq() |> Enum.sort() ==
-             ["attribute", "feature", "known", "unsupported", "update", "variable"]
+             ["attribute", "feature", "known", "malformed", "unsupported", "update", "variable"]
 
     names = Enum.map(@fixture["cases"], & &1["name"])
     assert length(Enum.uniq(names)) == length(names)
@@ -99,8 +99,14 @@ defmodule Featurevisor.ConditionsValueFromTest do
       assert is_binary(details["construct"])
     end
 
-    # No other warning or error, except an error where the evaluation is one.
-    assert Enum.reject(others, &(&1.level == :error and expected["reason"] == "error")) == []
+    # No other warning or error, except an error where the evaluation is one, and a
+    # warning the case tolerates, which this SDK may report any number of times.
+    tolerated = test_case["tolerated"] || []
+
+    assert Enum.reject(others, fn diagnostic ->
+             (diagnostic.level == :error and expected["reason"] == "error") or
+               (diagnostic.level == :warn and diagnostic.code in tolerated)
+           end) == []
   end
 
   defp diagnostics do

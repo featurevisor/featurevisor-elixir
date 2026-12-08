@@ -257,7 +257,7 @@ defmodule Featurevisor.V4RuntimeTest do
     end)
   end
 
-  test "accepts safe integral numeric path components and rejects invalid ones" do
+  test "accepts safe integral numeric path components, rejects invalid ones in mutations and reads nothing at them in comparisons" do
     assert Mutations.apply(["zero", "one"], [
              %{"op" => "set", "path" => [1.0], "value" => "changed"}
            ]) == ["zero", "changed"]
@@ -312,12 +312,16 @@ defmodule Featurevisor.V4RuntimeTest do
     assert Featurevisor.get_global_variable(f, "gate") == "matched"
     Featurevisor.close(f)
 
+    # In a comparison such a part is malformed: it reads nothing, so the comparison
+    # does not match, and the evaluation never fails.
     Enum.each([-1, 1.5, 9_007_199_254_740_992, 9_007_199_254_740_992.0, true], fn part ->
       invalid =
         put_in(datafile, ["variables", "gate", "conditions", Access.at(0), "path"], [part])
 
       f = Featurevisor.create_featurevisor(%{datafile: invalid, log_level: :fatal})
-      assert Featurevisor.evaluate_global_variable(f, "gate").reason == :error
+      evaluation = Featurevisor.evaluate_global_variable(f, "gate")
+      assert evaluation.reason == :conditions_unmet
+      assert evaluation.variable_value == "miss"
       Featurevisor.close(f)
     end)
   end

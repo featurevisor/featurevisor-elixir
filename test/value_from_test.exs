@@ -134,6 +134,31 @@ defmodule Featurevisor.ValueFromTest do
     end
   end
 
+  test "malformed comparisons the fixture leaves out match nothing and never fail, even under not" do
+    variables = %{
+      "variables" => %{
+        "limit" => %{"type" => "integer", "defaultValue" => 3},
+        "list" => %{"type" => "array", "defaultValue" => ["x"]}
+      }
+    }
+
+    for leaf <- [
+          %{"variable" => "limit", "value" => 3},
+          %{"attribute" => "a", "valueFrom" => %{"attribute" => "b"}},
+          %{"variable" => "list", "path" => [nil], "operator" => "equals", "value" => "x"},
+          %{"variable" => "list", "path" => [%{}], "operator" => "equals", "value" => "x"}
+        ],
+        {conditions, expected} <- [{leaf, false}, {%{"not" => [leaf]}, true}] do
+      f = instance(flag(conditions, variables))
+      context = %{"userId" => "1", "a" => "x", "b" => "x"}
+      evaluation = Featurevisor.evaluate_flag(f, "subject", context)
+      assert evaluation.enabled == expected, inspect(conditions)
+      refute evaluation.reason == :error
+      assert collect() == []
+      Featurevisor.close(f)
+    end
+  end
+
   test "an unknown construct is reported once per definition and datafile, without featurevisorVersion when absent" do
     datafile =
       flag(%{"attribute" => "country", "operator" => "equalsIgnoringCase", "value" => "NL"})
