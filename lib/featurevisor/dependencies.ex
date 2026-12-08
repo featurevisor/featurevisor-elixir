@@ -44,15 +44,25 @@ defmodule Featurevisor.Dependencies do
   end
 
   defp visit(values, result) when is_list(values), do: Enum.reduce(values, result, &visit/2)
-  defp visit(%{"variable" => _} = value, result), do: reference(value, result)
+  defp visit(%{"attribute" => _} = value, result), do: other_side(value, result)
+  defp visit(%{"variable" => _} = value, result), do: other_side(value, reference(value, result))
   defp visit(%{"feature" => _} = value, result), do: reference(value, result)
-  defp visit(%{"attribute" => _}, result), do: result
 
   defp visit(value, result) when is_map(value) do
     Enum.reduce(["and", "or", "not"], result, fn name, result -> visit(value[name], result) end)
   end
 
   defp visit(_, result), do: result
+
+  # What a comparison reads through valueFrom is a dependency too. { feature, variable }
+  # reads a feature's variable, so feature decides first.
+  defp other_side(%{"valueFrom" => %{"feature" => key}}, result) when is_binary(key),
+    do: MapSet.put(result, {"features", key})
+
+  defp other_side(%{"valueFrom" => %{"variable" => key}}, result) when is_binary(key),
+    do: MapSet.put(result, {"variables", key})
+
+  defp other_side(_value, result), do: result
   defp reference(%{"feature" => key}, result), do: MapSet.put(result, {"features", key})
   defp reference(%{"variable" => key}, result), do: MapSet.put(result, {"variables", key})
 end

@@ -1,8 +1,10 @@
 defmodule Featurevisor.ValueFromTest do
   # What the conformance fixtures leave to each SDK: the dependency memo keeping a
   # variable with no value, reports once per definition and per package entry,
-  # bounded caches, schema 2 and concurrent callers.
+  # bounded caches, schema 2, the CLI's segment preflight and concurrent callers.
   use ExUnit.Case, async: true
+
+  alias Featurevisor.CLI.Segments
 
   defp collect do
     receive do
@@ -376,5 +378,47 @@ defmodule Featurevisor.ValueFromTest do
       assert Enum.all?(results)
       assert collect() == []
     end
+  end
+
+  test "the CLI's segment preflight follows what valueFrom reads" do
+    definitions = %{
+      "underLimit" => %{
+        "conditions" => [
+          %{
+            "attribute" => "guests",
+            "operator" => "lessThan",
+            "valueFrom" => %{"variable" => "limit"}
+          }
+        ]
+      },
+      "underFeatureLimit" => %{
+        "conditions" => [
+          %{
+            "attribute" => "guests",
+            "operator" => "lessThan",
+            "valueFrom" => %{"feature" => "gate", "variable" => "limit"}
+          }
+        ]
+      }
+    }
+
+    assert Segments.dependent?("underLimit", definitions)
+    assert Segments.dependent?("underFeatureLimit", definitions)
+
+    assert {:error, message} = Segments.preflight("underLimit", Segments.empty(), definitions)
+    assert message =~ "limit"
+
+    datafile =
+      Segments.empty()
+      |> put_in(["variables", "limit"], %{"type" => "integer", "defaultValue" => 3})
+      |> put_in(["features", "gate"], %{
+        "bucketBy" => "id",
+        "variablesSchema" => %{"other" => %{"type" => "integer", "defaultValue" => 1}},
+        "traffic" => []
+      })
+
+    assert Segments.preflight("underLimit", datafile, definitions) == :ok
+    assert {:error, message} = Segments.preflight("underFeatureLimit", datafile, definitions)
+    assert message =~ "gate.limit"
   end
 end
