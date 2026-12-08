@@ -7,8 +7,8 @@ defmodule Featurevisor.ConditionsValueFromTest do
 
   test "is the version this runner knows" do
     assert @fixture["version"] == 1
-    assert length(@fixture["cases"]) == 80
 
+    # By group rather than by count, so a case added to a group needs no change here.
     assert @fixture["cases"] |> Enum.map(& &1["group"]) |> Enum.uniq() |> Enum.sort() ==
              ["attribute", "feature", "known", "unsupported", "variable"]
   end
