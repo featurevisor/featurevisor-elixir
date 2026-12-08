@@ -16,8 +16,8 @@ defmodule Featurevisor.PackageConditions do
   @texts_limit 1000
 
   # Reports kept per datafile, since entry keys and constructs a package makes up
-  # at run time could grow them. Past it, a report is made but not kept, so it may
-  # be made again.
+  # at run time could grow them. Past it, the reports start over, so a construct
+  # reports again at most once per 1,000 reports, never on every call.
   @reports_limit 1000
 
   def match(conditions, dependencies, readers, type, key) when is_binary(conditions) do
@@ -122,10 +122,15 @@ defmodule Featurevisor.PackageConditions do
   end
 
   defp first_report?(cache, report_key) do
-    cond do
-      :ets.member(cache, report_key) -> false
-      reports(cache) >= @reports_limit -> true
-      true -> :ets.insert_new(cache, {report_key}) and count_report(cache)
+    if :ets.member(cache, report_key) do
+      false
+    else
+      if reports(cache) >= @reports_limit do
+        :ets.match_delete(cache, {{:package_report, :_, :_, :_, :_}})
+        :ets.insert(cache, {:package_reports, 0})
+      end
+
+      :ets.insert_new(cache, {report_key}) and count_report(cache)
     end
   end
 

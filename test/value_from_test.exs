@@ -366,19 +366,24 @@ defmodule Featurevisor.ValueFromTest do
       assert collect() == []
     end
 
-    test "reports past their bound are made but not kept", %{f: f, api: api} do
+    test "reports start over at their bound, never reporting on every call", %{f: f, api: api} do
       report = fn key ->
         refute api.match_conditions.(%{"unknown" => 1}, %{}, type: "schema", key: "k#{key}")
       end
 
+      # Each entry reports once. The 1,001st starts the kept reports over.
       Enum.each(1..1_100, report)
       assert length(collect()) == 1_100
-      assert rows(f, {{:package_report, :_, :_, :_, :_}}) == 1_000
+      assert rows(f, {{:package_report, :_, :_, :_, :_}}) == 100
 
-      # The first 1,000 entries are kept and say nothing again. The rest report each time.
-      Enum.each(1..1_100, report)
-      assert length(collect()) == 100
-      assert rows(f, {{:package_report, :_, :_, :_, :_}}) == 1_000
+      # Those kept since say nothing again.
+      Enum.each(1_001..1_100, report)
+      assert collect() == []
+
+      # One dropped when they started over reports once more, then is kept.
+      Enum.each(1..3, fn _ -> report.(1) end)
+      assert length(collect()) == 1
+      assert rows(f, {{:package_report, :_, :_, :_, :_}}) == 101
     end
 
     test "a global variable and an attribute on either side of an input", %{api: api} do
