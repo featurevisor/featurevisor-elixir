@@ -239,6 +239,12 @@ defmodule Featurevisor.ValueFromTest do
 
     defp input(values), do: %{"input" => fn path -> Map.fetch(values, path) end}
 
+    # The rows of the datafile's cache matching a pattern.
+    defp rows(f, pattern) do
+      table = Featurevisor.Server.snapshot(f.table).regex_cache
+      :ets.select_count(table, [{pattern, [], [true]}])
+    end
+
     test "an unknown construct is reported once per entry and set of readers, whatever their order",
          %{api: api} do
       text = ~s({"input": "a", "operator": "equalsIgnoringCase", "value": "x"})
@@ -297,11 +303,15 @@ defmodule Featurevisor.ValueFromTest do
       assert [%{code: "condition_unsupported"}] = collect()
     end
 
-    test "texts past the bound start over, and nothing is reported twice", %{api: api} do
+    test "texts past the bound start over, and nothing is reported twice", %{f: f, api: api} do
       for index <- 1..1_100 do
         text = ~s({"or": [{"input": "a", "operator": "equals", "value": #{index}}, {"x": 1}]})
         refute api.match_conditions.(text, %{}, type: "schema", key: "k", readers: input(%{}))
       end
+
+      # The cache started over at its bound, so it holds fewer texts than were matched.
+      texts = rows(f, {{:package, :_, :_}, :_})
+      assert texts > 0 and texts <= 1_000
 
       # One construct for one entry and set of readers, however many texts held it.
       assert [%{code: "condition_unsupported"}] = collect()
@@ -317,6 +327,21 @@ defmodule Featurevisor.ValueFromTest do
       end
 
       assert collect() == []
+    end
+
+    test "reports past their bound are made but not kept", %{f: f, api: api} do
+      report = fn key ->
+        refute api.match_conditions.(%{"unknown" => 1}, %{}, type: "schema", key: "k#{key}")
+      end
+
+      Enum.each(1..1_100, report)
+      assert length(collect()) == 1_100
+      assert rows(f, {{:package_report, :_, :_, :_, :_}}) == 1_000
+
+      # The first 1,000 entries are kept and say nothing again. The rest report each time.
+      Enum.each(1..1_100, report)
+      assert length(collect()) == 100
+      assert rows(f, {{:package_report, :_, :_, :_, :_}}) == 1_000
     end
 
     test "a global variable and an attribute on either side of an input", %{api: api} do
