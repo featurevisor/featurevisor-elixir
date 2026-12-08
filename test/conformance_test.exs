@@ -1,6 +1,6 @@
 defmodule Featurevisor.ConformanceTest do
   use ExUnit.Case, async: true
-  alias Featurevisor.{Bucketer, Conditions, Module}
+  alias Featurevisor.{Bucketer, Module, TestConditions}
 
   @fixture Path.expand("../conformance/sdk-v3.json", __DIR__) |> File.read!() |> Jason.decode!()
 
@@ -213,7 +213,7 @@ defmodule Featurevisor.ConformanceTest do
         "regexFlags" => item["flags"]
       }
 
-      assert Conditions.all_conditions?(condition, %{"value" => item["value"]}, cache, report) ==
+      assert TestConditions.matches?(condition, %{"value" => item["value"]}, cache, report) ==
                item["expected"]
     end)
   end
@@ -230,7 +230,7 @@ defmodule Featurevisor.ConformanceTest do
            ) == 73
 
     Enum.each(@fixture["conditionCases"], fn item ->
-      assert Conditions.all_conditions?(item["condition"], item["context"], cache, report) ==
+      assert TestConditions.matches?(item["condition"], item["context"], cache, report) ==
                item["expected"],
              item["name"]
     end)
@@ -275,7 +275,7 @@ defmodule Featurevisor.ConformanceTest do
     assert @fixture["portableConditions"]["dateFormat"] == "ISO 8601 with an explicit timezone"
 
     Enum.each(@fixture["portableConditions"]["dates"], fn date ->
-      assert Conditions.all_conditions?(
+      assert TestConditions.matches?(
                %{"attribute" => "date", "operator" => "equals", "value" => date},
                %{"date" => date},
                cache,
@@ -284,7 +284,7 @@ defmodule Featurevisor.ConformanceTest do
     end)
 
     Enum.each(@fixture["portableConditions"]["semanticVersions"], fn version ->
-      assert Conditions.all_conditions?(
+      assert TestConditions.matches?(
                %{"attribute" => "version", "operator" => "semverEquals", "value" => version},
                %{"version" => version},
                cache,
@@ -299,7 +299,7 @@ defmodule Featurevisor.ConformanceTest do
 
       report = fn diagnostic -> send(parent, diagnostic) end
 
-      refute Conditions.all_conditions?(
+      refute TestConditions.matches?(
                %{
                  "attribute" => "value",
                  "operator" => "matches",
@@ -317,7 +317,7 @@ defmodule Featurevisor.ConformanceTest do
     parent = self()
     report = fn diagnostic -> send(parent, diagnostic) end
 
-    refute Conditions.all_conditions?(
+    refute TestConditions.matches?(
              %{
                "attribute" => "version",
                "operator" => "semverEquals",
@@ -342,7 +342,7 @@ defmodule Featurevisor.ConformanceTest do
 
     Enum.zip(regex["values"], regex["matches"])
     |> Enum.each(fn {value, expected} ->
-      assert Conditions.all_conditions?(
+      assert TestConditions.matches?(
                %{
                  "attribute" => "value",
                  "operator" => "matches",
@@ -437,7 +437,7 @@ defmodule Featurevisor.ConformanceTest do
     report = fn diagnostic -> flunk("unexpected diagnostic #{inspect(diagnostic)}") end
 
     for number <- [2, 2.0] do
-      assert Conditions.all_conditions?(
+      assert TestConditions.matches?(
                %{"attribute" => "score", "operator" => "greaterThan", "value" => 1.5},
                %{"score" => number},
                cache,
@@ -445,7 +445,7 @@ defmodule Featurevisor.ConformanceTest do
              )
     end
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{"attribute" => "roles", "operator" => "includes", "value" => "admin"},
              %{"roles" => ["user", "admin"]},
              cache,

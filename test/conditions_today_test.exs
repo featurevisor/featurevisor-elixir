@@ -1,10 +1,11 @@
 defmodule Featurevisor.ConditionsTodayTest do
   # Runs conformance/conditions-today.json: every operator against a literal value, with the
-  # attribute matching, not matching, of another type, missing and null, through the condition
-  # matcher, as sdk-v3.json conditionCases run. Comparisons with a literal keep these answers.
+  # attribute matching, not matching, of another type, missing and null, through the SDK's one
+  # condition engine, as sdk-v3.json conditionCases run. Comparisons with a literal keep these
+  # answers.
   use ExUnit.Case, async: true
 
-  alias Featurevisor.Conditions
+  alias Featurevisor.TestConditions
 
   @fixture "conformance/conditions-today.json" |> File.read!() |> Jason.decode!()
 
@@ -19,7 +20,7 @@ defmodule Featurevisor.ConditionsTodayTest do
 
     failures =
       for item <- @fixture["cases"],
-          Conditions.all_conditions?(item["condition"], item["context"], cache, report) !=
+          TestConditions.matches?(item["condition"], item["context"], cache, report) !=
             item["expected"],
           do: item["name"]
 

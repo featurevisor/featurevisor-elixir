@@ -3,65 +3,6 @@ defmodule Featurevisor.Conditions do
 
   alias Featurevisor.{Bucketer, Semver}
 
-  def parse_conditions(value, report, cache \\ nil)
-  def parse_conditions("*", _report, _cache), do: "*"
-
-  def parse_conditions(value, report, cache) when is_binary(value) do
-    case decode(value, cache) do
-      {:ok, parsed} ->
-        parsed
-
-      {:error, error} ->
-        report.(%{
-          level: :error,
-          code: "conditions_parse_error",
-          message: "Error parsing conditions",
-          originalError: error,
-          details: %{conditions: value}
-        })
-
-        value
-    end
-  end
-
-  def parse_conditions(value, _report, _cache), do: value
-
-  def parse_segments(value, cache \\ nil)
-
-  def parse_segments(value, cache) when is_binary(value) do
-    if String.starts_with?(value, "{") or String.starts_with?(value, "[") do
-      case decode(value, cache) do
-        {:ok, parsed} -> parsed
-        {:error, error} -> raise error
-      end
-    else
-      value
-    end
-  end
-
-  def parse_segments(value, _cache), do: value
-
-  defp decode(value, nil), do: Jason.decode(value)
-
-  defp decode(value, cache) do
-    key = {:expression, value}
-
-    case :ets.lookup(cache, key) do
-      [{^key, parsed}] ->
-        {:ok, parsed}
-
-      [] ->
-        case Jason.decode(value) do
-          {:ok, parsed} = result ->
-            :ets.insert_new(cache, {key, parsed})
-            result
-
-          error ->
-            error
-        end
-    end
-  end
-
   # The one condition engine, for flags, variables and a package's own conditions.
   # options carry the context and the instance's reads, and a package's readers in
   # :readers, for leaves only it knows, such as input.
@@ -301,61 +242,6 @@ defmodule Featurevisor.Conditions do
   end
 
   defp attribute_only?(_), do: false
-
-  def all_conditions?("*", _context, _regex_cache, _report), do: true
-
-  def all_conditions?(conditions, context, regex_cache, report) when is_list(conditions) do
-    Enum.all?(conditions, &all_conditions?(&1, context, regex_cache, report))
-  end
-
-  def all_conditions?(%{"attribute" => _} = condition, context, regex_cache, report),
-    do: attribute?(condition, context, regex_cache, report)
-
-  def all_conditions?(%{"and" => values}, context, cache, report) when is_list(values),
-    do: Enum.all?(values, &all_conditions?(&1, context, cache, report))
-
-  def all_conditions?(%{"or" => values}, context, cache, report) when is_list(values),
-    do: Enum.any?(values, &all_conditions?(&1, context, cache, report))
-
-  def all_conditions?(%{"not" => []}, _context, _cache, _report), do: false
-
-  def all_conditions?(%{"not" => values}, context, cache, report) when is_list(values),
-    do: not Enum.all?(values, &all_conditions?(&1, context, cache, report))
-
-  def all_conditions?(_, _, _, _), do: false
-
-  def all_segments?("*", _context, _segments, _cache, _report), do: true
-
-  def all_segments?(key, context, segments, cache, report) when is_binary(key) do
-    case segments[key] do
-      nil ->
-        false
-
-      segment ->
-        all_conditions?(
-          parse_conditions(segment["conditions"], report, cache),
-          context,
-          cache,
-          report
-        )
-    end
-  end
-
-  def all_segments?(values, context, segments, cache, report) when is_list(values),
-    do: Enum.all?(values, &all_segments?(&1, context, segments, cache, report))
-
-  def all_segments?(%{"and" => values}, context, segments, cache, report) when is_list(values),
-    do: Enum.all?(values, &all_segments?(&1, context, segments, cache, report))
-
-  def all_segments?(%{"or" => values}, context, segments, cache, report) when is_list(values),
-    do: Enum.any?(values, &all_segments?(&1, context, segments, cache, report))
-
-  def all_segments?(%{"not" => []}, _, _, _, _), do: false
-
-  def all_segments?(%{"not" => values}, context, segments, cache, report) when is_list(values),
-    do: not Enum.all?(values, &all_segments?(&1, context, segments, cache, report))
-
-  def all_segments?(_, _, _, _, _), do: false
 
   # An attribute compared with a literal value, or with another attribute. A
   # comparison that raises reports condition_match_error and does not match.

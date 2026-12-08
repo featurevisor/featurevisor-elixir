@@ -1,6 +1,6 @@
 defmodule Featurevisor.IncludesAnyTest do
   use ExUnit.Case, async: true
-  alias Featurevisor.{CLI.TestChecks, Conditions}
+  alias Featurevisor.{CLI.TestChecks, TestConditions}
 
   @cases [
     {["admin", 2, true, nil], ["missing", 2.0], true, true},
@@ -49,7 +49,7 @@ defmodule Featurevisor.IncludesAnyTest do
       requirement_expected = expected and source["path"] != ["missing"]
       condition = %{"attribute" => "profile.items", "operator" => operator, "value" => candidates}
       context = %{"profile" => %{"items" => actual}}
-      assert Conditions.all_conditions?(condition, context, cache, fn _ -> :ok end) == expected
+      assert TestConditions.matches?(condition, context, cache, fn _ -> :ok end) == expected
       datafile = datafile(actual, candidates, requirement)
       instance = Featurevisor.create_featurevisor(%{datafile: datafile, log_level: :fatal})
 
@@ -77,9 +77,9 @@ defmodule Featurevisor.IncludesAnyTest do
       }
 
       for context <- [%{}, %{"profile" => %{"items" => ["admin"]}}] do
-        refute Conditions.all_conditions?(invalid, context, cache, report)
-        assert Conditions.all_conditions?(%{"not" => [invalid]}, context, cache, report)
-        assert Conditions.all_conditions?(%{"or" => [invalid, "*"]}, context, cache, report)
+        refute TestConditions.matches?(invalid, context, cache, report)
+        assert TestConditions.matches?(%{"not" => [invalid]}, context, cache, report)
+        assert TestConditions.matches?(%{"or" => [invalid, "*"]}, context, cache, report)
       end
     end
   end

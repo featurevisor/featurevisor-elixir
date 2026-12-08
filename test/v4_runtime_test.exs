@@ -1,7 +1,7 @@
 defmodule Featurevisor.V4RuntimeTest do
   use ExUnit.Case, async: true
 
-  alias Featurevisor.{Conditions, Evaluation, Module, Mutations}
+  alias Featurevisor.{Evaluation, Module, Mutations, TestConditions}
 
   @v3 Path.expand("../conformance/sdk-v3.json", __DIR__) |> File.read!() |> Jason.decode!()
   @v4 Path.expand("../conformance/sdk-v4-cases.json", __DIR__)
@@ -179,21 +179,21 @@ defmodule Featurevisor.V4RuntimeTest do
     cache = :ets.new(:v4_conditions, [:set, :public])
     report = fn _ -> :ok end
 
-    refute Conditions.all_conditions?(
+    refute TestConditions.matches?(
              %{"attribute" => "missing", "operator" => "isNull"},
              %{},
              cache,
              report
            )
 
-    refute Conditions.all_conditions?(
+    refute TestConditions.matches?(
              %{"attribute" => "missing", "operator" => "notNull"},
              %{},
              cache,
              report
            )
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{"attribute" => "present", "operator" => "isNull"},
              %{"present" => nil},
              cache,
