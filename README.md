@@ -1119,7 +1119,7 @@ make check
 mix hex.publish --dry-run
 ```
 
-The repository publishes `featurevisor`, `featurevisor_openfeature` and `featurevisor_schemas` with the same version. The release workflow verifies the tag, package contents, documentation, and `example-1` integration, then publishes the base package before the provider and schemas packages.
+The repository publishes `featurevisor`, `featurevisor_openfeature` and `featurevisor_schemas` with the same version. The release workflow verifies the tag, package contents, documentation, and `example-1` integration, then publishes the base package before the provider and schemas packages. It ends by looking for all three releases on Hex.pm and fails when one is missing, since `mix hex.publish` can pass when Hex.pm refuses a package. Rerunning the job publishes only what is missing.
 
 Hex can only resolve the provider's exact base package dependency after the matching `featurevisor` release is visible. The workflow waits for that release before it performs the final provider dry run and publication.
 
