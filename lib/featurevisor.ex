@@ -19,6 +19,9 @@ defmodule Featurevisor do
 
   require Logger
 
+  # What a dependency read of a variable with no value returns, apart from null.
+  @no_value :__featurevisor_no_value__
+
   @opaque t :: %__MODULE__{pid: pid(), table: :ets.tid()}
   defstruct [:pid, :table]
 
@@ -338,6 +341,14 @@ defmodule Featurevisor do
     evaluation = evaluate_variable(instance, feature_key, variable_key, context, options)
     value = evaluation.variable_value
 
+    if options[:__no_value] == true and Featurevisor.Evaluation.no_value?(evaluation) do
+      @no_value
+    else
+      variable_value(instance, evaluation, value, feature_key, variable_key)
+    end
+  end
+
+  defp variable_value(instance, evaluation, value, feature_key, variable_key) do
     if not evaluation.__getter_value_normalized and
          get_in(evaluation.variable_schema || %{}, ["type"]) == "json" and is_binary(value) do
       case Jason.decode(value) do
@@ -665,6 +676,14 @@ defmodule Featurevisor do
     evaluation = evaluate_global_variable(instance, variable_key, context, options)
     value = evaluation.variable_value
 
+    if options[:__no_value] == true and Featurevisor.Evaluation.no_value?(evaluation) do
+      @no_value
+    else
+      global_variable_value(instance, evaluation, value, variable_key)
+    end
+  end
+
+  defp global_variable_value(instance, evaluation, value, variable_key) do
     if ((not evaluation.__getter_value_normalized and is_nil(evaluation.variable["compose"])) &&
           get_in(evaluation.variable || %{}, ["type"]) == "json") and is_binary(value) do
       case Jason.decode(value) do
@@ -1220,16 +1239,24 @@ defmodule Featurevisor do
     }
   end
 
-  defp condition_leaf?(instance, %{"variable" => _} = condition, dependencies) do
-    value = dependency_value(instance, condition, dependencies, :condition)
+  # A variable a comparison reads, through its getter as a dependency, with its
+  # compiled path: the value, or :missing for no value or a path that finds nothing.
+  defp condition_leaf?(instance, {:read, source}, dependencies),
+    do: read_variable(instance, source, dependencies)
 
-    try do
-      {value, present} = required_path_value(value, Map.get(condition, "path", []))
-      Conditions.value_matches?(value, condition, dependencies.regex_cache, present)
-    rescue
-      error ->
-        reraise Featurevisor.RequirementError, [message: Exception.message(error)], __STACKTRACE__
-    end
+  # A variable compared with a literal value. A variable with no value has always
+  # compared as null with a literal, read whole, with no path or an empty one.
+  defp condition_leaf?(instance, %{"variable" => _} = condition, dependencies) do
+    Featurevisor.RequirementError.wrap(fn ->
+      case read_variable(instance, condition, dependencies) do
+        :missing ->
+          whole = Map.get(condition, "path", []) == []
+          Conditions.value_matches?(nil, condition, dependencies.regex_cache, whole)
+
+        value ->
+          Conditions.value_matches?(value, condition, dependencies.regex_cache, true)
+      end
+    end)
   end
 
   defp condition_leaf?(instance, %{"feature" => _} = condition, dependencies) do
@@ -1242,6 +1269,27 @@ defmodule Featurevisor do
            dependencies,
            :condition
          ) == condition["variation"])
+  end
+
+  defp read_variable(instance, source, dependencies) do
+    value = dependency_value(instance, source, dependencies, :condition)
+
+    value =
+      case Map.fetch(source, "path") do
+        {:ok, path} ->
+          case required_path_value(value, path) do
+            {value, true} -> value
+            {_value, false} -> :missing
+          end
+
+        :error ->
+          value
+      end
+
+    case value do
+      @no_value -> :missing
+      value -> value
+    end
   end
 
   defp dependency_value(instance, reference, dependencies, purpose) do
@@ -1264,7 +1312,9 @@ defmodule Featurevisor do
       __session: dependencies[:session],
       __prerequisite: true,
       __effective_context: true,
-      __dependency_purpose: purpose
+      __dependency_purpose: purpose,
+      # A condition tells a variable with no value from null. A composition holds null.
+      __no_value: purpose == :condition
     }
 
     cond do
@@ -1327,23 +1377,20 @@ defmodule Featurevisor do
     end
   end
 
+  # A negative number or a fraction in a path is malformed, and so is a part that is
+  # neither text nor a number: each reads nothing, so the comparison does not match
+  # and never fails the evaluation.
   defp required_path_part(value, part) when is_number(part) do
     case safe_array_index(part) do
       {:ok, index} when is_list(value) ->
         if index < length(value), do: {:ok, Enum.at(value, index)}, else: :missing
 
-      {:ok, _index} ->
+      _ ->
         :missing
-
-      :error ->
-        raise ArgumentError, "Invalid variable requirement path"
     end
   end
 
-  defp required_path_part(_value, part) when is_binary(part), do: :missing
-
-  defp required_path_part(_value, _part),
-    do: raise(ArgumentError, "Invalid variable requirement path")
+  defp required_path_part(_value, _part), do: :missing
 
   defp safe_array_index(value)
        when is_integer(value) and value >= 0 and value <= 9_007_199_254_740_991,
@@ -1623,7 +1670,7 @@ defmodule Featurevisor do
   end
 
   defp match_in_evaluation(instance, conditions, evaluated, readers, type, key, module) do
-    Featurevisor.PackageConditions.match(conditions, evaluated, readers || %{})
+    Featurevisor.PackageConditions.match(conditions, evaluated, readers, type, key)
   rescue
     error ->
       package_evaluation_failed(instance, module, type, key, "matchConditions failed", error)
@@ -1692,7 +1739,13 @@ defmodule Featurevisor do
         dependencies = global_dependencies(instance, snap, context, sources)
 
         EvaluationSession.run(sources.__session, %{type: type, entry_key: key}, false, fn _ ->
-          Featurevisor.PackageConditions.match(conditions, dependencies, options[:readers] || %{})
+          Featurevisor.PackageConditions.match(
+            conditions,
+            dependencies,
+            options[:readers],
+            type,
+            key
+          )
         end)
       end)
     end)

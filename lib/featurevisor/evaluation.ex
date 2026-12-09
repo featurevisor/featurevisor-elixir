@@ -45,8 +45,42 @@ defmodule Featurevisor.Evaluation do
     :variable_override_key,
     :variable_override_path,
     :variable_override_paths,
-    __getter_value_normalized: false
+    __getter_value_normalized: false,
+    # Whether a variable evaluation has no value, worked out when a dependency
+    # read returns it, while its definitions are still whole. nil until then.
+    __no_value: nil
   ]
+
+  # Reasons whose variable value is a value, null included.
+  @valued [
+    :sticky,
+    :forced,
+    :rule,
+    :allocated,
+    :variable_disabled,
+    :variable_override_rule,
+    :variable_override_variation,
+    :variable_composed
+  ]
+
+  @doc false
+  # Whether a variable evaluation has no value, as JavaScript's undefined, such as an
+  # unknown variable or a disabled feature's without a disabledValue. A comparison
+  # reading the variable through valueFrom finds it missing. Null is a value.
+  def no_value?(%__MODULE__{__no_value: no_value}) when is_boolean(no_value), do: no_value
+  def no_value?(%__MODULE__{variable_value: value}) when not is_nil(value), do: false
+  def no_value?(%__MODULE__{reason: reason}) when reason in @valued, do: false
+
+  def no_value?(%__MODULE__{reason: :variable_default} = evaluation),
+    do: not Map.has_key?(evaluation.variable_schema || evaluation.variable || %{}, "defaultValue")
+
+  def no_value?(%__MODULE__{reason: :conditions_unmet, variable: variable})
+      when is_map(variable) do
+    value_key = if variable["useDefaultWhenDisabled"], do: "defaultValue", else: "disabledValue"
+    not (Map.has_key?(variable, "compose") or Map.has_key?(variable, value_key))
+  end
+
+  def no_value?(%__MODULE__{}), do: true
 
   @doc "Converts an evaluation to its camelCase wire representation."
   @spec to_map(t()) :: map()
@@ -54,7 +88,7 @@ defmodule Featurevisor.Evaluation do
     evaluation
     |> Map.from_struct()
     |> Enum.reject(fn {key, value} ->
-      key == :__getter_value_normalized or
+      key in [:__getter_value_normalized, :__no_value] or
         (is_nil(value) and not (key == :conditions and evaluation.reason == :conditions_unmet))
     end)
     |> Map.new(fn {key, value} ->

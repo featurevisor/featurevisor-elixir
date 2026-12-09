@@ -1,6 +1,6 @@
 defmodule Featurevisor.EvaluationStorageTest do
   use ExUnit.Case, async: true
-  alias Featurevisor.{Conditions, Module, Server, StickyStore}
+  alias Featurevisor.{Module, Server, StickyStore}
 
   defp datafile(value \\ "first") do
     %{
@@ -531,15 +531,8 @@ defmodule Featurevisor.EvaluationStorageTest do
     end
   end
 
-  test "parsed expressions cache null and false but never context decisions" do
+  test "evaluations never cache context decisions" do
     f = instance()
-    table = Server.snapshot(f.table).regex_cache
-
-    for source <- ["null", "false"] do
-      expected = Jason.decode!(source)
-      assert Conditions.parse_conditions(source, fn _ -> :ok end, table) == expected
-      assert :ets.lookup(table, {:expression, source}) == [{{:expression, source}, expected}]
-    end
 
     for _ <- 1..10 do
       assert Featurevisor.get_global_variable(f, "value", %{"country" => "nl"}) == "local"
@@ -549,20 +542,9 @@ defmodule Featurevisor.EvaluationStorageTest do
     assert Featurevisor.get_segment(f, "nl")["conditions"]["attribute"] == "country"
   end
 
-  test "parse failures repeat their diagnostics and invalid updates keep the current generation" do
+  test "invalid updates keep the current generation" do
     f = instance()
     table = Server.snapshot(f.table).regex_cache
-    parent = self()
-
-    for _ <- 1..2 do
-      assert Conditions.parse_conditions("bad JSON", &send(parent, {:diagnostic, &1}), table) ==
-               "bad JSON"
-
-      assert_receive {:diagnostic, %{code: "conditions_parse_error"}}
-      assert_raise Jason.DecodeError, fn -> Conditions.parse_segments("[", table) end
-    end
-
-    assert :ets.lookup(table, {:expression, "bad JSON"}) == []
     Featurevisor.set_datafile(f, "bad JSON", true)
     assert Server.snapshot(f.table).regex_cache == table
     assert Featurevisor.enabled?(f, "flag")

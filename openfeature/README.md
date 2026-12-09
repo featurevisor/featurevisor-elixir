@@ -7,8 +7,8 @@ This Hex package adapts the Featurevisor Elixir SDK to the official OpenFeature 
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.1"},
-    {:featurevisor_openfeature, "~> 2.1"},
+    {:featurevisor, "~> 2.2"},
+    {:featurevisor_openfeature, "~> 2.2"},
     {:open_feature, "~> 0.1.3"}
   ]
 end

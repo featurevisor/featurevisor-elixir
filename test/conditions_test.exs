@@ -1,6 +1,6 @@
 defmodule Featurevisor.ConditionsTest do
   use ExUnit.Case, async: true
-  alias Featurevisor.Conditions
+  alias Featurevisor.{Conditions, TestConditions}
 
   setup do
     cache = :ets.new(:regex, [:set, :public, write_concurrency: true])
@@ -48,37 +48,37 @@ defmodule Featurevisor.ConditionsTest do
   test "supports every condition group and implicit AND negation", %{cache: cache, report: report} do
     plain = %{"attribute" => "country", "operator" => "equals", "value" => "nl"}
     mobile = %{"attribute" => "device", "operator" => "equals", "value" => "mobile"}
-    assert Conditions.all_conditions?(plain, %{"country" => "nl"}, cache, report)
+    assert TestConditions.matches?(plain, %{"country" => "nl"}, cache, report)
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              [plain, mobile],
              %{"country" => "nl", "device" => "mobile"},
              cache,
              report
            )
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{"or" => [plain, mobile]},
              %{"device" => "mobile"},
              cache,
              report
            )
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{"not" => [plain, mobile]},
              %{"country" => "nl", "device" => "desktop"},
              cache,
              report
            )
 
-    refute Conditions.all_conditions?(
+    refute TestConditions.matches?(
              %{"not" => [plain, mobile]},
              %{"country" => "nl", "device" => "mobile"},
              cache,
              report
            )
 
-    refute Conditions.all_conditions?(%{"not" => []}, %{}, cache, report)
+    refute TestConditions.matches?(%{"not" => []}, %{}, cache, report)
   end
 
   test "supports portable regex flags and fresh repeated matches", %{cache: cache, report: report} do
@@ -89,8 +89,8 @@ defmodule Featurevisor.ConditionsTest do
       "regexFlags" => "gi"
     }
 
-    assert Conditions.all_conditions?(condition, %{"browser" => "Chrome"}, cache, report)
-    assert Conditions.all_conditions?(condition, %{"browser" => "Chrome"}, cache, report)
+    assert TestConditions.matches?(condition, %{"browser" => "Chrome"}, cache, report)
+    assert TestConditions.matches?(condition, %{"browser" => "Chrome"}, cache, report)
   end
 
   test "supports nested values, arrays, dates, numbers, and semver", %{
@@ -105,14 +105,14 @@ defmodule Featurevisor.ConditionsTest do
       "version" => "2.0.0-beta.1"
     }
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{"attribute" => "profile.age", "operator" => "greaterThanOrEquals", "value" => 20},
              context,
              cache,
              report
            )
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{
                "attribute" => "nativeDate",
                "operator" => "after",
@@ -123,14 +123,14 @@ defmodule Featurevisor.ConditionsTest do
              report
            )
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{"attribute" => "roles", "operator" => "includes", "value" => "admin"},
              context,
              cache,
              report
            )
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{
                "attribute" => "date",
                "operator" => "before",
@@ -141,14 +141,14 @@ defmodule Featurevisor.ConditionsTest do
              report
            )
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{"attribute" => "version", "operator" => "semverLessThan", "value" => "2.0.0"},
              context,
              cache,
              report
            )
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{
                "attribute" => "version",
                "operator" => "semverGreaterThan",
@@ -159,7 +159,7 @@ defmodule Featurevisor.ConditionsTest do
              report
            )
 
-    assert Conditions.all_conditions?(
+    assert TestConditions.matches?(
              %{
                "attribute" => "version",
                "operator" => "semverLessThan",
@@ -198,7 +198,7 @@ defmodule Featurevisor.ConditionsTest do
           {"arrayWithNull", "notEmpty"},
           {"objectWithNull", "notEmpty"}
         ] do
-      assert Conditions.all_conditions?(
+      assert TestConditions.matches?(
                %{"attribute" => attribute, "operator" => operator},
                context,
                cache,
@@ -208,7 +208,7 @@ defmodule Featurevisor.ConditionsTest do
 
     for attribute <- ["missing", "null", "number", "host", "hostMap"],
         operator <- ["empty", "notEmpty"] do
-      refute Conditions.all_conditions?(
+      refute TestConditions.matches?(
                %{"attribute" => attribute, "operator" => operator},
                context,
                cache,
@@ -216,21 +216,21 @@ defmodule Featurevisor.ConditionsTest do
              )
     end
 
-    refute Conditions.all_conditions?(
+    refute TestConditions.matches?(
              %{"attribute" => "emptyString", "operator" => "notEmpty"},
              context,
              cache,
              report
            )
 
-    refute Conditions.all_conditions?(
+    refute TestConditions.matches?(
              %{"attribute" => "emptyArray", "operator" => "notEmpty"},
              context,
              cache,
              report
            )
 
-    refute Conditions.all_conditions?(
+    refute TestConditions.matches?(
              %{"attribute" => "emptyObject", "operator" => "notEmpty"},
              context,
              cache,
@@ -238,10 +238,16 @@ defmodule Featurevisor.ConditionsTest do
            )
   end
 
-  test "supports stringified wildcard segments", %{cache: cache, report: report} do
+  test "reads segments, and answers empty groups defensively false", %{
+    cache: cache,
+    report: report
+  } do
     segments = %{"everyone" => %{"conditions" => "*"}}
-    assert Conditions.all_segments?("everyone", %{}, segments, cache, report)
-    refute Conditions.all_segments?("missing", %{}, segments, cache, report)
+    assert TestConditions.matches?("everyone", %{}, cache, report, segments)
+    refute TestConditions.matches?("missing", %{}, cache, report, segments)
+    refute TestConditions.matches?([], %{}, cache, report)
+    refute TestConditions.matches?(%{"and" => []}, %{}, cache, report)
+    assert TestConditions.matches?(%{"or" => [%{"and" => []}, "*"]}, %{}, cache, report)
   end
 
   test "formats native lists and maps in bucket keys like JavaScript" do
