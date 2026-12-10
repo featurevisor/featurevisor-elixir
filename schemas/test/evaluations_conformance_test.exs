@@ -72,7 +72,14 @@ defmodule FeaturevisorSchemas.EvaluationsConformanceTest do
     {issues, collect(ref, :observed), collect(ref, :diagnostic)}
   end
 
-  defp module_of(%{"afterEvaluation" => %{"type" => type, "set" => set}}, index) do
+  # A module is an afterEvaluation with type and set, and anything else fails the case, since
+  # a module the runner would build without it is not the module the case means.
+  defp module_of(spec, index) do
+    unless Map.keys(spec) == ["afterEvaluation"] and
+             Enum.sort(Map.keys(spec["afterEvaluation"])) == ["set", "type"],
+           do: flunk("the runner cannot build the module #{inspect(spec)}")
+
+    %{"type" => type, "set" => set} = spec["afterEvaluation"]
     fields = Enum.map(set, fn {field, value} -> {field_of(field), value} end)
 
     %Featurevisor.Module{
@@ -82,8 +89,6 @@ defmodule FeaturevisorSchemas.EvaluationsConformanceTest do
       end
     }
   end
-
-  defp module_of(spec, _index), do: flunk("the runner cannot build the module #{inspect(spec)}")
 
   defp field_of("reason"), do: :reason
   defp field_of(field), do: flunk("the runner cannot set #{inspect(field)} on an evaluation")

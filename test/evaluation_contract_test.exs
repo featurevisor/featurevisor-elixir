@@ -73,7 +73,7 @@ defmodule Featurevisor.EvaluationContractTest do
 
     f =
       Featurevisor.create_featurevisor(
-        datafile: datafile(),
+        datafile: Keyword.get_lazy(options, :datafile, &datafile/0),
         log_level: Keyword.get(options, :log_level, :error),
         context: %{"userId" => "user-1", "user" => %{"country" => "nl"}},
         on_diagnostic: &send(parent, {:diagnostic, &1})
@@ -666,6 +666,22 @@ defmodule Featurevisor.EvaluationContractTest do
              )
     end
 
+    test "an evaluation that fails in after_evaluation is named by the request" do
+      {_f, api} =
+        setup_instance([
+          %Module{name: "renaming", after_evaluation: fn e, _ -> %{e | key: "renamed"} end},
+          observer("audit", %{
+            after_evaluation: fn evaluation, _options ->
+              if evaluation.key == "renamed", do: raise("after failed"), else: evaluation
+            end
+          })
+        ])
+
+      evaluation = api.evaluate.(%{type: "test", key: "first"}, fn _ -> %{reason: "answered"} end)
+      assert %Evaluation{type: "test", key: "first", reason: :error} = evaluation
+      assert observed() == [{"test", "first", "error", :application}]
+    end
+
     test "a package's evaluations from many processes answer each in its own session" do
       {_f, api} = setup_instance([observer()])
 
@@ -975,6 +991,65 @@ defmodule Featurevisor.EvaluationContractTest do
       assert length(diagnostics("evaluation_error")) == 6
     end
 
+    test "a dependency that cannot be evaluated fails the call once, and is seen through it" do
+      datafile =
+        datafile()
+        |> put_in(["features", "unsafe"], %{
+          "hash" => "f7",
+          "bucketBy" => "userId",
+          "traffic" => [
+            %{
+              "key" => "proto",
+              "conditions" => [
+                %{
+                  "variable" => "settings",
+                  "path" => ["__proto__"],
+                  "operator" => "equals",
+                  "value" => 1
+                }
+              ],
+              "percentage" => 100_000
+            }
+          ]
+        })
+        |> put_in(["features", "top"], %{
+          "hash" => "f8",
+          "bucketBy" => "userId",
+          "traffic" => [
+            %{"key" => "x", "conditions" => [%{"feature" => "unsafe"}], "percentage" => 100_000}
+          ]
+        })
+        |> put_in(["variables", "settings"], %{"type" => "object", "defaultValue" => %{"a" => 1}})
+        |> put_in(["variables", "inner"], %{
+          "type" => "object",
+          "compose" => [%{"key" => "__proto__", "variable" => "theme"}]
+        })
+        |> put_in(["variables", "outer"], %{
+          "type" => "object",
+          "compose" => [%{"key" => "a", "variable" => "inner"}]
+        })
+
+      {f, _api} = setup_instance([observer()], datafile: datafile)
+
+      # A comparison at an unsafe path, in a feature another reads.
+      refute Featurevisor.enabled?(f, "top")
+
+      assert observed() == [
+               {"variable", "settings", "variable_default", :dependency},
+               {"flag", "top", "error", :application}
+             ]
+
+      assert [_] = diagnostics("evaluation_error")
+
+      # A composition that cannot be read, in a variable another composes.
+      outer = Featurevisor.evaluate_global_variable(f, "outer")
+      assert outer.reason == :error
+      assert Exception.message(outer.error) == "Invalid composition property"
+      assert observed() == [{"variable", "outer", "error", :application}]
+      assert [failure] = diagnostics("evaluation_error")
+      assert failure.details["variableKey"] == "outer"
+    end
+
     test "a reason a module gives as text reaches diagnostics as it is" do
       {f, _api} =
         setup_instance(
@@ -1070,6 +1145,65 @@ defmodule Featurevisor.EvaluationContractTest do
         refute_received {:after, _}
         Featurevisor.close(f)
       end
+    end
+  end
+
+  describe "a dependency two evaluations read" do
+    test "is evaluated and observed once for each of them" do
+      parent = self()
+
+      reads_paid = fn hash ->
+        %{
+          "hash" => hash,
+          "bucketBy" => "userId",
+          "traffic" => [
+            %{"key" => "x", "conditions" => [%{"feature" => "paid"}], "percentage" => 100_000}
+          ]
+        }
+      end
+
+      datafile =
+        datafile()
+        |> put_in(["features", "left"], reads_paid.("f9"))
+        |> put_in(["features", "right"], reads_paid.("f10"))
+        |> put_in(["features", "both"], %{
+          "hash" => "f11",
+          "bucketBy" => "userId",
+          "traffic" => [
+            %{
+              "key" => "x",
+              "conditions" => [%{"feature" => "left"}, %{"feature" => "right"}],
+              "percentage" => 100_000
+            }
+          ]
+        })
+
+      {f, _api} =
+        setup_instance(
+          [
+            observer("audit", %{
+              after_evaluation: fn evaluation, _options ->
+                send(parent, {:after, evaluation.key})
+                evaluation
+              end
+            })
+          ],
+          datafile: datafile
+        )
+
+      assert Featurevisor.enabled?(f, "both")
+
+      # A module may answer a shared dependency differently for each evaluation that reads it.
+      assert observed() == [
+               {"flag", "paid", "rule", :dependency},
+               {"flag", "left", "rule", :dependency},
+               {"flag", "paid", "rule", :dependency},
+               {"flag", "right", "rule", :dependency},
+               {"flag", "both", "rule", :application}
+             ]
+
+      for key <- ["paid", "left", "paid", "right", "both"], do: assert_received({:after, ^key})
+      refute_received {:after, _}
     end
   end
 

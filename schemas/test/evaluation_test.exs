@@ -171,6 +171,27 @@ defmodule FeaturevisorSchemas.EvaluationTest do
              FeaturevisorSchemas.validate(s, "signUp", %{"email" => "ada@example.com"})
   end
 
+  test "a module that returns a new evaluation keeps the validation's reason and details" do
+    # A module changes an evaluation by returning a new one, copied whole, reason text included.
+    s =
+      setup_schemas(
+        after_evaluation: fn evaluation, _options ->
+          struct!(Featurevisor.Evaluation, Map.from_struct(evaluation))
+        end
+      )
+
+    assert FeaturevisorSchemas.validate(s, "signUp", %{"email" => "ada@example.com"}) ==
+             {:ok, %{"email" => "ada@example.com"}}
+
+    assert {:error, [%{path: ["email"], code: "minLength"}]} =
+             FeaturevisorSchemas.validate(s, "signUp", %{"email" => "a"})
+
+    assert [
+             %{reason: "valid", details: %{valid: true, hash: "s1"}},
+             %{reason: "invalid", details: %{issues: [%{path: ["email"], code: "minLength"}]}}
+           ] = observed()
+  end
+
   test "an after_evaluation that answers no evaluation fails the value closed" do
     s = setup_schemas(after_evaluation: fn _evaluation, _options -> nil end)
 
