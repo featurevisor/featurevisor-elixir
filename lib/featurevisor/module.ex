@@ -62,4 +62,22 @@ defmodule Featurevisor.Module do
   @doc false
   # The modules that observe, kept beside the others so a getter checks one list.
   def observers(modules), do: Enum.filter(modules, &(&1.observe_evaluation != nil))
+
+  @doc false
+  # Calls a module's hook, raising what it throws or exits with as a CallbackError, so an
+  # evaluation fails the same way whatever the hook did, and the session remembers it.
+  def call(hook, argument) do
+    hook.(argument)
+  catch
+    kind, reason when kind in [:throw, :exit] ->
+      reraise Featurevisor.CallbackError.wrap(kind, reason, __STACKTRACE__), __STACKTRACE__
+  end
+
+  @doc false
+  def call(hook, first, second) do
+    hook.(first, second)
+  catch
+    kind, reason when kind in [:throw, :exit] ->
+      reraise Featurevisor.CallbackError.wrap(kind, reason, __STACKTRACE__), __STACKTRACE__
+  end
 end

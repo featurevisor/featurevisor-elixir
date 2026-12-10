@@ -513,12 +513,13 @@ defmodule Featurevisor.EvaluationContractTest do
 
       assert Enum.map(answers, & &1.reason) == List.duplicate(:error, 5)
 
+      # Every error is an exception, a thrown or exited term wrapped in a CallbackError.
       assert Enum.map(answers, & &1.error) == [
                %RuntimeError{message: "callback failed"},
-               :callback_failed,
-               :callback_failed,
+               %Featurevisor.CallbackError{kind: :throw, reason: :callback_failed},
+               %Featurevisor.CallbackError{kind: :exit, reason: :callback_failed},
                %RuntimeError{message: "before failed"},
-               :after_failed
+               %Featurevisor.CallbackError{kind: :exit, reason: :after_failed}
              ]
 
       assert length(diagnostics("evaluation_error")) == 5
@@ -628,6 +629,117 @@ defmodule Featurevisor.EvaluationContractTest do
         expected = if rem(index, 2) == 0, do: :error, else: "answered"
         assert evaluation.reason == expected
       end
+    end
+  end
+
+  describe "failed evaluations" do
+    test "observers get the context after before_evaluation, and a redirected global variable's key" do
+      parent = self()
+
+      {f, _api} =
+        setup_instance([
+          %Module{
+            name: "regional",
+            before_evaluation: fn options ->
+              options = Map.update!(options, :context, &Map.put(&1, "region", "eu"))
+
+              if options.type == :variable and options.variable_key == "theme" and
+                   is_nil(options[:feature_key]),
+                 do: %{options | variable_key: "legacy"},
+                 else: options
+            end,
+            after_evaluation: fn evaluation, _options ->
+              if Process.get(:fail_after), do: raise("after failed")
+              evaluation
+            end,
+            observe_evaluation: fn evaluation, options ->
+              send(parent, {:observed, "audit", seen(evaluation, options)})
+              send(parent, {:region, options.context["region"]})
+            end
+          }
+        ])
+
+      # A dependency cycle, an after_evaluation that raises, and a redirected global
+      # variable whose after_evaluation raises.
+      refute Featurevisor.enabled?(f, "loop")
+      Process.put(:fail_after, true)
+      refute Featurevisor.enabled?(f, "paid")
+      assert Featurevisor.evaluate_global_variable(f, "theme").variable_key == "legacy"
+
+      assert observed() == [
+               {"flag", "loop", "error", :application},
+               {"flag", "paid", "error", :application},
+               {"variable", "legacy", "error", :application}
+             ]
+
+      for _ <- 1..3, do: assert_received({:region, "eu"})
+    end
+
+    test "a dependency whose module raises is observed as an error, before the one that asked" do
+      {f, _api} =
+        setup_instance([
+          observer("audit", %{
+            before_evaluation: fn options ->
+              if options.type == :flag and options.feature_key == "paid" and
+                   options[:dependency_of],
+                 do: raise("boom"),
+                 else: options
+            end
+          })
+        ])
+
+      refute Featurevisor.enabled?(f, "checkout")
+
+      assert observed() == [
+               {"flag", "paid", "error", :dependency},
+               {"flag", "checkout", "no_match", :application}
+             ]
+
+      assert [_] = diagnostics("evaluation_error")
+    end
+
+    test "a module's hook that throws or exits fails the getter, observed, as one that raises" do
+      for {phase, failure} <- [before: :throw, before: :exit, after: :throw, bucket: :exit] do
+        fail = fn ->
+          if failure == :throw, do: throw(:nope), else: exit(:nope)
+        end
+
+        hooks =
+          case phase do
+            :before -> %{before_evaluation: fn _options -> fail.() end}
+            :after -> %{after_evaluation: fn _evaluation, _options -> fail.() end}
+            :bucket -> %{bucket_value: fn _options -> fail.() end}
+          end
+
+        {f, _api} = setup_instance([observer("audit", hooks)])
+
+        evaluation = Featurevisor.evaluate_flag(f, "paid")
+        assert evaluation.reason == :error
+        assert %Featurevisor.CallbackError{kind: ^failure, reason: :nope} = evaluation.error
+        assert observed() == [{"flag", "paid", "error", :application}]
+        assert [_] = diagnostics("evaluation_error")
+
+        global = Featurevisor.evaluate_global_variable(f, "theme")
+
+        if phase in [:before, :after],
+          do: assert(%Featurevisor.CallbackError{kind: ^failure} = global.error),
+          else: assert(global.reason == :variable_default)
+
+        Featurevisor.close(f)
+        observed()
+        diagnostics("evaluation_error")
+      end
+    end
+
+    test "a read keeps going past a before_evaluation that throws, as past one that raises" do
+      {_f, api} =
+        setup_instance([%Module{name: "thrower", before_evaluation: fn _ -> throw(:no) end}])
+
+      assert api.read.(%{type: "test", key: "first"}, fn scope ->
+               PackageEvaluationScope.match_conditions(scope, "*")
+             end)
+
+      assert [_] = diagnostics("evaluation_error")
     end
   end
 end

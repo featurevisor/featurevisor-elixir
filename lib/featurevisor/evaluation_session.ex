@@ -41,10 +41,23 @@ defmodule Featurevisor.EvaluationSession do
     end
   end
 
-  def update_current(session, options) do
+  # The identity the modules' before_evaluation left, and, with keep_context, the context
+  # they left, which observers of a failed evaluation get.
+  def update_current(session, options, keep_context \\ false) do
     current = identity(options)
     [{:active, [frame | ancestors]}] = :ets.lookup(session, :active)
-    :ets.insert(session, {:active, [%{frame | current: current} | ancestors]})
+    frame = %{frame | current: current}
+    frame = if keep_context, do: Map.put(frame, :context, options.context), else: frame
+    :ets.insert(session, {:active, [frame | ancestors]})
+  end
+
+  # The frame of the evaluation that failed last in this session, once: its identity after
+  # before_evaluation, `current`, and the context kept with it, if any.
+  def failed(session) do
+    case :ets.take(session, :failed_frame) do
+      [{:failed_frame, frame}] -> frame
+      [] -> nil
+    end
   end
 
   def bypass_memo(session) do
@@ -122,6 +135,8 @@ defmodule Featurevisor.EvaluationSession do
               session,
               {:pending_error, {identity, requester, if(frame.memoable, do: key, else: nil)}}
             )
+
+            :ets.insert(session, {:failed_frame, frame})
 
             reraise error, __STACKTRACE__
         after

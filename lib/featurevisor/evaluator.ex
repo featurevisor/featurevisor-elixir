@@ -74,7 +74,8 @@ defmodule Featurevisor.Evaluator do
             do: refresh_inherited_sticky(options, options, false, false),
             else: before_modules(options)
 
-        if options.modules != [], do: EvaluationSession.update_current(options.session, options)
+        if options.modules != [],
+          do: EvaluationSession.update_current(options.session, options, observe != nil)
 
         evaluation = evaluate(options)
         evaluation = apply_default(evaluation, options)
@@ -94,7 +95,12 @@ defmodule Featurevisor.Evaluator do
         evaluation =
           Enum.reduce(modules, evaluation, fn module, current ->
             if module.after_evaluation,
-              do: module.after_evaluation.(current, Map.drop(after_options, @private_options)),
+              do:
+                Featurevisor.Module.call(
+                  module.after_evaluation,
+                  current,
+                  Map.drop(after_options, @private_options)
+                ),
               else: current
           end)
 
@@ -133,9 +139,20 @@ defmodule Featurevisor.Evaluator do
         "evaluation_error"
       )
 
-      # The context the evaluation began with, since its modules did not all finish.
-      if observe, do: observe.({evaluation, options.context, nil})
+      # Read whether or not anyone observes, so the session keeps no failed frame for later.
+      context = failed_context(options)
+      if observe, do: observe.({evaluation, context, nil})
       evaluation
+  end
+
+  @doc false
+  # The context observers of a failed evaluation get: the one its before_evaluation modules
+  # left, kept in the session's frame, or the one it began with when they did not finish.
+  def failed_context(options) do
+    case EvaluationSession.failed(options.session) do
+      %{context: context} -> context
+      _ -> options.context
+    end
   end
 
   # The after phase's snapshot, when no module ran in it and nothing reports after it.
@@ -149,7 +166,9 @@ defmodule Featurevisor.Evaluator do
         original_options.modules,
         Map.drop(original_options, @private_options),
         fn module, current ->
-          if module.before_evaluation, do: module.before_evaluation.(current), else: current
+          if module.before_evaluation,
+            do: Featurevisor.Module.call(module.before_evaluation, current),
+            else: current
         end
       )
 
@@ -583,7 +602,7 @@ defmodule Featurevisor.Evaluator do
       Enum.reduce(options.state_source.().evaluation_modules, bucket_key, fn module, value ->
         if module.bucket_key,
           do:
-            module.bucket_key.(%{
+            Featurevisor.Module.call(module.bucket_key, %{
               feature_key: options.feature_key,
               context: options.context,
               bucket_by: feature["bucketBy"],
@@ -598,7 +617,7 @@ defmodule Featurevisor.Evaluator do
       Enum.reduce(options.state_source.().evaluation_modules, bucket_value, fn module, value ->
         if module.bucket_value,
           do:
-            module.bucket_value.(%{
+            Featurevisor.Module.call(module.bucket_value, %{
               feature_key: options.feature_key,
               bucket_key: bucket_key,
               context: options.context,

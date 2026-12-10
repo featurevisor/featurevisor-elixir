@@ -464,7 +464,7 @@ defmodule Featurevisor do
                   )
 
             if snap.evaluation_modules != [],
-              do: EvaluationSession.update_current(session, evaluation_options)
+              do: EvaluationSession.update_current(session, evaluation_options, observe != nil)
 
             resolved_key = evaluation_options.variable_key
 
@@ -561,7 +561,7 @@ defmodule Featurevisor do
             evaluation =
               Enum.reduce(modules, evaluation, fn module, current ->
                 if module.after_evaluation,
-                  do: module.after_evaluation.(current, after_options),
+                  do: Module.call(module.after_evaluation, current, after_options),
                   else: current
               end)
 
@@ -598,10 +598,14 @@ defmodule Featurevisor do
                options[:__prerequisite] == true,
              do: reraise(error, __STACKTRACE__)
 
+          # The variable and the context the modules' before_evaluation left, when they did.
+          failed = EvaluationSession.failed(session)
+          resolved = (failed && failed.current[:variable_key]) || variable_key
+
           evaluation = %Featurevisor.Evaluation{
             type: :variable,
-            key: variable_key,
-            variable_key: variable_key,
+            key: resolved,
+            variable_key: resolved,
             reason: :error,
             error: error
           }
@@ -621,7 +625,9 @@ defmodule Featurevisor do
             details: Featurevisor.Evaluation.to_map(evaluation)
           })
 
-          if observe, do: observe.({evaluation, memo_options.context, nil})
+          if observe,
+            do: observe.({evaluation, (failed && failed[:context]) || memo_options.context, nil})
+
           evaluation
       end
     end)
@@ -642,7 +648,7 @@ defmodule Featurevisor do
         ]),
         fn module, current ->
           if module.before_evaluation,
-            do: module.before_evaluation.(current),
+            do: Module.call(module.before_evaluation, current),
             else: current
         end
       )
@@ -1035,7 +1041,9 @@ defmodule Featurevisor do
               details: Featurevisor.Evaluation.to_map(evaluation)
             })
 
-            if observe, do: observe.({evaluation, evaluation_options.context, nil})
+            context = Evaluator.failed_context(evaluation_options)
+            if observe, do: observe.({evaluation, context, nil})
+
             evaluation
           end
       end
@@ -1093,7 +1101,7 @@ defmodule Featurevisor do
         code: "module_observer_error",
         message: "observeEvaluation failed",
         moduleName: module.name,
-        originalError: Exception.normalize(kind, reason, stacktrace),
+        originalError: Featurevisor.CallbackError.wrap(kind, reason, stacktrace),
         details: %{type: evaluation.type, key: evaluation.key}
       })
     end
@@ -1736,7 +1744,7 @@ defmodule Featurevisor do
     result =
       Enum.reduce(snap.evaluation_modules, public, fn current_module, current ->
         if current_module.before_evaluation,
-          do: current_module.before_evaluation.(current),
+          do: Module.call(current_module.before_evaluation, current),
           else: current
       end)
 
@@ -1965,7 +1973,7 @@ defmodule Featurevisor do
       type: type,
       key: key,
       reason: :error,
-      error: Exception.normalize(kind, reason, stacktrace)
+      error: Featurevisor.CallbackError.wrap(kind, reason, stacktrace)
     }
   end
 
