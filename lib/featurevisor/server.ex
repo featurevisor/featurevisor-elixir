@@ -390,10 +390,7 @@ defmodule Featurevisor.Server do
   end
 
   defp use_snapshot(table, snap, fun) do
-    current = snapshot(table)
-
-    if current.regex_cache == snap.regex_cache and
-         current.sticky_table == snap.sticky_table and not current.closed do
+    if unchanged?(table, snap) or current?(snapshot(table), snap) do
       try do
         fun.(snap)
       after
@@ -405,6 +402,20 @@ defmodule Featurevisor.Server do
       StickyStore.unpin(snap.sticky_table)
       with_snapshot(table, fun)
     end
+  end
+
+  # Whether the snapshot is still the published one, by its generation, which every update
+  # moves, so a getter copies the snapshot out of the table once rather than twice. Published
+  # but not yet numbered, a snapshot reads as changed, and the full check below decides.
+  defp unchanged?(table, snap) do
+    :ets.lookup_element(table, :generation, 2) == snap.generation
+  rescue
+    ArgumentError -> false
+  end
+
+  defp current?(current, snap) do
+    current.regex_cache == snap.regex_cache and current.sticky_table == snap.sticky_table and
+      not current.closed
   end
 
   defp pin(table) do
