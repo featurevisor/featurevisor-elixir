@@ -844,6 +844,62 @@ defmodule Featurevisor.EvaluationContractTest do
       end
     end
 
+    test "one that fails while evaluating never reaches after_evaluation, keeps the call's default and reports once" do
+      parent = self()
+
+      for failure <- [:raise, :throw, :exit] do
+        {f, _api} =
+          setup_instance([
+            observer("audit", %{
+              bucket_key: fn _options ->
+                case failure do
+                  :raise -> raise "bucket key failed"
+                  :throw -> throw(:bucket_key_failed)
+                  :exit -> exit(:bucket_key_failed)
+                end
+              end,
+              after_evaluation: fn evaluation, _options ->
+                send(parent, {:after, evaluation.type, evaluation.reason})
+                evaluation
+              end
+            })
+          ])
+
+        refute Featurevisor.enabled?(f, "paid")
+
+        assert Featurevisor.get_variation(f, "plain", %{}, %{default_variation_value: "fallback"}) ==
+                 "fallback"
+
+        assert Featurevisor.get_variable(f, "plain", "limit", %{}, %{default_variable_value: 7}) ==
+                 7
+
+        variation = Featurevisor.evaluate_variation(f, "plain")
+        assert %Evaluation{type: :variation, key: "plain", reason: :error} = variation
+
+        # The variation fails with its flag's error, reported once for the read.
+        assert variation.error ==
+                 Featurevisor.evaluate_flag(f, "plain").error
+
+        refute_received {:after, _, _}
+
+        assert observed() == [
+                 {"flag", "paid", "error", :application},
+                 {"variation", "plain", "error", :application},
+                 {"variable", "plain", "error", :application},
+                 {"variation", "plain", "error", :application},
+                 {"flag", "plain", "error", :application}
+               ]
+
+        assert length(diagnostics("evaluation_error")) == 5
+
+        # A global variable buckets nothing, so its after_evaluation still runs.
+        assert Featurevisor.get_global_variable(f, "theme") == "light"
+        assert_received {:after, :variable, :variable_default}
+        assert observed() == [{"variable", "theme", "variable_default", :application}]
+        Featurevisor.close(f)
+      end
+    end
+
     test "a read keeps going past a before_evaluation that throws, as past one that raises" do
       {_f, api} =
         setup_instance([%Module{name: "thrower", before_evaluation: fn _ -> throw(:no) end}])

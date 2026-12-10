@@ -79,10 +79,15 @@ defmodule Featurevisor.Evaluator do
           do: EvaluationSession.update_current(options.session, options, observe != nil)
 
         evaluation = evaluate(options)
+        # Default values apply to an evaluation that failed while evaluating too.
         evaluation = apply_default(evaluation, options)
 
         current = options.state_source.()
-        modules = current.evaluation_modules
+
+        # Only an evaluation that completes goes to after_evaluation: one that failed while
+        # evaluating, such as when a bucket_key hook raised, is seen by observers alone, as
+        # every failure is.
+        modules = if evaluation.reason == :error, do: [], else: current.evaluation_modules
 
         after_options =
           if modules == [],
@@ -235,7 +240,35 @@ defmodule Featurevisor.Evaluator do
 
   defp apply_default(evaluation, _), do: evaluation
 
+  # The evaluation, or one with reason :error for what failed while evaluating, reported once.
   defp evaluate(options) do
+    evaluate_unguarded(options)
+  rescue
+    error in [RequirementCycleError, RequirementError] ->
+      reraise error, __STACKTRACE__
+
+    error ->
+      evaluation = %Evaluation{
+        type: options.type,
+        key: options.feature_key,
+        feature_key: options.feature_key,
+        variable_key: options[:variable_key],
+        reason: :error,
+        error: error
+      }
+
+      report_evaluation(
+        options.report,
+        evaluation,
+        "Error during evaluation",
+        :error,
+        "evaluation_error"
+      )
+
+      evaluation
+  end
+
+  defp evaluate_unguarded(options) do
     type = options.type
     feature_key = options.feature_key
     variable_key = options[:variable_key]
@@ -267,35 +300,14 @@ defmodule Featurevisor.Evaluator do
 
         evaluation
     end
-  rescue
-    error in [RequirementCycleError, RequirementError] ->
-      reraise error, __STACKTRACE__
-
-    error ->
-      evaluation = %Evaluation{
-        type: options.type,
-        key: options.feature_key,
-        feature_key: options.feature_key,
-        variable_key: options[:variable_key],
-        reason: :error,
-        error: error
-      }
-
-      report_evaluation(
-        options.report,
-        evaluation,
-        "Error during evaluation",
-        :error,
-        "evaluation_error"
-      )
-
-      evaluation
   end
 
   defp enabled_dependency(%{type: :flag}), do: :continue
 
+  # The flag a variation or a variable reads first. A flag that fails raises, so this
+  # evaluation fails with its error and reports it once.
   defp enabled_dependency(options) do
-    flag = evaluate(%{options | type: :flag})
+    flag = evaluate_unguarded(%{options | type: :flag})
     if flag.enabled == false, do: {:return, disabled_evaluation(options)}, else: :continue
   end
 

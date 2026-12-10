@@ -89,6 +89,7 @@ defmodule Featurevisor.ObservationsConformanceTest do
   @known %{
     "beforeEvaluation" => ["context", "throwFor", "featureKey"],
     "afterEvaluation" => ["type", "set"],
+    "bucketKey" => ["throws"],
     "observeEvaluation" => ["throws"]
   }
 
@@ -152,6 +153,13 @@ defmodule Featurevisor.ObservationsConformanceTest do
                   else: evaluation
               end
           }
+      end
+
+    module =
+      case spec["bucketKey"] do
+        nil -> module
+        %{"throws" => true} -> %{module | bucket_key: fn _options -> raise "bucketKey failed" end}
+        other -> flunk("the runner cannot build bucketKey #{inspect(other)}")
       end
 
     case spec["observeEvaluation"] do
