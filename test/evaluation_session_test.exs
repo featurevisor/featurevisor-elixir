@@ -810,7 +810,7 @@ defmodule Featurevisor.EvaluationSessionTest do
         :ok
       end)
 
-      keys = for {{:memo, key}, _} <- :ets.tab2list(session), do: key
+      keys = Featurevisor.EvaluationSession.memo_keys(session)
       assert length(keys) == if(scope == :child, do: 4, else: 3)
       assert Enum.all?(keys, &(byte_size(&1) < 512))
       Featurevisor.EvaluationSession.close(session)
@@ -883,7 +883,7 @@ defmodule Featurevisor.EvaluationSessionTest do
     assert_receive {:token_read, 1}
     assert_receive {:token_read, 2}
     refute_receive {:token_read, _}
-    keys = for {{:memo, key}, _} <- :ets.tab2list(session), do: key
+    keys = Featurevisor.EvaluationSession.memo_keys(session)
     assert length(keys) == 2
     assert Enum.all?(keys, &(byte_size(&1) < 512))
     Featurevisor.EvaluationSession.close(session)

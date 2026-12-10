@@ -25,18 +25,31 @@ end
 defmodule Featurevisor.EvaluationSession do
   @moduledoc false
 
-  # The table belongs to one public evaluation. It is passed only to internal
-  # prerequisite reads and is deleted when that evaluation finishes.
-  def new, do: :ets.new(__MODULE__, [:set, :private])
+  # A session belongs to one public evaluation and lives in the process dictionary of the
+  # process running it, under keys holding its reference, deleted when the evaluation ends.
+  # It is passed only to internal prerequisite reads. A table of its own per evaluation
+  # cost about 0.6 microseconds of a 10 microsecond flag read to create and delete, and
+  # copied every frame and memo value in and out.
+  @parts [:active, :segments, :memo, :pending_error, :failed_frame]
+
+  def new, do: make_ref()
 
   def close(session) do
-    Process.delete({__MODULE__, session, :borrowed})
-    :ets.delete(session)
+    for part <- @parts, do: Process.delete({__MODULE__, session, part})
+    :ok
   end
 
+  defp get(session, part, default \\ nil), do: Process.get({__MODULE__, session, part}, default)
+  defp put(session, part, value), do: Process.put({__MODULE__, session, part}, value)
+  defp take(session, part), do: Process.delete({__MODULE__, session, part})
+
+  @doc false
+  # The fingerprints the session remembers, for tests of its bounds.
+  def memo_keys(session), do: Map.keys(get(session, :memo, %{}))
+
   def dependency_of(session) do
-    case :ets.lookup(session, :active) do
-      [{:active, [parent | _]}] -> parent.current
+    case get(session, :active) do
+      [parent | _] -> parent.current
       _ -> nil
     end
   end
@@ -45,24 +58,19 @@ defmodule Featurevisor.EvaluationSession do
   # they left, which observers of a failed evaluation get.
   def update_current(session, options, keep_context \\ false) do
     current = identity(options)
-    [{:active, [frame | ancestors]}] = :ets.lookup(session, :active)
+    [frame | ancestors] = get(session, :active)
     frame = %{frame | current: current}
     frame = if keep_context, do: Map.put(frame, :context, options.context), else: frame
-    :ets.insert(session, {:active, [frame | ancestors]})
+    put(session, :active, [frame | ancestors])
   end
 
   # The frame of the evaluation that failed last in this session, once: its identity after
   # before_evaluation, `current`, and the context kept with it, if any.
-  def failed(session) do
-    case :ets.take(session, :failed_frame) do
-      [{:failed_frame, frame}] -> frame
-      [] -> nil
-    end
-  end
+  def failed(session), do: take(session, :failed_frame)
 
   def bypass_memo(session) do
-    [{:active, [frame | ancestors]}] = :ets.lookup(session, :active)
-    :ets.insert(session, {:active, [%{frame | memoable: false} | ancestors]})
+    [frame | ancestors] = get(session, :active)
+    put(session, :active, [%{frame | memoable: false} | ancestors])
   end
 
   # Runs fun in a frame of its own, or answers from the session's memo. With observe, fun
@@ -72,11 +80,7 @@ defmodule Featurevisor.EvaluationSession do
   def run(session, options, prerequisite, fun, observe \\ nil) do
     identity = identity(options)
 
-    active =
-      case :ets.lookup(session, :active) do
-        [{:active, stack}] -> stack
-        _ -> []
-      end
+    active = get(session, :active, [])
 
     if Enum.any?(active, &(&1.identity == identity or &1.current == identity)),
       do: raise(Featurevisor.RequirementCycleError)
@@ -88,17 +92,12 @@ defmodule Featurevisor.EvaluationSession do
     requester = dependency_of(session)
     key = if prerequisite, do: fingerprint(identity, requester, options), else: nil
 
-    if key && :ets.member(session, {:memo, key}) do
-      [{_, value}] = :ets.lookup(session, {:memo, key})
+    remembered = if key, do: Map.fetch(get(session, :memo, %{}), key), else: :error
 
-      if value == :borrowed,
-        do: Map.fetch!(Process.get({__MODULE__, session, :borrowed}), key),
-        else: value
+    if remembered != :error do
+      elem(remembered, 1)
     else
-      :ets.insert(
-        session,
-        {:active, [%{identity: identity, current: identity, memoable: true} | active]}
-      )
+      put(session, :active, [%{identity: identity, current: identity, memoable: true} | active])
 
       computed =
         try do
@@ -119,7 +118,7 @@ defmodule Featurevisor.EvaluationSession do
           result = if observe, do: elem(answer, 0), else: answer
           result = if prerequisite, do: normalize_getter(result, options), else: result
 
-          [{:active, [frame | _]}] = :ets.lookup(session, :active)
+          [frame | _] = get(session, :active)
 
           if frame.memoable && key && key == fingerprint(identity, requester, options) do
             if minimal = minimal(result, options[:dependency_purpose]),
@@ -129,18 +128,13 @@ defmodule Featurevisor.EvaluationSession do
           if observe, do: {result, answer}, else: result
         rescue
           error ->
-            [{:active, [frame | _]}] = :ets.lookup(session, :active)
-
-            :ets.insert(
-              session,
-              {:pending_error, {identity, requester, if(frame.memoable, do: key, else: nil)}}
-            )
-
-            :ets.insert(session, {:failed_frame, frame})
+            [frame | _] = get(session, :active)
+            put(session, :pending_error, {identity, requester, if(frame.memoable, do: key)})
+            put(session, :failed_frame, frame)
 
             reraise error, __STACKTRACE__
         after
-          :ets.insert(session, {:active, active})
+          put(session, :active, active)
         end
 
       if observe do
@@ -155,11 +149,10 @@ defmodule Featurevisor.EvaluationSession do
 
   def remember(session, options, result, true) do
     identity = identity(options)
-    pending = :ets.lookup(session, :pending_error)
-    :ets.delete(session, :pending_error)
+    pending = take(session, :pending_error)
     key = fingerprint(identity, dependency_of(session), options)
 
-    if pending == [{:pending_error, {identity, dependency_of(session), key}}] && key &&
+    if pending == {identity, dependency_of(session), key} && key &&
          minimal(result, options[:dependency_purpose]),
        do:
          put_memo(
@@ -174,15 +167,9 @@ defmodule Featurevisor.EvaluationSession do
 
   def remember(_session, _options, _result, _prerequisite), do: :ok
 
-  # BEAM values are immutable. Keep composition values on this request's heap,
-  # avoiding the deep term copy which an ETS value insertion would introduce.
-  defp put_memo(session, key, value, :composition) do
-    cache_key = {__MODULE__, session, :borrowed}
-    Process.put(cache_key, Map.put(Process.get(cache_key, %{}), key, value))
-    :ets.insert(session, {{:memo, key}, :borrowed})
-  end
-
-  defp put_memo(session, key, value, _purpose), do: :ets.insert(session, {{:memo, key}, value})
+  # BEAM values are immutable, so the memo keeps every value on this request's heap as it is.
+  defp put_memo(session, key, value, _purpose),
+    do: put(session, :memo, Map.put(get(session, :memo, %{}), key, value))
 
   defp identity(options) do
     %{type: options.type}
@@ -215,17 +202,8 @@ defmodule Featurevisor.EvaluationSession do
   end
 
   def segment(session, key, fun) do
-    active =
-      case :ets.lookup(session, :segments) do
-        [{_, values}] -> values
-        _ -> []
-      end
-
-    frames =
-      case :ets.lookup(session, :active) do
-        [{_, values}] -> length(values)
-        _ -> 0
-      end
+    active = get(session, :segments, [])
+    frames = length(get(session, :active, []))
 
     if key in active, do: raise(Featurevisor.RequirementCycleError)
 
@@ -233,21 +211,16 @@ defmodule Featurevisor.EvaluationSession do
       do:
         raise(Featurevisor.RequirementCycleError, message: "Evaluation dependency depth exceeded")
 
-    :ets.insert(session, {:segments, [key | active]})
+    put(session, :segments, [key | active])
 
     try do
       fun.()
     after
-      :ets.insert(session, {:segments, active})
+      put(session, :segments, active)
     end
   end
 
-  defp segment_depth(session) do
-    case :ets.lookup(session, :segments) do
-      [{_, values}] -> length(values)
-      _ -> 0
-    end
-  end
+  defp segment_depth(session), do: length(get(session, :segments, []))
 
   defp minimal(%Featurevisor.Evaluation{} = evaluation, :composition),
     do: minimal_json(evaluation)
