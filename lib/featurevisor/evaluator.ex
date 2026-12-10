@@ -7,8 +7,7 @@ defmodule Featurevisor.Evaluator do
     Evaluation,
     EvaluationSession,
     RequirementCycleError,
-    RequirementError,
-    StickyStore
+    RequirementError
   }
 
   @private_options [
@@ -56,15 +55,6 @@ defmodule Featurevisor.Evaluator do
         options
       end
 
-    options =
-      if options.modules == [] do
-        options
-      else
-        options
-        |> Map.update!(:sticky_features, &StickyStore.materialize/1)
-        |> Map.update!(:sticky_variables, &StickyStore.materialize/1)
-      end
-
     EvaluationSession.run(
       options.session,
       options,
@@ -89,14 +79,7 @@ defmodule Featurevisor.Evaluator do
         # every failure is.
         modules = if evaluation.reason == :error, do: [], else: current.evaluation_modules
 
-        after_options =
-          if modules == [],
-            do: options,
-            else:
-              options
-              |> Map.update!(:datafile, &Featurevisor.Server.materialize_datafile/1)
-              |> Map.update!(:sticky_features, &StickyStore.materialize/1)
-              |> Map.update!(:sticky_variables, &StickyStore.materialize/1)
+        after_options = options
 
         key = evaluation.key
 

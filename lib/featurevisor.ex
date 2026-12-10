@@ -428,8 +428,8 @@ defmodule Featurevisor do
           evaluation_options
         else
           Map.merge(evaluation_options, %{
-            sticky_features: StickyStore.materialize(options.__sticky_features_source.()),
-            sticky_variables: StickyStore.materialize(options.__sticky_variables_source.())
+            sticky_features: options.__sticky_features_source.(),
+            sticky_variables: options.__sticky_variables_source.()
           })
         end
 
@@ -551,10 +551,10 @@ defmodule Featurevisor do
                   :child_signature
                 ])
                 |> Map.put_new_lazy(:sticky_features, fn ->
-                  StickyStore.materialize(resolved_options.__sticky_features_source.())
+                  resolved_options.__sticky_features_source.()
                 end)
                 |> Map.put_new_lazy(:sticky_variables, fn ->
-                  StickyStore.materialize(resolved_options.__sticky_variables_source.())
+                  resolved_options.__sticky_variables_source.()
                 end)
               end
 
@@ -979,27 +979,15 @@ defmodule Featurevisor do
         feature_key: feature_key,
         variable_key: variable_key,
         context: effective_context(snap, context, options),
-        # Preserve ordinary maps in callback options. The common path without
-        # modules reads only the entity rows it actually needs.
-        datafile:
-          if(snap.evaluation_modules == [],
-            do: snap.datafile,
-            else: Server.materialize_datafile(snap.datafile)
-          ),
+        # Modules get the snapshot's own views, as a package's evaluation does, so a getter
+        # never copies the datafile. The views are read with Access.
+        datafile: snap.datafile,
         regex_cache: snap.regex_cache,
         report: reporter(instance),
         reports_debug: snap.reports_debug,
         modules: snap.evaluation_modules,
-        sticky_features:
-          if(snap.evaluation_modules == [],
-            do: options.__sticky_features_source.(),
-            else: StickyStore.materialize(options.__sticky_features_source.())
-          ),
-        sticky_variables:
-          if(snap.evaluation_modules == [],
-            do: options.__sticky_variables_source.(),
-            else: StickyStore.materialize(options.__sticky_variables_source.())
-          ),
+        sticky_features: options.__sticky_features_source.(),
+        sticky_variables: options.__sticky_variables_source.(),
         sticky_owner: true,
         sticky_features_token: options[:__sticky_features_token],
         sticky_variables_token: options[:__sticky_variables_token],

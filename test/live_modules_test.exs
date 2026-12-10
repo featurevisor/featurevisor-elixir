@@ -264,7 +264,7 @@ defmodule Featurevisor.LiveModulesTest do
         refute Map.has_key?(options, :sticky_owner)
         assert is_map(options.sticky_features) or is_nil(options.sticky_features)
         assert is_map(options.sticky_variables) or is_nil(options.sticky_variables)
-        if options[:feature_key], do: refute(is_struct(options.datafile["features"]))
+        if options[:feature_key], do: assert(options.datafile["features"][options.feature_key])
 
         if disable_gate and options[:feature_key] == "gate",
           do: %{evaluation | enabled: false},
