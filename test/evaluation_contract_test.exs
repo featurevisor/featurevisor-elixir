@@ -737,6 +737,36 @@ defmodule Featurevisor.EvaluationContractTest do
       assert_received {:region, nil}
     end
 
+    test "an after_evaluation that answers no evaluation fails it as a raise does" do
+      {f, api} =
+        setup_instance([
+          observer("empty", %{after_evaluation: fn _evaluation, _options -> nil end})
+        ])
+
+      evaluations = [
+        Featurevisor.evaluate_flag(f, "paid"),
+        Featurevisor.evaluate_global_variable(f, "theme"),
+        api.evaluate.(%{type: "test", key: "first"}, fn _scope -> %{reason: "answered"} end)
+      ]
+
+      for evaluation <- evaluations do
+        assert evaluation.reason == :error
+
+        assert %ArgumentError{message: "after_evaluation of empty returned no evaluation"} =
+                 evaluation.error
+      end
+
+      assert length(diagnostics("evaluation_error")) == 3
+
+      assert observed("empty") == [
+               {"flag", "paid", "error", :application},
+               {"variable", "theme", "error", :application},
+               {"test", "first", "error", :application}
+             ]
+
+      refute Featurevisor.enabled?(f, "paid")
+    end
+
     test "a dependency whose module raises is observed as an error, before the one that asked" do
       {f, _api} =
         setup_instance([

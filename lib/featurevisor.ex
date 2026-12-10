@@ -561,7 +561,7 @@ defmodule Featurevisor do
             evaluation =
               Enum.reduce(modules, evaluation, fn module, current ->
                 if module.after_evaluation,
-                  do: Module.call(module.after_evaluation, current, after_options),
+                  do: Module.after_evaluation(module, current, after_options),
                   else: current
               end)
 
@@ -1960,7 +1960,7 @@ defmodule Featurevisor do
         evaluation =
           Enum.reduce(modules, evaluation, fn module, current ->
             if module.after_evaluation,
-              do: module.after_evaluation.(current, options),
+              do: Module.after_evaluation(module, current, options),
               else: current
           end)
 

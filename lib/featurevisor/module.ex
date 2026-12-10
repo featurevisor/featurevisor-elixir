@@ -74,6 +74,20 @@ defmodule Featurevisor.Module do
   end
 
   @doc false
+  # A module's after_evaluation, which must answer an evaluation: one that answers nothing,
+  # or anything else, fails the evaluation as a raise does, naming the module.
+  def after_evaluation(module, evaluation, options) do
+    case call(module.after_evaluation, evaluation, options) do
+      %Evaluation{} = evaluation ->
+        evaluation
+
+      _ ->
+        raise ArgumentError,
+              "after_evaluation of #{module.name || "a module"} returned no evaluation"
+    end
+  end
+
+  @doc false
   def call(hook, first, second) do
     hook.(first, second)
   catch

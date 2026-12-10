@@ -96,8 +96,8 @@ defmodule Featurevisor.Evaluator do
           Enum.reduce(modules, evaluation, fn module, current ->
             if module.after_evaluation,
               do:
-                Featurevisor.Module.call(
-                  module.after_evaluation,
+                Featurevisor.Module.after_evaluation(
+                  module,
                   current,
                   Map.drop(after_options, @private_options)
                 ),

@@ -171,6 +171,15 @@ defmodule FeaturevisorSchemas.EvaluationTest do
              FeaturevisorSchemas.validate(s, "signUp", %{"email" => "ada@example.com"})
   end
 
+  test "an after_evaluation that answers no evaluation fails the value closed" do
+    s = setup_schemas(after_evaluation: fn _evaluation, _options -> nil end)
+
+    assert {:error, [%{path: [], code: "refineError"}]} =
+             FeaturevisorSchemas.validate(s, "signUp", %{"email" => "ada@example.com"})
+
+    assert [%{reason: :error, error: %ArgumentError{}}] = observed()
+  end
+
   test "a mutation whose condition fails, such as a dependency cycle, fails the value closed, reported once" do
     s = setup_schemas(cyclic: true)
 
