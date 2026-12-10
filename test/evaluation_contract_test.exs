@@ -866,7 +866,7 @@ defmodule Featurevisor.EvaluationContractTest do
             %{"tags" => {:a, :b}},
             %{
               "zero" => -0.0,
-              "max" => 1.7976931348623157e308,
+              "max" => 1.797_693_134_862_315_7e308,
               "tiny" => 5.0e-324,
               "local" => ~N[2026-12-09 10:00:00],
               "day" => ~D[2026-12-09]
