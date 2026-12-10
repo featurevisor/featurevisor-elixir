@@ -633,7 +633,7 @@ defmodule Featurevisor.EvaluationContractTest do
   end
 
   describe "failed evaluations" do
-    test "observers get the context after before_evaluation, and a redirected global variable's key" do
+    test "a failed evaluation is named and observed as a successful one would be" do
       parent = self()
 
       {f, _api} =
@@ -643,10 +643,17 @@ defmodule Featurevisor.EvaluationContractTest do
             before_evaluation: fn options ->
               options = Map.update!(options, :context, &Map.put(&1, "region", "eu"))
 
-              if options.type == :variable and options.variable_key == "theme" and
-                   is_nil(options[:feature_key]),
-                 do: %{options | variable_key: "legacy"},
-                 else: options
+              cond do
+                options.type == :variable and options.variable_key == "theme" and
+                    is_nil(options[:feature_key]) ->
+                  %{options | variable_key: "legacy"}
+
+                options[:feature_key] == "old" ->
+                  %{options | feature_key: "loop"}
+
+                true ->
+                  options
+              end
             end,
             after_evaluation: fn evaluation, _options ->
               if Process.get(:fail_after), do: raise("after failed")
@@ -659,20 +666,28 @@ defmodule Featurevisor.EvaluationContractTest do
           }
         ])
 
-      # A dependency cycle, an after_evaluation that raises, and a redirected global
-      # variable whose after_evaluation raises.
+      # A dependency cycle, the same through a feature a module redirected to, an
+      # after_evaluation that raises, and a redirected global variable whose
+      # after_evaluation raises.
       refute Featurevisor.enabled?(f, "loop")
+
+      assert %Evaluation{key: "loop", feature_key: "loop", reason: :error} =
+               Featurevisor.evaluate_flag(f, "old")
+
       Process.put(:fail_after, true)
       refute Featurevisor.enabled?(f, "paid")
-      assert Featurevisor.evaluate_global_variable(f, "theme").variable_key == "legacy"
+
+      assert %Evaluation{key: "legacy", variable_key: "legacy", reason: :error} =
+               Featurevisor.evaluate_global_variable(f, "theme")
 
       assert observed() == [
+               {"flag", "loop", "error", :application},
                {"flag", "loop", "error", :application},
                {"flag", "paid", "error", :application},
                {"variable", "legacy", "error", :application}
              ]
 
-      for _ <- 1..3, do: assert_received({:region, "eu"})
+      for _ <- 1..4, do: assert_received({:region, "eu"})
     end
 
     test "a dependency whose module raises is observed as an error, before the one that asked" do

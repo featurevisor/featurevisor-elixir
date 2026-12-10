@@ -1024,11 +1024,14 @@ defmodule Featurevisor do
           if options[:__prerequisite] == true do
             reraise error, __STACKTRACE__
           else
+            # Named as a successful evaluation would be: by the feature the modules left.
+            {named_feature, named_variable, context} = Evaluator.failed(evaluation_options)
+
             evaluation = %Featurevisor.Evaluation{
               type: type,
-              key: feature_key,
-              feature_key: feature_key,
-              variable_key: variable_key,
+              key: named_feature,
+              feature_key: named_feature,
+              variable_key: named_variable,
               reason: :error,
               error: error
             }
@@ -1041,7 +1044,6 @@ defmodule Featurevisor do
               details: Featurevisor.Evaluation.to_map(evaluation)
             })
 
-            context = Evaluator.failed_context(evaluation_options)
             if observe, do: observe.({evaluation, context, nil})
 
             evaluation

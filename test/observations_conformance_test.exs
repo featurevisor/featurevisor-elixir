@@ -87,7 +87,7 @@ defmodule Featurevisor.ObservationsConformanceTest do
   # What a module of the fixture may describe, by hook. Anything else fails the case, since
   # a module the runner would build without it is not the module the case means.
   @known %{
-    "beforeEvaluation" => ["context", "throwFor"],
+    "beforeEvaluation" => ["context", "throwFor", "featureKey"],
     "afterEvaluation" => ["type", "set"],
     "observeEvaluation" => ["throws"]
   }
@@ -121,9 +121,16 @@ defmodule Featurevisor.ObservationsConformanceTest do
                      key == throw_for["key"],
                    do: raise("module failed")
 
-                case before["context"] do
+                options =
+                  case before["context"] do
+                    nil -> options
+                    added -> Map.update!(options, :context, &Map.merge(&1, added))
+                  end
+
+                # The feature to evaluate instead, for a feature key it names.
+                case (before["featureKey"] || %{})[options[:feature_key]] do
                   nil -> options
-                  added -> Map.update!(options, :context, &Map.merge(&1, added))
+                  redirected -> %{options | feature_key: redirected}
                 end
               end
           }

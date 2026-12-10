@@ -115,11 +115,15 @@ defmodule Featurevisor.Evaluator do
       reraise error, __STACKTRACE__
 
     error ->
+      # Named and observed as a successful evaluation would be, read whether or not anyone
+      # observes, so the session keeps no failed frame for later.
+      {feature_key, variable_key, context} = failed(options)
+
       evaluation = %Evaluation{
         type: options.type,
-        key: options.feature_key,
-        feature_key: options.feature_key,
-        variable_key: options[:variable_key],
+        key: feature_key,
+        feature_key: feature_key,
+        variable_key: variable_key,
         reason: :error,
         error: error
       }
@@ -139,19 +143,23 @@ defmodule Featurevisor.Evaluator do
         "evaluation_error"
       )
 
-      # Read whether or not anyone observes, so the session keeps no failed frame for later.
-      context = failed_context(options)
       if observe, do: observe.({evaluation, context, nil})
       evaluation
   end
 
   @doc false
-  # The context observers of a failed evaluation get: the one its before_evaluation modules
-  # left, kept in the session's frame, or the one it began with when they did not finish.
-  def failed_context(options) do
+  # A failed evaluation's feature, variable and context, as a successful one would have them:
+  # those its before_evaluation modules left, kept in the session's frame, or those it began
+  # with when the modules did not finish. The context is kept only while someone observes.
+  def failed(options) do
     case EvaluationSession.failed(options.session) do
-      %{context: context} -> context
-      _ -> options.context
+      nil ->
+        {options.feature_key, options[:variable_key], options.context}
+
+      %{current: current} = frame ->
+        {current[:feature_key] || options.feature_key,
+         current[:variable_key] || options[:variable_key],
+         Map.get(frame, :context, options.context)}
     end
   end
 
