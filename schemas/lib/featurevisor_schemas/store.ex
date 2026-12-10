@@ -79,6 +79,14 @@ defmodule FeaturevisorSchemas.Store do
     # variable of the function that called it.
     outcome = {__MODULE__, make_ref()}
 
+    try do
+      evaluate(store, schema, context, fun, outcome)
+    after
+      Process.delete(outcome)
+    end
+  end
+
+  defp evaluate(store, schema, context, fun, outcome) do
     evaluation =
       store.api.evaluate.(request(schema, context), fn scope ->
         match = matcher(scope)
@@ -106,7 +114,7 @@ defmodule FeaturevisorSchemas.Store do
         end
       end)
 
-    case Process.delete(outcome) do
+    case Process.get(outcome) do
       {:raised, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
       {:result, result} -> {evaluation, result}
       _ -> {evaluation, nil}

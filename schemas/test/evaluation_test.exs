@@ -252,6 +252,59 @@ defmodule FeaturevisorSchemas.EvaluationTest do
     assert reasons == %{"valid" => 4, "invalid" => 4}
   end
 
+  # Keys of the test process's dictionary a validation could leave behind.
+  defp own_keys do
+    Process.get_keys()
+    |> Enum.reject(fn key ->
+      (is_atom(key) and String.starts_with?(Atom.to_string(key), "$")) or
+        key in [:rand_seed, :elixir_checker_info] or match?({ExUnit, _}, key)
+    end)
+  end
+
+  test "a validation leaves no key in the process dictionary, whatever its translator does" do
+    for translate <- [
+          nil,
+          fn _, _ -> raise "translator broke" end,
+          fn _, _ -> throw(:broke) end,
+          fn _, _ -> exit(:broke) end
+        ] do
+      for cyclic <- [false, true] do
+        s =
+          setup_schemas(
+            cyclic: cyclic,
+            schemas: if(translate, do: [translate: translate], else: [])
+          )
+
+        before = own_keys()
+
+        for {key, value} <- [
+              {"signUp", %{"email" => "ada@example.com"}},
+              {"signUp", %{}},
+              {"missing", %{}}
+            ] do
+          try do
+            FeaturevisorSchemas.validate(s, key, value)
+          catch
+            _kind, _reason -> :ok
+          end
+        end
+
+        assert own_keys() -- before == []
+        observed()
+      end
+    end
+  end
+
+  test "the root refineError of a value failed closed is worded by the translator, whose error reaches the caller" do
+    s = setup_schemas(cyclic: true, schemas: [translate: fn _, _ -> raise "translator broke" end])
+
+    # The caller gets this issue, so the application's translator words it, and its error
+    # reaches the caller. No issue the caller will not get reaches the translator.
+    assert_raise RuntimeError, "translator broke", fn ->
+      FeaturevisorSchemas.validate(s, "signUp", %{"email" => "ada@example.com"})
+    end
+  end
+
   defp catch_kind(:throw, fun), do: catch_throw(fun.())
   defp catch_kind(:exit, fun), do: catch_exit(fun.())
 end

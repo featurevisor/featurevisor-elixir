@@ -28,7 +28,7 @@ defmodule FeaturevisorSchemas.EvaluationsConformanceTest do
         assert normalized(observed) == normalized(expected)
       end
 
-      assert Enum.sort(diagnostics) == Enum.sort(@test_case["diagnostics"])
+      assert Enum.sort(diagnostics) == Enum.sort(@test_case["diagnostics"] || [])
     end
   end
 
@@ -92,7 +92,7 @@ defmodule FeaturevisorSchemas.EvaluationsConformanceTest do
     value =
       case evaluation.type do
         :flag -> evaluation.enabled
-        :variation -> evaluation.variation_value
+        :variation -> evaluation.variation_value || (evaluation.variation || %{})["value"]
         :variable -> evaluation.variable_value
         _package -> evaluation.details
       end
