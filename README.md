@@ -72,7 +72,7 @@ Add `featurevisor` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.2"}
+    {:featurevisor, "~> 2.3"}
   ]
 end
 ```
@@ -662,8 +662,8 @@ They are a separate Hex package, released with the same version as the SDK:
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.2"},
-    {:featurevisor_schemas, "~> 2.2"}
+    {:featurevisor, "~> 2.3"},
+    {:featurevisor_schemas, "~> 2.3"}
   ]
 end
 ```
@@ -963,8 +963,8 @@ The OpenFeature provider is published as a separate Hex package. Applications th
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.2"},
-    {:featurevisor_openfeature, "~> 2.2"},
+    {:featurevisor, "~> 2.3"},
+    {:featurevisor_openfeature, "~> 2.3"},
     {:open_feature, "~> 0.1.3"}
   ]
 end
@@ -1140,7 +1140,7 @@ Each published Hex package holds its runtime source, `mix.exs`, the README and t
 
 ### Release notes
 
-Changes in the next release that an application may notice:
+Changes in 2.3.0 that an application may notice:
 
 - Every evaluation runs four phases once each: `before_evaluation`, the evaluation, `after_evaluation` and the new `observe_evaluation`, which sees what the caller gets with where it came from, `:application`, `:dependency` or `:bulk`. One that raises, throws or exits reports `module_observer_error` once per module and datafile revision.
 - `Featurevisor.Evaluation` gained `key`, the entry it read, set on every evaluation, and `details`, a package's answer. `to_map/1` writes `key` too, so a diagnostic's `evaluation` has it.
