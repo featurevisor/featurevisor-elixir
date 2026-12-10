@@ -690,6 +690,53 @@ defmodule Featurevisor.EvaluationContractTest do
       for _ <- 1..4, do: assert_received({:region, "eu"})
     end
 
+    test "a before_evaluation that fails leaves none of its phase's changes" do
+      parent = self()
+
+      redirect = %Module{
+        name: "redirect",
+        before_evaluation: fn options ->
+          options = Map.update!(options, :context, &Map.put(&1, "region", "eu"))
+
+          cond do
+            options[:feature_key] == "paid" -> %{options | feature_key: "plain"}
+            is_nil(options[:feature_key]) -> %{options | variable_key: "legacy"}
+            true -> options
+          end
+        end
+      }
+
+      failing = %Module{
+        name: "failing",
+        before_evaluation: fn options ->
+          if options[:feature_key] == "plain" or options.variable_key == "legacy",
+            do: throw(:refused),
+            else: options
+        end,
+        observe_evaluation: fn evaluation, options ->
+          send(parent, {:observed, "audit", seen(evaluation, options)})
+          send(parent, {:region, options.context["region"]})
+        end
+      }
+
+      {f, _api} = setup_instance([redirect, failing])
+
+      # Named as asked, and observed with the context the evaluation began with.
+      assert %Evaluation{key: "paid", feature_key: "paid", reason: :error} =
+               Featurevisor.evaluate_flag(f, "paid")
+
+      assert %Evaluation{key: "theme", variable_key: "theme", reason: :error} =
+               Featurevisor.evaluate_global_variable(f, "theme")
+
+      assert observed() == [
+               {"flag", "paid", "error", :application},
+               {"variable", "theme", "error", :application}
+             ]
+
+      assert_received {:region, nil}
+      assert_received {:region, nil}
+    end
+
     test "a dependency whose module raises is observed as an error, before the one that asked" do
       {f, _api} =
         setup_instance([
@@ -759,8 +806,21 @@ defmodule Featurevisor.EvaluationContractTest do
   end
 
   describe "the session's memo" do
-    test "a dependency read twice is observed once, whatever terms the context holds" do
-      for context <- [%{}, %{"now" => ~U[2026-12-09 10:00:00Z]}, %{"tags" => {:a, :b}}] do
+    test "a dependency read twice is observed once, whatever terms or numbers the context holds" do
+      # BEAM floats are never NaN or infinite, so the extremes are the largest and the
+      # smallest doubles, beside -0.0, a naive date and a date.
+      for context <- [
+            %{},
+            %{"now" => ~U[2026-12-09 10:00:00Z]},
+            %{"tags" => {:a, :b}},
+            %{
+              "zero" => -0.0,
+              "max" => 1.7976931348623157e308,
+              "tiny" => 5.0e-324,
+              "local" => ~N[2026-12-09 10:00:00],
+              "day" => ~D[2026-12-09]
+            }
+          ] do
         parent = self()
 
         datafile =

@@ -729,6 +729,30 @@ defmodule Featurevisor.EvaluationSessionTest do
     Featurevisor.EvaluationSession.close(session)
   end
 
+  test "-0.0 and 0.0 are remembered apart, as JavaScript's memo keeps -0 and 0, and alike with themselves" do
+    session = Featurevisor.EvaluationSession.new()
+    parent = self()
+    root = %{type: :variable, variable_key: "root", context: %{}}
+
+    Featurevisor.EvaluationSession.run(session, root, false, fn _ ->
+      for zero <- [-0.0, -0.0, 0.0, 0.0] do
+        options = %{type: :variable, variable_key: "leaf", context: %{"value" => zero}}
+
+        Featurevisor.EvaluationSession.run(session, options, true, fn _ ->
+          send(parent, {:read, zero})
+          %Featurevisor.Evaluation{type: :variable, variable_value: 1}
+        end)
+      end
+
+      :ok
+    end)
+
+    assert_received {:read, -0.0}
+    assert_received {:read, +0.0}
+    refute_received {:read, _}
+    Featurevisor.EvaluationSession.close(session)
+  end
+
   test "sticky handoff keys stay bounded and keep owner and child generations" do
     for size <- [0, 100, 1000, 5000],
         kind <- [:features, :variables],
