@@ -176,7 +176,7 @@ defmodule Featurevisor.Server do
     publish(state.table, snapshot)
 
     # An observer that failed is reported again for the next datafile.
-    if datafile_changed, do: :ets.match_delete(state.table, {{:observer_failed, :_, :_}})
+    if datafile_changed, do: forget_observer_failures(state.table, snapshot.regex_cache)
 
     if snapshot.regex_cache != state.snapshot.regex_cache,
       do: DatafileStore.retire(state.store, state.snapshot.regex_cache)
@@ -254,6 +254,16 @@ defmodule Featurevisor.Server do
     end
 
     :ok
+  end
+
+  @doc false
+  # Deletes the records of observers that failed with an earlier datafile. One recorded
+  # against the current datafile, since its snapshot was published, stays, or that failure
+  # would be reported twice.
+  def forget_observer_failures(table, current) do
+    :ets.select_delete(table, [
+      {{{:observer_failed, :_, :"$1"}}, [{:"=/=", :"$1", {:const, current}}], [true]}
+    ])
   end
 
   def update(pid, fun), do: GenServer.call(pid, {:update, fun})

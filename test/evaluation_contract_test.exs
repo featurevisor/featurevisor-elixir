@@ -801,4 +801,20 @@ defmodule Featurevisor.EvaluationContractTest do
       end
     end
   end
+
+  describe "module_observer_error records" do
+    test "a datafile change forgets only the records of earlier datafiles" do
+      table = :ets.new(:records, [:set, :public])
+      current = make_ref()
+
+      :ets.insert(table, [{{:observer_failed, :a, make_ref()}}, {{:observer_failed, :b, current}}])
+
+      :ets.insert(table, {:snapshot, :kept})
+
+      Featurevisor.Server.forget_observer_failures(table, current)
+
+      assert Enum.sort(:ets.tab2list(table)) ==
+               Enum.sort([{{:observer_failed, :b, current}}, {:snapshot, :kept}])
+    end
+  end
 end
