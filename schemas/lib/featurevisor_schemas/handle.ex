@@ -64,7 +64,7 @@ defmodule FeaturevisorSchemas.Handle do
     context = context_option(options)
     input = Values.plain(value)
     # The rules run in the schema's evaluation, and checks in code after it.
-    {run, located} = evaluated(handle, context, &apply_rules(handle, input, &1))
+    {run, located} = answered(handle, context, input)
     checks = if located, do: checks(handle), else: []
 
     issues =
@@ -266,30 +266,91 @@ defmodule FeaturevisorSchemas.Handle do
 
   defp context_option(options), do: options |> Map.new() |> Map.get(:context, %{})
 
-  # Runs fun with a run in the schema's package evaluation, so modules see it and its
-  # conditions read the context they leave. A view's context comes first, with one given
-  # to the call merged over it.
+  # Runs fun with a run in a read of the schema, so modules see it and its conditions read
+  # the context they leave, for what answers nothing on its own.
   defp evaluated(handle, given, fun) do
-    store = store(handle)
-    merged = if handle.view, do: Map.merge(handle.view.context, given), else: given
-
-    Store.evaluate(store, handle.key, merged, fn context, match ->
-      sources = %{
-        form: handle.form,
-        app: FeaturevisorSchemas.app_messages(handle.schemas),
-        info: %MessageInfo{context: context}
-      }
-
-      fun.(
-        Engine.new_run(
-          handle.key,
-          sources,
-          FeaturevisorSchemas.translator(handle.schemas),
-          store,
-          match
-        )
-      )
+    Store.read(store(handle), handle.key, context_for(handle, given), fn context, match ->
+      fun.(new_run(handle, context, match))
     end)
+  end
+
+  # Validates a value against the schema's rules in the schema's evaluation as an answer,
+  # so modules see the validation through every phase and observers count it, and answers
+  # from what comes back: valid drops the rules' issues, and an evaluation that failed, or
+  # invalid with no issue to show, fails the value closed, since no value can be shown to
+  # meet rules that could not be read.
+  defp answered(handle, given, input) do
+    store = store(handle)
+    context = context_for(handle, given)
+
+    {evaluation, outcome} =
+      Store.evaluate(store, handle.key, context, fn context, match ->
+        # The schema, resolved once for the rules and the hash.
+        root = Store.entry(store, handle.key)
+        {run, located} = apply_rules(handle, input, new_run(handle, context, match), root)
+        {validation_answer(run, root), {run, located}}
+      end)
+
+    {run, located} = outcome || {new_run(handle, context, fn _, _ -> false end), nil}
+
+    cond do
+      evaluation.reason == "valid" ->
+        {if(run.issues == [], do: run, else: %{run | issues: []}), located}
+
+      evaluation.reason == :error or run.issues == [] ->
+        failed = Engine.report(%{run | issues: []}, root_position(), "refineError", %{})
+        {Engine.translate(failed, 1), nil}
+
+      true ->
+        {run, located}
+    end
+  end
+
+  defp root_position, do: Engine.position([], Messages.lookup())
+
+  # What a validation of the schema's rules answers for modules: its reason, and each
+  # issue by its path, its code and its mutation, never a value or a message.
+  defp validation_answer(run, nil),
+    do: %{reason: "schema_not_found", details: %{valid: false, issues: issue_details(run)}}
+
+  defp validation_answer(%{failed: false}, %{"hash" => hash}) when is_binary(hash),
+    do: %{reason: "valid", details: %{valid: true, hash: hash, issues: []}}
+
+  defp validation_answer(%{failed: false}, _root),
+    do: %{reason: "valid", details: %{valid: true, issues: []}}
+
+  defp validation_answer(run, %{"hash" => hash}) when is_binary(hash),
+    do: %{reason: "invalid", details: %{valid: false, hash: hash, issues: issue_details(run)}}
+
+  defp validation_answer(run, _root),
+    do: %{reason: "invalid", details: %{valid: false, issues: issue_details(run)}}
+
+  # Oldest first, as the issues are reported.
+  defp issue_details(run), do: run.issues |> Enum.reverse() |> Enum.map(&issue_detail/1)
+
+  defp issue_detail(%Issue{mutation: nil} = issue), do: %{path: issue.path, code: issue.code}
+
+  defp issue_detail(issue),
+    do: %{path: issue.path, code: issue.code, mutation: issue.mutation}
+
+  # A view's context comes first, with one given to the call merged over it.
+  defp context_for(%__MODULE__{view: nil}, given), do: given
+  defp context_for(%__MODULE__{view: view}, given), do: Map.merge(view.context, given)
+
+  defp new_run(handle, context, match) do
+    sources = %{
+      form: handle.form,
+      app: FeaturevisorSchemas.app_messages(handle.schemas),
+      info: %MessageInfo{context: context}
+    }
+
+    Engine.new_run(
+      handle.key,
+      sources,
+      FeaturevisorSchemas.translator(handle.schemas),
+      store(handle),
+      match
+    )
   end
 
   defp check_info(handle, options) do
@@ -304,10 +365,10 @@ defmodule FeaturevisorSchemas.Handle do
   # Where this handle's field sits in its schema, or nil when the datafile lacks
   # it. In a view, the fields around it read the view's values, with the value
   # being validated in the field's place.
-  defp locate(handle, value, run) do
+  defp locate(handle, value, run, root) do
     store = store(handle)
 
-    case Store.entry(store, handle.key) do
+    case root do
       nil ->
         nil
 
@@ -326,7 +387,7 @@ defmodule FeaturevisorSchemas.Handle do
         walk = %{
           value: Views.place(view.values, Enum.drop(handle.steps, view.start), value),
           start: view.start,
-          adjust: Views.adjuster(run.match)
+          adjust: Views.adjuster(run.match, true)
         }
 
         case Store.locate(store, root, handle.steps, [], [], walk) do
@@ -336,12 +397,11 @@ defmodule FeaturevisorSchemas.Handle do
     end
   end
 
-  defp apply_rules(handle, value, run) do
-    case locate(handle, value, run) do
+  defp apply_rules(handle, value, run, root) do
+    case locate(handle, value, run, root) do
       nil ->
         # A field the schema lacks is not a schema the datafile lacks.
-        if Store.entry(run.store, handle.key) == nil,
-          do: Store.report_missing(run.store, handle.key)
+        if root == nil, do: Store.report_missing(run.store, handle.key)
 
         params =
           if handle.steps == [],
@@ -554,8 +614,8 @@ defmodule FeaturevisorSchemas.Handle do
         end
 
       root ->
-        # A view's mutations match in the schema's evaluation, with the view's context.
-        Store.evaluate(store, handle.key, view.context, fn _context, match ->
+        # A view's mutations match in a read of the schema, with the view's context.
+        Store.read(store, handle.key, view.context, fn _context, match ->
           adjust = Views.adjuster(match)
           walk = %{value: view.values, start: view.start, adjust: adjust}
 

@@ -691,7 +691,7 @@ defmodule Featurevisor.EvaluationSessionTest do
     Featurevisor.EvaluationSession.close(session)
   end
 
-  test "unsupported memo inputs and results are evaluated each time" do
+  test "contexts of any term are remembered, and results that are not JSON are evaluated each time" do
     session = Featurevisor.EvaluationSession.new()
     parent = self()
     root = %{type: :variable, variable_key: "root", context: %{}}
@@ -723,8 +723,36 @@ defmodule Featurevisor.EvaluationSessionTest do
       :ok
     end)
 
-    for _ <- 1..6, do: assert_receive(:read)
+    # A tuple and a deep list in the context are read once each, a tuple as a result twice.
+    for _ <- 1..4, do: assert_receive(:read)
     refute_receive :read
+    Featurevisor.EvaluationSession.close(session)
+  end
+
+  test "-0.0 and 0.0 are remembered apart where the release tells them apart, and alike with themselves" do
+    session = Featurevisor.EvaluationSession.new()
+    parent = self()
+    root = %{type: :variable, variable_key: "root", context: %{}}
+
+    Featurevisor.EvaluationSession.run(session, root, false, fn _ ->
+      for zero <- [-0.0, -0.0, 0.0, 0.0] do
+        options = %{type: :variable, variable_key: "leaf", context: %{"value" => zero}}
+
+        Featurevisor.EvaluationSession.run(session, options, true, fn _ ->
+          send(parent, {:read, zero})
+          %Featurevisor.Evaluation{type: :variable, variable_value: 1}
+        end)
+      end
+
+      :ok
+    end)
+
+    # Exact equality tells -0.0 from 0.0 from OTP 27 on, as JavaScript's memo keeps -0 and 0
+    # apart. Before it they are one value to every comparison, and bucketing writes both as
+    # 0, so an evaluation reads them alike.
+    assert_received {:read, -0.0}
+    if String.to_integer(System.otp_release()) >= 27, do: assert_received({:read, +0.0})
+    refute_received {:read, _}
     Featurevisor.EvaluationSession.close(session)
   end
 
@@ -785,9 +813,11 @@ defmodule Featurevisor.EvaluationSessionTest do
         :ok
       end)
 
-      keys = for {{:memo, key}, _} <- :ets.tab2list(session), do: key
-      assert length(keys) == if(scope == :child, do: 4, else: 3)
-      assert Enum.all?(keys, &(byte_size(&1) < 512))
+      # One key per generation: the context is compared, not keyed, so the read in a changed
+      # context took the last generation's place.
+      keys = Featurevisor.EvaluationSession.memo_keys(session)
+      assert length(keys) == if(scope == :child, do: 3, else: 2)
+      assert Enum.all?(keys, &(:erlang.external_size(&1) < 512))
       Featurevisor.EvaluationSession.close(session)
     end
   end
@@ -858,9 +888,9 @@ defmodule Featurevisor.EvaluationSessionTest do
     assert_receive {:token_read, 1}
     assert_receive {:token_read, 2}
     refute_receive {:token_read, _}
-    keys = for {{:memo, key}, _} <- :ets.tab2list(session), do: key
+    keys = Featurevisor.EvaluationSession.memo_keys(session)
     assert length(keys) == 2
-    assert Enum.all?(keys, &(byte_size(&1) < 512))
+    assert Enum.all?(keys, &(:erlang.external_size(&1) < 512))
     Featurevisor.EvaluationSession.close(session)
   end
 

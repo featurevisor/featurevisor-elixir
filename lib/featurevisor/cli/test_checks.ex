@@ -238,7 +238,8 @@ defmodule Featurevisor.CLI.TestChecks do
       after_evaluation: fn evaluation, _options ->
         definition = evaluation.variable_schema || evaluation.variable || %{}
 
-        if not Map.has_key?(definition, "compose") and definition["type"] == "json" and
+        if evaluation.type == :variable and not Map.has_key?(definition, "compose") and
+             definition["type"] == "json" and
              is_binary(evaluation.variable_value) and
              match?({:error, _}, Jason.decode(evaluation.variable_value)) do
           send(target, {

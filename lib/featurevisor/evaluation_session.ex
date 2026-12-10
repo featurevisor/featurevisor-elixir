@@ -25,41 +25,62 @@ end
 defmodule Featurevisor.EvaluationSession do
   @moduledoc false
 
-  # The table belongs to one public evaluation. It is passed only to internal
-  # prerequisite reads and is deleted when that evaluation finishes.
-  def new, do: :ets.new(__MODULE__, [:set, :private])
+  # A session belongs to one public evaluation and lives in the process dictionary of the
+  # process running it, under keys holding its reference, deleted when the evaluation ends.
+  # It is passed only to internal prerequisite reads. A table of its own per evaluation
+  # cost about 0.6 microseconds of a 10 microsecond flag read to create and delete, and
+  # copied every frame and memo value in and out.
+  @parts [:active, :segments, :memo, :pending_error, :failed_frame]
+
+  def new, do: make_ref()
 
   def close(session) do
-    Process.delete({__MODULE__, session, :borrowed})
-    :ets.delete(session)
+    for part <- @parts, do: Process.delete({__MODULE__, session, part})
+    :ok
   end
 
+  defp get(session, part, default \\ nil), do: Process.get({__MODULE__, session, part}, default)
+  defp put(session, part, value), do: Process.put({__MODULE__, session, part}, value)
+  defp take(session, part), do: Process.delete({__MODULE__, session, part})
+
+  @doc false
+  # The keys the session remembers, for tests of its bounds.
+  def memo_keys(session), do: Map.keys(get(session, :memo, %{}))
+
   def dependency_of(session) do
-    case :ets.lookup(session, :active) do
-      [{:active, [parent | _]}] -> parent.current
+    case get(session, :active) do
+      [parent | _] -> parent.current
       _ -> nil
     end
   end
 
-  def update_current(session, options) do
+  # The identity the modules' before_evaluation left, and, with keep_context, the context
+  # they left, which observers of a failed evaluation get.
+  def update_current(session, options, keep_context \\ false) do
     current = identity(options)
-    [{:active, [frame | ancestors]}] = :ets.lookup(session, :active)
-    :ets.insert(session, {:active, [%{frame | current: current} | ancestors]})
+    [frame | ancestors] = get(session, :active)
+    frame = %{frame | current: current}
+    frame = if keep_context, do: Map.put(frame, :context, options.context), else: frame
+    put(session, :active, [frame | ancestors])
   end
+
+  # The frame of the evaluation that failed last in this session, once: its identity after
+  # before_evaluation, `current`, and the context kept with it, if any.
+  def failed(session), do: take(session, :failed_frame)
 
   def bypass_memo(session) do
-    [{:active, [frame | ancestors]}] = :ets.lookup(session, :active)
-    :ets.insert(session, {:active, [%{frame | memoable: false} | ancestors]})
+    [frame | ancestors] = get(session, :active)
+    put(session, :active, [%{frame | memoable: false} | ancestors])
   end
 
-  def run(session, options, prerequisite, fun) do
+  # Runs fun in a frame of its own, or answers from the session's memo. With observe, fun
+  # answers a tuple whose first element is the result, and observe gets that tuple once the
+  # frame is released, before a memo step rewrites the result, and never for an answer
+  # from the memo, since a session remembers its dependencies and observes each once.
+  def run(session, options, prerequisite, fun, observe \\ nil) do
     identity = identity(options)
 
-    active =
-      case :ets.lookup(session, :active) do
-        [{:active, stack}] -> stack
-        _ -> []
-      end
+    active = get(session, :active, [])
 
     if Enum.any?(active, &(&1.identity == identity or &1.current == identity)),
       do: raise(Featurevisor.RequirementCycleError)
@@ -69,91 +90,99 @@ defmodule Featurevisor.EvaluationSession do
         raise(Featurevisor.RequirementCycleError, message: "Evaluation dependency depth exceeded")
 
     requester = dependency_of(session)
-    key = if prerequisite, do: fingerprint(identity, requester, options), else: nil
+    key = if prerequisite, do: memo_key(identity, requester, options), else: nil
 
-    if key && :ets.member(session, {:memo, key}) do
-      [{_, value}] = :ets.lookup(session, {:memo, key})
+    remembered = if key, do: recall(session, key, options[:context]), else: :error
 
-      if value == :borrowed,
-        do: Map.fetch!(Process.get({__MODULE__, session, :borrowed}), key),
-        else: value
+    if remembered != :error do
+      elem(remembered, 1)
     else
-      :ets.insert(
-        session,
-        {:active, [%{identity: identity, current: identity, memoable: true} | active]}
-      )
+      put(session, :active, [%{identity: identity, current: identity, memoable: true} | active])
 
-      try do
-        options =
-          if prerequisite,
-            do:
-              options
-              |> Map.put(:dependency_of, requester)
-              |> Map.put(:dependency_purpose, options[:dependency_purpose] || :condition),
-            else: options
+      computed =
+        try do
+          options =
+            if prerequisite,
+              do:
+                options
+                |> Map.put(:dependency_of, requester)
+                |> Map.put(:dependency_purpose, options[:dependency_purpose] || :condition),
+              else: options
 
-        options =
-          if is_nil(options[:dependency_purpose]),
-            do: Map.delete(options, :dependency_purpose),
-            else: options
+          options =
+            if is_nil(options[:dependency_purpose]),
+              do: Map.delete(options, :dependency_purpose),
+              else: options
 
-        result = fun.(options)
-        result = if prerequisite, do: normalize_getter(result, options), else: result
+          answer = fun.(options)
+          result = if observe, do: elem(answer, 0), else: answer
+          result = if prerequisite, do: normalize_getter(result, options), else: result
 
-        [{:active, [frame | _]}] = :ets.lookup(session, :active)
+          [frame | _] = get(session, :active)
 
-        if frame.memoable && key && key == fingerprint(identity, requester, options) do
-          if minimal = minimal(result, options[:dependency_purpose]),
-            do: put_memo(session, key, minimal, options[:dependency_purpose])
+          # The context is the term the read began with, so only what a callback could have
+          # changed meanwhile, the state and the child, is read again.
+          if frame.memoable && key && key === memo_key(identity, requester, options) do
+            if minimal = minimal(result, options[:dependency_purpose]),
+              do: put_memo(session, key, options[:context], minimal)
+          end
+
+          if observe, do: {result, answer}, else: result
+        rescue
+          error ->
+            [frame | _] = get(session, :active)
+            put(session, :pending_error, {identity, requester, if(frame.memoable, do: key)})
+            put(session, :failed_frame, frame)
+
+            reraise error, __STACKTRACE__
+        after
+          put(session, :active, active)
         end
 
+      if observe do
+        {result, observation} = computed
+        observe.(observation)
         result
-      rescue
-        error ->
-          [{:active, [frame | _]}] = :ets.lookup(session, :active)
-
-          :ets.insert(
-            session,
-            {:pending_error, {identity, requester, if(frame.memoable, do: key, else: nil)}}
-          )
-
-          reraise error, __STACKTRACE__
-      after
-        :ets.insert(session, {:active, active})
+      else
+        computed
       end
     end
   end
 
   def remember(session, options, result, true) do
     identity = identity(options)
-    pending = :ets.lookup(session, :pending_error)
-    :ets.delete(session, :pending_error)
-    key = fingerprint(identity, dependency_of(session), options)
+    pending = take(session, :pending_error)
+    requester = dependency_of(session)
+    key = memo_key(identity, requester, options)
 
-    if pending == [{:pending_error, {identity, dependency_of(session), key}}] && key &&
-         minimal(result, options[:dependency_purpose]),
-       do:
-         put_memo(
-           session,
-           key,
-           minimal(result, options[:dependency_purpose]),
-           options[:dependency_purpose]
-         )
+    if pending === {identity, requester, key} do
+      if minimal = minimal(result, options[:dependency_purpose]),
+        do: put_memo(session, key, options[:context], minimal)
+    end
 
     :ok
   end
 
   def remember(_session, _options, _result, _prerequisite), do: :ok
 
-  # BEAM values are immutable. Keep composition values on this request's heap,
-  # avoiding the deep term copy which an ETS value insertion would introduce.
-  defp put_memo(session, key, value, :composition) do
-    cache_key = {__MODULE__, session, :borrowed}
-    Process.put(cache_key, Map.put(Process.get(cache_key, %{}), key, value))
-    :ets.insert(session, {{:memo, key}, :borrowed})
+  # What the session remembers for a key, when read in the context it was evaluated in. BEAM
+  # values never change, so the context of a dependency read is most often the very term the
+  # last read of that dependency had, which compares at once, and a context that is only
+  # equal compares in C without copying, however large. A read in another context forgets the
+  # last, which costs at most one more evaluation, never a wrong answer. From OTP 27, exact
+  # equality tells -0.0 from 0.0. Before it they are one value to every comparison the SDK
+  # makes, and bucketing writes both as 0.
+  defp recall(session, key, context) do
+    case get(session, :memo, %{}) do
+      %{^key => {remembered, value}} when remembered === context -> {:ok, value}
+      _ -> :error
+    end
   end
 
-  defp put_memo(session, key, value, _purpose), do: :ets.insert(session, {{:memo, key}, value})
+  # BEAM values are immutable, so the memo keeps every value on this request's heap as it is,
+  # and the context it was evaluated in by reference.
+  defp put_memo(session, key, context, value),
+    do: put(session, :memo, Map.put(get(session, :memo, %{}), key, {context, value}))
 
   defp identity(options) do
     %{type: options.type}
@@ -166,42 +195,25 @@ defmodule Featurevisor.EvaluationSession do
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, value), do: Map.put(map, key, value)
 
-  defp fingerprint(identity, requester, options) do
-    owner_sticky = options[:sticky_owner] == true
-
-    unless safe_json?(options[:context]) and
-             (owner_sticky or
-                (safe_json?(options[:sticky_features]) and
-                   safe_json?(options[:sticky_variables]))),
-           do: raise(ArgumentError, "Unsupported memo input")
-
+  # Everything a dependency's answer follows but the context, which recall compares, so a
+  # context of any term keeps the memo and costs a read nothing to key. Encoding the context
+  # into the key, as before, walked the whole context twice a read: about 3 ms for a context
+  # holding a map of 4,000 entries.
+  defp memo_key(identity, requester, options) do
     sticky =
-      if owner_sticky,
+      if options[:sticky_owner] == true,
         do:
           {options[:sticky_features_token] || :owner, options[:sticky_variables_token] || :owner},
         else: {options[:sticky_features], options[:sticky_variables]}
 
-    :erlang.term_to_binary(
-      {identity, requester, options[:dependency_purpose] || :condition, options[:context], sticky,
-       options[:regex_cache], options[:state_signature] && options[:state_signature].(),
-       options[:child_signature] && options[:child_signature].()}
-    )
-  rescue
-    _ -> nil
+    {identity, requester, options[:dependency_purpose] || :condition, sticky,
+     options[:regex_cache], options[:state_signature] && options[:state_signature].(),
+     options[:child_signature] && options[:child_signature].()}
   end
 
   def segment(session, key, fun) do
-    active =
-      case :ets.lookup(session, :segments) do
-        [{_, values}] -> values
-        _ -> []
-      end
-
-    frames =
-      case :ets.lookup(session, :active) do
-        [{_, values}] -> length(values)
-        _ -> 0
-      end
+    active = get(session, :segments, [])
+    frames = length(get(session, :active, []))
 
     if key in active, do: raise(Featurevisor.RequirementCycleError)
 
@@ -209,21 +221,16 @@ defmodule Featurevisor.EvaluationSession do
       do:
         raise(Featurevisor.RequirementCycleError, message: "Evaluation dependency depth exceeded")
 
-    :ets.insert(session, {:segments, [key | active]})
+    put(session, :segments, [key | active])
 
     try do
       fun.()
     after
-      :ets.insert(session, {:segments, active})
+      put(session, :segments, active)
     end
   end
 
-  defp segment_depth(session) do
-    case :ets.lookup(session, :segments) do
-      [{_, values}] -> length(values)
-      _ -> 0
-    end
-  end
+  defp segment_depth(session), do: length(get(session, :segments, []))
 
   defp minimal(%Featurevisor.Evaluation{} = evaluation, :composition),
     do: minimal_json(evaluation)
@@ -277,6 +284,7 @@ defmodule Featurevisor.EvaluationSession do
   defp minimal_json(evaluation) do
     %Featurevisor.Evaluation{
       type: evaluation.type,
+      key: evaluation.key,
       feature_key: evaluation.feature_key,
       variable_key: evaluation.variable_key,
       reason: evaluation.reason,

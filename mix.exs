@@ -1,7 +1,7 @@
 defmodule Featurevisor.MixProject do
   use Mix.Project
 
-  @version "2.2.0"
+  @version "2.3.0"
   @source_url "https://github.com/featurevisor/featurevisor-elixir"
 
   def project do
@@ -46,7 +46,7 @@ defmodule Featurevisor.MixProject do
       licenses: ["MIT"],
       links: %{"GitHub" => @source_url, "Featurevisor" => "https://featurevisor.com"},
       # Tests and conformance fixtures stay in the repository, not in the package.
-      files: ["lib", "mix.exs", "README.md", "LICENSE"]
+      files: ["lib", "mix.exs", "README.md", "RELEASE_NOTES.md", "LICENSE"]
     ]
   end
 
@@ -55,7 +55,7 @@ defmodule Featurevisor.MixProject do
       main: "readme",
       source_ref: "v#{@version}",
       source_url: @source_url,
-      extras: ["README.md", "LICENSE"]
+      extras: ["README.md", "RELEASE_NOTES.md", "LICENSE"]
     ]
   end
 end

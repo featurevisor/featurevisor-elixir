@@ -20,9 +20,11 @@ defmodule Featurevisor.Server do
     sticky_variables: nil,
     generation: 0,
     log_level: :fatal,
+    reports_debug: false,
     on_diagnostic: nil,
     modules: [],
     evaluation_modules: [],
+    observers: [],
     pending_modules: [],
     subscriptions: [],
     listeners: %{},
@@ -62,6 +64,7 @@ defmodule Featurevisor.Server do
     regex_cache = DatafileStore.create(store, @empty_datafile)
 
     snapshot = %{
+      reports_debug: false,
       datafile: @empty_datafile,
       context: Map.get(options, :context, %{}),
       sticky_features: Map.get(options, :sticky_features),
@@ -72,6 +75,7 @@ defmodule Featurevisor.Server do
       on_diagnostic: Map.get(options, :on_diagnostic),
       modules: [],
       evaluation_modules: [],
+      observers: [],
       pending_modules: [],
       subscriptions: [],
       listeners: %{},
@@ -79,6 +83,7 @@ defmodule Featurevisor.Server do
       closed: false
     }
 
+    snapshot = reports_debug(snapshot)
     publish(table, snapshot)
 
     {:ok,
@@ -131,7 +136,7 @@ defmodule Featurevisor.Server do
       Map.has_key?(snapshot, :normalization_update) or
         snapshot.datafile !== state.snapshot.datafile
 
-    snapshot = %{snapshot | generation: state.snapshot.generation + 1}
+    snapshot = reports_debug(%{snapshot | generation: state.snapshot.generation + 1})
 
     snapshot =
       if snapshot.sticky_features !== state.snapshot.sticky_features or
@@ -173,6 +178,9 @@ defmodule Featurevisor.Server do
     snapshot = Map.delete(snapshot, :normalization_update)
     publish(state.table, snapshot)
 
+    # An observer that failed is reported again for the next datafile.
+    if datafile_changed, do: forget_observer_failures(state.table, snapshot.regex_cache)
+
     if snapshot.regex_cache != state.snapshot.regex_cache,
       do: DatafileStore.retire(state.store, state.snapshot.regex_cache)
 
@@ -194,6 +202,7 @@ defmodule Featurevisor.Server do
       | closed: true,
         modules: [],
         evaluation_modules: [],
+        observers: [],
         subscriptions: [],
         listeners: %{},
         generation: snapshot.generation + 1
@@ -219,6 +228,7 @@ defmodule Featurevisor.Server do
           | closed: true,
             modules: [],
             evaluation_modules: [],
+            observers: [],
             subscriptions: [],
             listeners: %{}
         })
@@ -247,6 +257,26 @@ defmodule Featurevisor.Server do
     end
 
     :ok
+  end
+
+  # Whether anything receives a :debug diagnostic, the instance's handler or a module's, so
+  # an evaluation builds the diagnostic of how it went only then.
+  defp reports_debug(snapshot) do
+    receives =
+      Featurevisor.Diagnostic.allowed?(snapshot.log_level, :debug) or
+        Enum.any?(snapshot.subscriptions, &Featurevisor.Diagnostic.allowed?(&1.log_level, :debug))
+
+    %{snapshot | reports_debug: receives}
+  end
+
+  @doc false
+  # Deletes the records of observers that failed with an earlier datafile. One recorded
+  # against the current datafile, since its snapshot was published, stays, or that failure
+  # would be reported twice.
+  def forget_observer_failures(table, current) do
+    :ets.select_delete(table, [
+      {{{:observer_failed, :_, :"$1"}}, [{:"=/=", :"$1", {:const, current}}], [true]}
+    ])
   end
 
   def update(pid, fun), do: GenServer.call(pid, {:update, fun})
@@ -373,10 +403,7 @@ defmodule Featurevisor.Server do
   end
 
   defp use_snapshot(table, snap, fun) do
-    current = snapshot(table)
-
-    if current.regex_cache == snap.regex_cache and
-         current.sticky_table == snap.sticky_table and not current.closed do
+    if unchanged?(table, snap) or current?(snapshot(table), snap) do
       try do
         fun.(snap)
       after
@@ -388,6 +415,20 @@ defmodule Featurevisor.Server do
       StickyStore.unpin(snap.sticky_table)
       with_snapshot(table, fun)
     end
+  end
+
+  # Whether the snapshot is still the published one, by its generation, which every update
+  # moves, so a getter copies the snapshot out of the table once rather than twice. Published
+  # but not yet numbered, a snapshot reads as changed, and the full check below decides.
+  defp unchanged?(table, snap) do
+    :ets.lookup_element(table, :generation, 2) == snap.generation
+  rescue
+    ArgumentError -> false
+  end
+
+  defp current?(current, snap) do
+    current.regex_cache == snap.regex_cache and current.sticky_table == snap.sticky_table and
+      not current.closed
   end
 
   defp pin(table) do

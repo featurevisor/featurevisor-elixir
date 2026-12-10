@@ -428,8 +428,8 @@ defmodule Featurevisor do
           evaluation_options
         else
           Map.merge(evaluation_options, %{
-            sticky_features: StickyStore.materialize(options.__sticky_features_source.()),
-            sticky_variables: StickyStore.materialize(options.__sticky_variables_source.())
+            sticky_features: options.__sticky_features_source.(),
+            sticky_variables: options.__sticky_variables_source.()
           })
         end
 
@@ -443,6 +443,8 @@ defmodule Featurevisor do
           state_signature: options.__state_signature,
           child_signature: options[:__child_signature]
         })
+
+      observe = observer(instance, snap, options)
 
       try do
         EvaluationSession.run(
@@ -462,7 +464,7 @@ defmodule Featurevisor do
                   )
 
             if snap.evaluation_modules != [],
-              do: EvaluationSession.update_current(session, evaluation_options)
+              do: EvaluationSession.update_current(session, evaluation_options, observe != nil)
 
             resolved_key = evaluation_options.variable_key
 
@@ -476,6 +478,7 @@ defmodule Featurevisor do
                 StickyStore.has_key?(sticky, resolved_key) ->
                   %Featurevisor.Evaluation{
                     type: :variable,
+                    key: resolved_key,
                     variable_key: resolved_key,
                     variable: variable,
                     variable_value: sticky[resolved_key],
@@ -495,6 +498,7 @@ defmodule Featurevisor do
                 true ->
                   %Featurevisor.Evaluation{
                     type: :variable,
+                    key: resolved_key,
                     variable_key: resolved_key,
                     reason: :variable_not_found
                   }
@@ -547,17 +551,17 @@ defmodule Featurevisor do
                   :child_signature
                 ])
                 |> Map.put_new_lazy(:sticky_features, fn ->
-                  StickyStore.materialize(resolved_options.__sticky_features_source.())
+                  resolved_options.__sticky_features_source.()
                 end)
                 |> Map.put_new_lazy(:sticky_variables, fn ->
-                  StickyStore.materialize(resolved_options.__sticky_variables_source.())
+                  resolved_options.__sticky_variables_source.()
                 end)
               end
 
             evaluation =
               Enum.reduce(modules, evaluation, fn module, current ->
                 if module.after_evaluation,
-                  do: module.after_evaluation.(current, after_options),
+                  do: Module.after_evaluation(module, current, after_options, resolved_key),
                   else: current
               end)
 
@@ -573,15 +577,21 @@ defmodule Featurevisor do
               })
             end
 
-            report(instance, %{
-              level: :debug,
-              code: Atom.to_string(evaluation.reason),
-              message: "Global variable evaluated",
-              details: Featurevisor.Evaluation.to_map(evaluation)
-            })
+            if snap.reports_debug do
+              report(instance, %{
+                level: :debug,
+                code: to_string(evaluation.reason),
+                message: "Global variable evaluated",
+                details: Featurevisor.Evaluation.to_map(evaluation)
+              })
+            end
 
-            evaluation
-          end
+            # Diagnostics above may reach handlers, so observing reads the membership again.
+            if observe,
+              do: {evaluation, evaluation_options.context, nil},
+              else: evaluation
+          end,
+          observe
         )
       rescue
         error ->
@@ -590,9 +600,14 @@ defmodule Featurevisor do
                options[:__prerequisite] == true,
              do: reraise(error, __STACKTRACE__)
 
+          # The variable and the context the modules' before_evaluation left, when they did.
+          failed = EvaluationSession.failed(session)
+          resolved = (failed && failed.current[:variable_key]) || variable_key
+
           evaluation = %Featurevisor.Evaluation{
             type: :variable,
-            variable_key: variable_key,
+            key: resolved,
+            variable_key: resolved,
             reason: :error,
             error: error
           }
@@ -611,6 +626,12 @@ defmodule Featurevisor do
             originalError: error,
             details: Featurevisor.Evaluation.to_map(evaluation)
           })
+
+          # The call's default applies whatever failed, after the diagnostic.
+          evaluation = Evaluator.apply_default(evaluation, evaluation_options)
+
+          if observe,
+            do: observe.({evaluation, (failed && failed[:context]) || memo_options.context, nil})
 
           evaluation
       end
@@ -632,7 +653,7 @@ defmodule Featurevisor do
         ]),
         fn module, current ->
           if module.before_evaluation,
-            do: module.before_evaluation.(current),
+            do: Module.before_evaluation(module, current),
             else: current
         end
       )
@@ -737,6 +758,9 @@ defmodule Featurevisor do
   @doc "Evaluates all or selected features."
   def get_feature_evaluations(instance, context \\ %{}, feature_keys \\ [], options \\ %{}) do
     keys = if feature_keys == [], do: get_feature_keys(instance), else: feature_keys
+    # Its own reads, which observers see as bulk, while what a module or an observer
+    # reads meanwhile stays that code's own read.
+    options = options |> normalize_options() |> Map.put(:__bulk, true)
 
     Map.new(keys, fn key ->
       value = %{enabled: enabled?(instance, key, context, options)}
@@ -770,6 +794,7 @@ defmodule Featurevisor do
         options \\ %{}
       ) do
     keys = if variable_keys == [], do: get_global_variable_keys(instance), else: variable_keys
+    options = options |> normalize_options() |> Map.put(:__bulk, true)
     Map.new(keys, &{&1, get_global_variable(instance, &1, context, options)})
   end
 
@@ -817,6 +842,7 @@ defmodule Featurevisor do
              state
              | modules: modules,
                evaluation_modules: Module.with_evaluation_hooks(modules),
+               observers: Module.observers(modules),
                pending_modules: Enum.reject(state.pending_modules, &(&1.id == module.id))
            }}
         end)
@@ -824,8 +850,11 @@ defmodule Featurevisor do
         once(fn ->
           if Process.alive?(instance.pid), do: remove_module_by_id(instance, module.id), else: :ok
         end)
-      rescue
-        error ->
+      catch
+        # A setup that throws or exits fails as one that raises, so its name, held while it
+        # ran, is given back rather than held for good.
+        kind, reason ->
+          error = Featurevisor.CallbackError.wrap(kind, reason, __STACKTRACE__)
           clear_pending_module(instance, module.id)
           clear_module_subscriptions(instance, module.id)
 
@@ -864,6 +893,7 @@ defmodule Featurevisor do
            state
            | modules: retained,
              evaluation_modules: Module.with_evaluation_hooks(retained),
+             observers: Module.observers(retained),
              subscriptions: subscriptions
          }}
       end)
@@ -952,26 +982,15 @@ defmodule Featurevisor do
         feature_key: feature_key,
         variable_key: variable_key,
         context: effective_context(snap, context, options),
-        # Preserve ordinary maps in callback options. The common path without
-        # modules reads only the entity rows it actually needs.
-        datafile:
-          if(snap.evaluation_modules == [],
-            do: snap.datafile,
-            else: Server.materialize_datafile(snap.datafile)
-          ),
+        # Modules get the snapshot's own views, as a package's evaluation does, so a getter
+        # never copies the datafile. The views are read with Access.
+        datafile: snap.datafile,
         regex_cache: snap.regex_cache,
         report: reporter(instance),
+        reports_debug: snap.reports_debug,
         modules: snap.evaluation_modules,
-        sticky_features:
-          if(snap.evaluation_modules == [],
-            do: options.__sticky_features_source.(),
-            else: StickyStore.materialize(options.__sticky_features_source.())
-          ),
-        sticky_variables:
-          if(snap.evaluation_modules == [],
-            do: options.__sticky_variables_source.(),
-            else: StickyStore.materialize(options.__sticky_variables_source.())
-          ),
+        sticky_features: options.__sticky_features_source.(),
+        sticky_variables: options.__sticky_variables_source.(),
         sticky_owner: true,
         sticky_features_token: options[:__sticky_features_token],
         sticky_variables_token: options[:__sticky_variables_token],
@@ -993,17 +1012,23 @@ defmodule Featurevisor do
         default_variable_value: Map.get(options, :default_variable_value)
       }
 
+      observe = observer(instance, snap, options)
+
       try do
-        Evaluator.evaluate_with_modules(evaluation_options)
+        Evaluator.evaluate_with_modules(evaluation_options, observe)
       rescue
         error in [Featurevisor.RequirementCycleError, Featurevisor.RequirementError] ->
           if options[:__prerequisite] == true do
             reraise error, __STACKTRACE__
           else
+            # Named as a successful evaluation would be: by the feature the modules left.
+            {named_feature, named_variable, context} = Evaluator.failed(evaluation_options)
+
             evaluation = %Featurevisor.Evaluation{
               type: type,
-              feature_key: feature_key,
-              variable_key: variable_key,
+              key: named_feature,
+              feature_key: named_feature,
+              variable_key: named_variable,
               reason: :error,
               error: error
             }
@@ -1016,10 +1041,80 @@ defmodule Featurevisor do
               details: Featurevisor.Evaluation.to_map(evaluation)
             })
 
+            evaluation = Evaluator.apply_default(evaluation, evaluation_options)
+
+            if observe, do: observe.({evaluation, context, nil})
+
             evaluation
           end
       end
     end)
+  end
+
+  # What hands an evaluation to the observing modules, or nil when none observed as the
+  # evaluation began, which is all a getter without observers pays. Where the evaluation
+  # came from goes down the call in the options the getter began with, never on the
+  # instance, so what an observer or another process reads meanwhile is its own
+  # application read.
+  defp observer(_instance, %{observers: []}, _options), do: nil
+
+  defp observer(instance, _snap, options) do
+    source =
+      case options do
+        %{__prerequisite: true} -> :dependency
+        %{__bulk: true} -> :bulk
+        _ -> :application
+      end
+
+    fn {evaluation, context, current} ->
+      observe(instance, evaluation, context, source, current)
+    end
+  end
+
+  # Hands an evaluation the caller gets to every observing module, in registration order,
+  # with the membership when observing begins, so a module removed during after_evaluation
+  # does not observe: the snapshot the after phase read when no module ran in it, or the
+  # one read now, inside the evaluation's request, from the process's cache. What an
+  # observer returns is ignored. One that raises, throws or exits changes nothing, and is
+  # reported once per module and datafile, while the next still observe.
+  defp observe(instance, evaluation, context, source, current) do
+    snap = current || Server.snapshot(instance.table)
+    observe_each(snap.observers, instance, snap, evaluation, %{source: source, context: context})
+  end
+
+  defp observe_each([], _instance, _snap, _evaluation, _options), do: :ok
+
+  defp observe_each([module | rest], instance, snap, evaluation, options) do
+    try do
+      module.observe_evaluation.(evaluation, options)
+    catch
+      kind, reason ->
+        observer_failed(instance, snap, module, evaluation, kind, reason, __STACKTRACE__)
+    end
+
+    observe_each(rest, instance, snap, evaluation, options)
+  end
+
+  defp observer_failed(instance, snap, module, evaluation, kind, reason, stacktrace) do
+    if first_observer_failure?(instance, module, snap) do
+      report(instance, %{
+        level: :error,
+        code: "module_observer_error",
+        message: "observeEvaluation failed",
+        moduleName: module.name,
+        originalError: Featurevisor.CallbackError.wrap(kind, reason, stacktrace),
+        details: %{type: evaluation.type, key: evaluation.key}
+      })
+    end
+  end
+
+  # Once per module and datafile, for every process: the owner deletes the records
+  # when the datafile changes, and the datafile's table in the key keeps a record from
+  # an evaluation that began before the change from silencing the next datafile.
+  defp first_observer_failure?(instance, module, snap) do
+    :ets.insert_new(instance.table, {{:observer_failed, module.id, snap.regex_cache}})
+  rescue
+    ArgumentError -> false
   end
 
   defp effective_context(snap, context, options) do
@@ -1066,6 +1161,7 @@ defmodule Featurevisor do
 
       %Featurevisor.Evaluation{
         type: :variable,
+        key: key,
         variable_key: key,
         variable: variable,
         variable_value: variable[value_key],
@@ -1077,6 +1173,7 @@ defmodule Featurevisor do
         if Map.has_key?(variable, "compose") do
           %Featurevisor.Evaluation{
             type: :variable,
+            key: key,
             variable_key: key,
             variable: variable,
             variable_value:
@@ -1201,6 +1298,7 @@ defmodule Featurevisor do
         {next_value, next_paths,
          %Featurevisor.Evaluation{
            type: :variable,
+           key: config.key,
            variable_key: config.key,
            variable: config.variable,
            variable_value: next_value,
@@ -1232,6 +1330,7 @@ defmodule Featurevisor do
   defp default_global_variable_evaluation(key, variable) do
     %Featurevisor.Evaluation{
       type: :variable,
+      key: key,
       variable_key: key,
       variable: variable,
       variable_value: variable["defaultValue"],
@@ -1589,16 +1688,21 @@ defmodule Featurevisor do
       match_conditions: fn conditions, context, options ->
         match_package_conditions(instance, conditions, context, options, module)
       end,
-      # Evaluates a package's own entry as a getter evaluates a feature: every
-      # module's before_evaluation runs first, with type and key naming the entry,
-      # and the callback answers conditions with the context the modules leave, in
-      # one dependency session. The callback's result is returned.
-      evaluate: fn request, callback -> evaluate_package(instance, request, callback, module) end
+      # Answers for a package's own entry as a getter evaluates a feature, through every
+      # phase: before_evaluation with type and key naming the entry, the callback in one
+      # dependency session answering %{reason: reason, details: details}, the evaluation
+      # built from it through after_evaluation, then observed and returned.
+      evaluate: fn request, callback -> answer_package(instance, request, callback) end,
+      # Reads a package's own entry without answering for it: every module's
+      # before_evaluation runs first, and the callback answers conditions with the
+      # context the modules leave, in one dependency session. Its result is returned,
+      # and nothing observes it. This was evaluate before the evaluation contract.
+      read: fn request, callback -> evaluate_package(instance, request, callback) end
     }
   end
 
-  # A package's own entry, evaluated with the module phases a getter runs before evaluating.
-  defp evaluate_package(instance, request, callback, module) do
+  # A package's own entry, read with the module phases a getter runs before evaluating.
+  defp evaluate_package(instance, request, callback) do
     request = normalize_options(request || %{})
     type = to_string(request[:type] || "package")
     key = request[:key]
@@ -1613,12 +1717,12 @@ defmodule Featurevisor do
 
         # One session for every condition the package answers in this evaluation.
         EvaluationSession.run(sources.__session, %{type: type, entry_key: key}, false, fn _ ->
-          evaluated = package_before_modules(instance, snap, dependencies, type, key, module)
+          evaluated = package_before_modules(instance, snap, dependencies, type, key)
 
           callback.(%Featurevisor.PackageEvaluationScope{
             context: evaluated.context,
             match: fn conditions, readers ->
-              match_in_evaluation(instance, conditions, evaluated, readers, type, key, module)
+              match_in_evaluation(instance, conditions, evaluated, readers, type, key)
             end
           })
         end)
@@ -1627,29 +1731,21 @@ defmodule Featurevisor do
   end
 
   # Every module's before_evaluation in registration order, as a getter runs them,
-  # with options naming the package's entry. A module that raises reports
-  # evaluation_error, and the evaluation goes on with the options before the modules.
-  defp package_before_modules(instance, snap, dependencies, type, key, module) do
+  # with options naming the package's entry. A module that fails, or answers no options,
+  # reports evaluation_error, and the evaluation goes on with the options before the modules.
+  defp package_before_modules(instance, snap, dependencies, type, key) do
     if Enum.any?(snap.evaluation_modules, & &1.before_evaluation),
-      do: run_package_before_modules(instance, snap, dependencies, type, key, module),
+      do: run_package_before_modules(instance, snap, dependencies, type, key),
       else: dependencies
   end
 
-  defp run_package_before_modules(instance, snap, dependencies, type, key, module) do
-    public = %{
-      type: type,
-      key: key,
-      context: dependencies.context,
-      datafile: Server.materialize_datafile(snap.datafile),
-      modules: snap.evaluation_modules,
-      sticky_features: StickyStore.materialize(dependencies.sticky_features),
-      sticky_variables: StickyStore.materialize(dependencies.sticky_variables)
-    }
+  defp run_package_before_modules(instance, snap, dependencies, type, key) do
+    public = package_options(snap, dependencies, type, key)
 
     result =
       Enum.reduce(snap.evaluation_modules, public, fn current_module, current ->
         if current_module.before_evaluation,
-          do: current_module.before_evaluation.(current),
+          do: Module.before_evaluation(current_module, current),
           else: current
       end)
 
@@ -1659,8 +1755,229 @@ defmodule Featurevisor do
     |> replace_sticky(:sticky_variables, :sticky_variables_token, result, public)
   rescue
     error ->
-      package_evaluation_failed(instance, module, type, key, "beforeEvaluation failed", error)
+      package_evaluation_failed(instance, type, key, "beforeEvaluation failed", error)
       dependencies
+  end
+
+  # A package's answer for its entry, through the phases a getter's evaluation runs. The
+  # first failure, a module's in any phase, the callback's own or a condition's, is kept:
+  # every later condition raises it again, and the answer is :error whatever the callback
+  # answers, with one evaluation_error.
+  defp answer_package(instance, request, callback) do
+    request = normalize_options(request || %{})
+    type = to_string(request[:type] || "package")
+    key = request[:key]
+
+    Server.with_snapshot(instance.table, fn snap ->
+      instance
+      |> evaluation_sources(%{})
+      |> with_request_session(fn sources ->
+        Server.seed_request_cache(instance.table, snap)
+        context = Map.merge(snap.context, request[:context] || %{})
+        dependencies = global_dependencies(instance, snap, context, sources)
+        entry = %{type: type, entry_key: key}
+
+        {evaluation, context, current} =
+          EvaluationSession.run(sources.__session, entry, false, fn _ ->
+            answer_in_session(instance, snap, dependencies, type, key, callback)
+          end)
+
+        # Observed once the evaluation's frame is released, as a getter's is. An observer's
+        # own reads start sessions of their own, since a session goes down the call.
+        if snap.observers != [],
+          do: observe(instance, evaluation, context, :application, current)
+
+        evaluation
+      end)
+    end)
+  end
+
+  defp answer_in_session(instance, snap, dependencies, type, key, callback) do
+    # The failure a condition left, in this process only, for this evaluation's session.
+    failed = {__MODULE__, :package_failure, dependencies.session}
+
+    try do
+      outcome =
+        case answering_before_modules(snap, dependencies, type, key) do
+          {:ok, evaluated, options} ->
+            scope = %Featurevisor.PackageEvaluationScope{
+              context: evaluated.context,
+              match: fn conditions, readers ->
+                match_or_fail(conditions, evaluated, readers, type, key, failed)
+              end
+            }
+
+            {answered(callback, scope, failed), evaluated, options}
+
+          {:failed, failure} ->
+            {{:failed, failure}, dependencies, nil}
+        end
+
+      {evaluation, context, current} = package_evaluation(instance, snap, outcome, type, key)
+
+      if evaluation.reason == :error do
+        report(instance, %{
+          level: :error,
+          code: "evaluation_error",
+          message: "Package evaluation failed",
+          originalError: evaluation.error,
+          details: %{type: type, key: key}
+        })
+      end
+
+      {evaluation, context, current}
+    after
+      Process.delete(failed)
+    end
+  end
+
+  # Every module's before_evaluation, as a getter runs them, with options naming the entry,
+  # or the failure of the one that raised, threw or exited.
+  defp answering_before_modules(snap, dependencies, type, key) do
+    if Enum.any?(snap.evaluation_modules, & &1.before_evaluation) do
+      public = package_options(snap, dependencies, type, key)
+
+      result =
+        Enum.reduce(snap.evaluation_modules, public, fn current_module, current ->
+          if current_module.before_evaluation,
+            do: Module.before_evaluation(current_module, current),
+            else: current
+        end)
+
+      evaluated =
+        dependencies
+        |> Map.put(:context, result[:context] || dependencies.context)
+        |> replace_sticky(:sticky_features, :sticky_features_token, result, public)
+        |> replace_sticky(:sticky_variables, :sticky_variables_token, result, public)
+
+      {:ok, evaluated, result}
+    else
+      {:ok, dependencies, nil}
+    end
+  catch
+    kind, reason -> {:failed, {kind, reason, __STACKTRACE__}}
+  end
+
+  # The options modules see for a package's entry. The datafile and the sticky values are
+  # the snapshot's own views, read with Access during the callback, as JavaScript hands an
+  # adapter: a copy of every entry would cost a validation more than the validation does.
+  defp package_options(snap, dependencies, type, key) do
+    %{
+      type: type,
+      key: key,
+      context: dependencies.context,
+      datafile: snap.datafile,
+      modules: snap.evaluation_modules,
+      sticky_features: dependencies.sticky_features,
+      sticky_variables: dependencies.sticky_variables
+    }
+  end
+
+  defp match_or_fail(conditions, evaluated, readers, type, key, failed) do
+    case Process.get(failed) do
+      nil ->
+        try do
+          Featurevisor.PackageConditions.match(conditions, evaluated, readers, type, key)
+        catch
+          kind, reason ->
+            Process.put(failed, {kind, reason, __STACKTRACE__})
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+
+      {kind, reason, stacktrace} ->
+        :erlang.raise(kind, reason, stacktrace)
+    end
+  end
+
+  # What the callback answered, or the first failure, a condition's before the callback's own.
+  defp answered(callback, scope, failed) do
+    answer = callback.(scope)
+
+    case Process.get(failed) do
+      nil -> {:answered, answer}
+      failure -> {:failed, failure}
+    end
+  catch
+    kind, reason -> {:failed, Process.get(failed) || {kind, reason, __STACKTRACE__}}
+  end
+
+  # The evaluation, a new value from the callback's reason and details, through every
+  # module's after_evaluation, or the failure as reason :error.
+  # With the snapshot the after phase read, when no module ran in it, for observing.
+  defp package_evaluation(_instance, _snap, {{:failed, failure}, evaluated, _}, type, key),
+    do: {failed_package_evaluation(failure, type, key), evaluated.context, nil}
+
+  defp package_evaluation(instance, snap, {{:answered, answer}, evaluated, options}, type, key) do
+    context = evaluated.context
+
+    case answer do
+      # An error is raised, so it has its error, one diagnostic, and no after_evaluation.
+      %{reason: "error"} ->
+        error =
+          RuntimeError.exception(
+            "The callback of evaluate for #{type} #{inspect(key)} answered error. " <>
+              "Raise the error instead."
+          )
+
+        {failed_package_evaluation({:error, error, []}, type, key), context, nil}
+
+      %{reason: reason} when is_binary(reason) ->
+        evaluation = %Featurevisor.Evaluation{
+          type: type,
+          key: key,
+          reason: reason,
+          details: Map.get(answer, :details)
+        }
+
+        {evaluation, current} =
+          after_package_modules(instance, snap, evaluation, options, evaluated)
+
+        {evaluation, context, current}
+
+      _ ->
+        error =
+          ArgumentError.exception(
+            "The callback of evaluate for #{type} #{inspect(key)} answered no reason. " <>
+              "Answer %{reason: reason, details: details} with the reason as text, " <>
+              "or use read for a result that is not an answer."
+          )
+
+        {failed_package_evaluation({:error, error, []}, type, key), context, nil}
+    end
+  end
+
+  # Every module's after_evaluation, with the membership when the phase starts.
+  defp after_package_modules(instance, snap, evaluation, options, evaluated) do
+    case Server.snapshot(instance.table) do
+      %{evaluation_modules: []} = current ->
+        {evaluation, current}
+
+      %{evaluation_modules: modules} ->
+        # The options the before phase left, or those it would have started with.
+        options = options || package_options(snap, evaluated, evaluation.type, evaluation.key)
+
+        evaluation =
+          Enum.reduce(modules, evaluation, fn module, current ->
+            if module.after_evaluation,
+              do: Module.after_evaluation(module, current, options, evaluation.key),
+              else: current
+          end)
+
+        {evaluation, nil}
+    end
+  catch
+    kind, reason ->
+      {failed_package_evaluation({kind, reason, __STACKTRACE__}, evaluation.type, evaluation.key),
+       nil}
+  end
+
+  defp failed_package_evaluation({kind, reason, stacktrace}, type, key) do
+    %Featurevisor.Evaluation{
+      type: type,
+      key: key,
+      reason: :error,
+      error: Featurevisor.CallbackError.wrap(kind, reason, stacktrace)
+    }
   end
 
   defp replace_sticky(dependencies, field, token, result, public) do
@@ -1669,32 +1986,29 @@ defmodule Featurevisor do
       else: dependencies
   end
 
-  defp match_in_evaluation(instance, conditions, evaluated, readers, type, key, module) do
+  defp match_in_evaluation(instance, conditions, evaluated, readers, type, key) do
     Featurevisor.PackageConditions.match(conditions, evaluated, readers, type, key)
   rescue
     error ->
-      package_evaluation_failed(instance, module, type, key, "matchConditions failed", error)
+      package_evaluation_failed(instance, type, key, "matchConditions failed", error)
       false
   catch
     kind, reason ->
       error = Exception.normalize(kind, reason, __STACKTRACE__)
-      package_evaluation_failed(instance, module, type, key, "matchConditions failed", error)
+      package_evaluation_failed(instance, type, key, "matchConditions failed", error)
       false
   end
 
-  defp package_evaluation_failed(instance, module, type, key, message, error) do
-    report(
-      instance,
-      %{
-        level: :error,
-        code: "evaluation_error",
-        message: message,
-        originalError: error,
-        details: Map.reject(%{type: type, key: key}, fn {_name, value} -> is_nil(value) end),
-        module: module.name
-      },
-      module.id
-    )
+  # Reported by the instance, as evaluate's failures are, so every diagnostic subscriber
+  # gets it, the subscription of the module that read included.
+  defp package_evaluation_failed(instance, type, key, message, error) do
+    report(instance, %{
+      level: :error,
+      code: "evaluation_error",
+      message: message,
+      originalError: error,
+      details: Map.reject(%{type: type, key: key}, fn {_name, value} -> is_nil(value) end)
+    })
   end
 
   defp section(snap, name) do
@@ -1750,31 +2064,28 @@ defmodule Featurevisor do
       end)
     end)
   rescue
-    error -> package_conditions_failed(instance, module, type_of(options, module), options, error)
+    error -> package_conditions_failed(instance, type_of(options, module), options, error)
   catch
     kind, reason ->
       error = Exception.normalize(kind, reason, __STACKTRACE__)
-      package_conditions_failed(instance, module, type_of(options, module), options, error)
+      package_conditions_failed(instance, type_of(options, module), options, error)
   end
 
   defp type_of(options, module),
     do: to_string(normalize_options(options || %{})[:type] || module.name || "package")
 
-  defp package_conditions_failed(instance, module, type, options, error) do
+  # Reported by the instance, so every diagnostic subscriber gets it, the subscription of
+  # the module that asked included.
+  defp package_conditions_failed(instance, type, options, error) do
     key = normalize_options(options || %{})[:key]
 
-    report(
-      instance,
-      %{
-        level: :error,
-        code: "evaluation_error",
-        message: "matchConditions failed",
-        module: module.name,
-        originalError: error,
-        details: if(key, do: %{type: type, key: key}, else: %{type: type})
-      },
-      module.id
-    )
+    report(instance, %{
+      level: :error,
+      code: "evaluation_error",
+      message: "matchConditions failed",
+      originalError: error,
+      details: if(key, do: %{type: type, key: key}, else: %{type: type})
+    })
 
     false
   end
@@ -1824,6 +2135,7 @@ defmodule Featurevisor do
            state
            | modules: retained,
              evaluation_modules: Module.with_evaluation_hooks(retained),
+             observers: Module.observers(retained),
              subscriptions: Enum.reject(state.subscriptions, &(&1.source == id))
          }}
       end)

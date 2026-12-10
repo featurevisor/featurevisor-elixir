@@ -1,8 +1,10 @@
 defmodule Featurevisor.PackageEvaluationScope do
   @moduledoc """
-  What a package evaluation's callback reads with: the context after every
-  module's `before_evaluation`, as a getter's conditions see it, and conditions
-  answered with it in the evaluation's one dependency session.
+  What the callback of the module API's `evaluate` or `read` reads with: the
+  context after every module's `before_evaluation`, as a getter's conditions see
+  it, and conditions answered with it in the evaluation's one dependency session.
+  In `evaluate`, a condition that cannot be answered raises, and so does every
+  condition after it, so the answer is `:error` whatever the callback does.
 
   A scope is for the process that runs the callback, while it runs. Its
   dependency session belongs to that process, so pass the scope to no other

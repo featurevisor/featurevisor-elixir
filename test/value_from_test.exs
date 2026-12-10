@@ -336,7 +336,7 @@ defmodule Featurevisor.ValueFromTest do
           conditions <- [text, Jason.decode!(text)] do
         assert api.match_conditions.(conditions, %{}, type: "schema", key: "k", readers: readers)
 
-        assert api.evaluate.(%{type: "schema", key: "k"}, fn scope ->
+        assert api.read.(%{type: "schema", key: "k"}, fn scope ->
                  Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)
                end)
       end

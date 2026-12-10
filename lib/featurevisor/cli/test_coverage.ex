@@ -28,7 +28,11 @@ defmodule Featurevisor.CLI.TestCoverage do
     %Module{
       name: "tester-coverage",
       after_evaluation: fn evaluation, _options ->
-        unless evaluation.feature_key in synthetic, do: observe(table, metadata, evaluation)
+        # A package's evaluation, such as a schema validation, covers no rule.
+        if evaluation.type in [:flag, :variation, :variable] and
+             evaluation.feature_key not in synthetic,
+           do: observe(table, metadata, evaluation)
+
         evaluation
       end
     }

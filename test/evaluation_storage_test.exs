@@ -66,7 +66,7 @@ defmodule Featurevisor.EvaluationStorageTest do
     assert Featurevisor.enabled?(f, "flag")
   end
 
-  test "primary and child sticky handoffs stay bounded while modules receive ordinary maps" do
+  test "primary and child sticky handoffs stay bounded while modules receive the sticky views" do
     sticky = Map.new(1..5_000, &{"padding#{&1}", %{"enabled" => true}})
     sticky = Map.put(sticky, "flag", %{"enabled" => true})
     values = Map.new(1..5_000, &{"padding#{&1}", &1})
@@ -97,12 +97,12 @@ defmodule Featurevisor.EvaluationStorageTest do
 
     module = %Module{
       before_evaluation: fn options ->
-        assert is_map(options.sticky_features)
-        refute is_struct(options.sticky_features)
-        assert map_size(options.sticky_features) == 5_001
-        assert is_map(options.sticky_variables)
-        refute is_struct(options.sticky_variables)
-        assert map_size(options.sticky_variables) == 5_001
+        # Views read with Access, so a getter copies neither store.
+        assert %StickyStore{} = options.sticky_features
+        assert options.sticky_features["flag"] == %{"enabled" => true}
+        assert options.sticky_features["missing"] == nil
+        assert %StickyStore{} = options.sticky_variables
+        assert options.sticky_variables["value"] == "sticky"
         options
       end
     }
@@ -468,16 +468,18 @@ defmodule Featurevisor.EvaluationStorageTest do
     assert Featurevisor.get_global_variable(f, "value") == "version30"
   end
 
-  test "module callback options still contain full maps and keep their starting datafile" do
+  test "module callback options hold views read with Access and keep their starting datafile" do
     f = instance()
     parent = self()
 
     unsubscribe =
       Featurevisor.add_module(f, %Module{
         before_evaluation: fn options ->
-          assert is_map(options.datafile["features"])
-          refute is_struct(options.datafile["features"])
-          assert Map.keys(options.datafile["features"]) |> Enum.sort() == ["dependency", "flag"]
+          # A view, read with Access, never a copy of the datafile.
+          assert is_struct(options.datafile["features"])
+          assert is_map(options.datafile["features"][options.feature_key])
+          assert options.datafile["features"]["flag"]["bucketBy"] == "userId"
+          assert options.datafile["features"]["missing"] == nil
           refute Map.has_key?(options, :entity_source)
           before = options.datafile
 
@@ -488,6 +490,7 @@ defmodule Featurevisor.EvaluationStorageTest do
 
           Featurevisor.set_datafile(f, datafile("next"), true)
           assert options.datafile == before
+          assert options.datafile["features"]["flag"]["bucketBy"] == "userId"
           options
         end
       })
@@ -499,6 +502,37 @@ defmodule Featurevisor.EvaluationStorageTest do
     refute_receive {:callback_revision, _, _, _}
     unsubscribe.()
     assert Featurevisor.get_global_variable(f, "value") == "next"
+  end
+
+  test "a getter's module reads a feature through the snapshot's view without a copy" do
+    padding = Map.new(1..2_000, &{"padding#{&1}", %{"bucketBy" => "userId"}})
+    base = datafile()
+    f = instance(%{base | "features" => Map.merge(base["features"], padding)})
+    parent = self()
+
+    module = %Module{
+      before_evaluation: fn options ->
+        features = options.datafile["features"]
+        send(parent, {:seen, options.type, features, features["flag"]["bucketBy"]})
+        options
+      end,
+      after_evaluation: fn evaluation, options ->
+        send(parent, {:after, options.datafile["features"]["flag"]["bucketBy"]})
+        evaluation
+      end
+    }
+
+    snapshot = Server.snapshot(f.table)
+    unsubscribe = Featurevisor.add_module(f, module)
+    assert Featurevisor.enabled?(f, "flag")
+    assert_receive {:seen, :flag, features, "userId"}
+    assert_receive {:after, "userId"}
+
+    # The options hold the snapshot's own collection, a small struct pointing at its table,
+    # not 2,000 entries copied out of it.
+    assert features == snapshot.datafile["features"]
+    assert :erts_debug.flat_size(features) < 50
+    unsubscribe.()
   end
 
   test "closing callbacks retain selected definitions but prevent later definition reads" do

@@ -56,18 +56,79 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
-  # Runs fun in the schema's package evaluation, so modules see it as they see a getter,
-  # and its conditions read the context they leave. Conditions read through the SDK, so a
-  # segment means in a schema what it means in a flag. fun gets the context and a matcher
-  # of conditions and an input reader.
-  def evaluate(store, schema, context, fun) do
-    store.api.evaluate.(%{type: "schema", key: schema, context: context || %{}}, fn scope ->
-      fun.(scope.context, fn conditions, reader ->
-        Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, %{
-          "input" => reader
-        })
-      end)
+  # Runs fun in a read of the schema, as a getter runs a flag's: modules' before_evaluation
+  # sees it, and its conditions read the context they leave. Conditions read through the
+  # SDK, so a segment means in a schema what it means in a flag. fun gets the context and a
+  # matcher of conditions and an input reader. Nothing observes a read, for what answers
+  # nothing on its own, such as a field's description.
+  def read(store, schema, context, fun) do
+    store.api.read.(request(schema, context), fn scope ->
+      fun.(scope.context, matcher(scope))
     end)
+  end
+
+  # Runs fun in the schema's evaluation, through every module phase, as read does and then
+  # after_evaluation and observe_evaluation, so modules see the validation. fun answers
+  # {answer, result}: the reason and details for modules, and what the validation keeps
+  # for itself, given back as {evaluation, result}, with result nil when fun did not
+  # answer. A condition that fails makes the answer :error and stops fun, while an error of
+  # the application's own that fun raises, such as a translator's, is raised again once
+  # modules have seen the evaluation fail, unless a condition failed before it.
+  def evaluate(store, schema, context, fun) do
+    # What fun leaves for the caller, in this process only: a callback cannot set a
+    # variable of the function that called it.
+    outcome = {__MODULE__, make_ref()}
+
+    try do
+      evaluate(store, schema, context, fun, outcome)
+    after
+      Process.delete(outcome)
+    end
+  end
+
+  defp evaluate(store, schema, context, fun, outcome) do
+    evaluation =
+      store.api.evaluate.(request(schema, context), fn scope ->
+        match = matcher(scope)
+
+        watched = fn conditions, reader ->
+          try do
+            match.(conditions, reader)
+          catch
+            kind, reason ->
+              Process.put(outcome, :condition_failed)
+              :erlang.raise(kind, reason, __STACKTRACE__)
+          end
+        end
+
+        try do
+          {answer, result} = fun.(scope.context, watched)
+          Process.put(outcome, {:result, result})
+          answer
+        catch
+          kind, reason ->
+            if Process.get(outcome) != :condition_failed,
+              do: Process.put(outcome, {:raised, kind, reason, __STACKTRACE__})
+
+            :erlang.raise(kind, reason, __STACKTRACE__)
+        end
+      end)
+
+    case Process.get(outcome) do
+      {:raised, kind, reason, stacktrace} -> :erlang.raise(kind, reason, stacktrace)
+      {:result, result} -> {evaluation, result}
+      _ -> {evaluation, nil}
+    end
+  end
+
+  defp request(schema, context), do: %{type: "schema", key: schema, context: context || %{}}
+
+  defp matcher(scope) do
+    fn conditions, reader ->
+      Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, %{
+        "input" => reader
+      })
+    end
   end
 
   # Whether a diagnostic is new for the datafile of the current revision, which

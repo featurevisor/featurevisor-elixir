@@ -389,9 +389,9 @@ defmodule Featurevisor.NormalizationAndCompositionTest do
 
     assert_receive :composed_source_read
     refute_receive :composed_source_read
-    assert :ets.info(session, :memory) < 2000
+    # The memo keeps the value itself, and nothing of the session outlives it.
     EvaluationSession.close(session)
-    assert Process.get({EvaluationSession, session, :borrowed}) == nil
+    assert Enum.filter(Process.get_keys(), &match?({EvaluationSession, ^session, _}, &1)) == []
   end
 
   test "dependency events propagate raw stringified mixed graphs, additions and removals without warming caches" do

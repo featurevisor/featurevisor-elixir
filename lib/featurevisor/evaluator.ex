@@ -7,12 +7,12 @@ defmodule Featurevisor.Evaluator do
     Evaluation,
     EvaluationSession,
     RequirementCycleError,
-    RequirementError,
-    StickyStore
+    RequirementError
   }
 
   @private_options [
     :session,
+    :reports_debug,
     :prerequisite,
     :state_signature,
     :state_source,
@@ -29,7 +29,12 @@ defmodule Featurevisor.Evaluator do
     :default_variable_present
   ]
 
-  def evaluate_with_modules(options) do
+  # observe, when a module observes, gets the evaluation the caller gets, the context after
+  # every before_evaluation, and the snapshot the after phase read when no module ran in
+  # it, so no callback could have changed the membership since, once the evaluation's frame
+  # of the session is released. A dependency's read may report a diagnostic after it, so a
+  # dependency's observing reads the membership again.
+  def evaluate_with_modules(options, observe \\ nil) do
     options =
       if options[:prerequisite] == true do
         current = options.state_source.()
@@ -50,52 +55,65 @@ defmodule Featurevisor.Evaluator do
         options
       end
 
-    options =
-      if options.modules == [] do
-        options
-      else
-        options
-        |> Map.update!(:sticky_features, &StickyStore.materialize/1)
-        |> Map.update!(:sticky_variables, &StickyStore.materialize/1)
-      end
+    EvaluationSession.run(
+      options.session,
+      options,
+      options[:prerequisite] == true,
+      fn options ->
+        options =
+          if options.modules == [],
+            do: refresh_inherited_sticky(options, options, false, false),
+            else: before_modules(options)
 
-    EvaluationSession.run(options.session, options, options[:prerequisite] == true, fn options ->
-      options =
-        if options.modules == [],
-          do: refresh_inherited_sticky(options, options, false, false),
-          else: before_modules(options)
+        if options.modules != [],
+          do: EvaluationSession.update_current(options.session, options, observe != nil)
 
-      if options.modules != [], do: EvaluationSession.update_current(options.session, options)
+        evaluation = evaluate(options)
+        # Default values apply to an evaluation that failed while evaluating too.
+        evaluation = apply_default(evaluation, options)
 
-      evaluation = evaluate(options)
-      evaluation = apply_default(evaluation, options)
+        current = options.state_source.()
 
-      modules = options.state_source.().evaluation_modules
+        # Only an evaluation that completes goes to after_evaluation: one that failed while
+        # evaluating, such as when a bucket_key hook raised, is seen by observers alone, as
+        # every failure is.
+        modules = if evaluation.reason == :error, do: [], else: current.evaluation_modules
 
-      after_options =
-        if modules == [],
-          do: options,
-          else:
-            options
-            |> Map.update!(:datafile, &Featurevisor.Server.materialize_datafile/1)
-            |> Map.update!(:sticky_features, &StickyStore.materialize/1)
-            |> Map.update!(:sticky_variables, &StickyStore.materialize/1)
+        key = evaluation.key
 
-      Enum.reduce(modules, evaluation, fn module, current ->
-        if module.after_evaluation,
-          do: module.after_evaluation.(current, Map.drop(after_options, @private_options)),
-          else: current
-      end)
-    end)
+        evaluation =
+          Enum.reduce(modules, evaluation, fn module, current ->
+            if module.after_evaluation,
+              do:
+                Featurevisor.Module.after_evaluation(
+                  module,
+                  current,
+                  Map.drop(options, @private_options),
+                  key
+                ),
+              else: current
+          end)
+
+        if observe,
+          do: {evaluation, options.context, unchanged(modules, current, options)},
+          else: evaluation
+      end,
+      observe
+    )
   rescue
     error in [RequirementCycleError, RequirementError] ->
       reraise error, __STACKTRACE__
 
     error ->
+      # Named and observed as a successful evaluation would be, read whether or not anyone
+      # observes, so the session keeps no failed frame for later.
+      {feature_key, variable_key, context} = failed(options)
+
       evaluation = %Evaluation{
         type: options.type,
-        feature_key: options.feature_key,
-        variable_key: options[:variable_key],
+        key: feature_key,
+        feature_key: feature_key,
+        variable_key: variable_key,
         reason: :error,
         error: error
       }
@@ -115,8 +133,34 @@ defmodule Featurevisor.Evaluator do
         "evaluation_error"
       )
 
+      # The call's default applies whatever failed, after the diagnostic, as to one that failed
+      # while evaluating. A dependency's options carry none.
+      evaluation = apply_default(evaluation, options)
+
+      if observe, do: observe.({evaluation, context, nil})
       evaluation
   end
+
+  @doc false
+  # A failed evaluation's feature, variable and context, as a successful one would have them:
+  # those its before_evaluation modules left, kept in the session's frame, or those it began
+  # with when the modules did not finish. The context is kept only while someone observes.
+  def failed(options) do
+    case EvaluationSession.failed(options.session) do
+      nil ->
+        {options.feature_key, options[:variable_key], options.context}
+
+      %{current: current} = frame ->
+        {current[:feature_key] || options.feature_key,
+         current[:variable_key] || options[:variable_key],
+         Map.get(frame, :context, options.context)}
+    end
+  end
+
+  # The after phase's snapshot, when no module ran in it and nothing reports after it.
+  defp unchanged(_modules, _current, %{prerequisite: true}), do: nil
+  defp unchanged([], current, _options), do: current
+  defp unchanged(_modules, _current, _options), do: nil
 
   defp before_modules(original_options) do
     module_options =
@@ -124,7 +168,9 @@ defmodule Featurevisor.Evaluator do
         original_options.modules,
         Map.drop(original_options, @private_options),
         fn module, current ->
-          if module.before_evaluation, do: module.before_evaluation.(current), else: current
+          if module.before_evaluation,
+            do: Featurevisor.Module.before_evaluation(module, current),
+            else: current
         end
       )
 
@@ -165,54 +211,27 @@ defmodule Featurevisor.Evaluator do
     end
   end
 
-  defp apply_default(
-         %Evaluation{type: :variation, variation: nil, variation_value: nil} = evaluation,
-         %{default_variation_present: true} = options
-       ),
-       do: %{evaluation | variation_value: options.default_variation_value}
+  @doc false
+  def apply_default(
+        %Evaluation{type: :variation, variation: nil, variation_value: nil} = evaluation,
+        %{default_variation_present: true} = options
+      ),
+      do: %{evaluation | variation_value: options.default_variation_value}
 
-  defp apply_default(
-         %Evaluation{type: :variable} = evaluation,
-         %{default_variable_present: true} = options
-       ) do
+  def apply_default(
+        %Evaluation{type: :variable} = evaluation,
+        %{default_variable_present: true} = options
+      ) do
     if variable_value_present?(evaluation),
       do: evaluation,
       else: %{evaluation | variable_value: options.default_variable_value}
   end
 
-  defp apply_default(evaluation, _), do: evaluation
+  def apply_default(evaluation, _), do: evaluation
 
+  # The evaluation, or one with reason :error for what failed while evaluating, reported once.
   defp evaluate(options) do
-    type = options.type
-    feature_key = options.feature_key
-    variable_key = options[:variable_key]
-
-    with :continue <- enabled_dependency(options),
-         :continue <- sticky(options),
-         {:ok, feature} <- feature(options) do
-      evaluate_feature(options, feature)
-    else
-      {:return, evaluation} ->
-        evaluation
-
-      {:error, :feature_not_found} ->
-        evaluation = %Evaluation{
-          type: type,
-          feature_key: feature_key,
-          variable_key: variable_key,
-          reason: :feature_not_found
-        }
-
-        report_evaluation(
-          options.report,
-          evaluation,
-          "Feature not found",
-          :warn,
-          "feature_not_found"
-        )
-
-        evaluation
-    end
+    evaluate_unguarded(options)
   rescue
     error in [RequirementCycleError, RequirementError] ->
       reraise error, __STACKTRACE__
@@ -220,6 +239,7 @@ defmodule Featurevisor.Evaluator do
     error ->
       evaluation = %Evaluation{
         type: options.type,
+        key: options.feature_key,
         feature_key: options.feature_key,
         variable_key: options[:variable_key],
         reason: :error,
@@ -237,10 +257,46 @@ defmodule Featurevisor.Evaluator do
       evaluation
   end
 
+  defp evaluate_unguarded(options) do
+    type = options.type
+    feature_key = options.feature_key
+    variable_key = options[:variable_key]
+
+    with :continue <- enabled_dependency(options),
+         :continue <- sticky(options),
+         {:ok, feature} <- feature(options) do
+      evaluate_feature(options, feature)
+    else
+      {:return, evaluation} ->
+        evaluation
+
+      {:error, :feature_not_found} ->
+        evaluation = %Evaluation{
+          type: type,
+          key: feature_key,
+          feature_key: feature_key,
+          variable_key: variable_key,
+          reason: :feature_not_found
+        }
+
+        report_evaluation(
+          options.report,
+          evaluation,
+          "Feature not found",
+          :warn,
+          "feature_not_found"
+        )
+
+        evaluation
+    end
+  end
+
   defp enabled_dependency(%{type: :flag}), do: :continue
 
+  # The flag a variation or a variable reads first. A flag that fails raises, so this
+  # evaluation fails with its error and reports it once.
   defp enabled_dependency(options) do
-    flag = evaluate(%{options | type: :flag})
+    flag = evaluate_unguarded(%{options | type: :flag})
     if flag.enabled == false, do: {:return, disabled_evaluation(options)}, else: :continue
   end
 
@@ -249,6 +305,7 @@ defmodule Featurevisor.Evaluator do
 
     base = %Evaluation{
       type: options.type,
+      key: options.feature_key,
       feature_key: options.feature_key,
       variable_key: options[:variable_key],
       reason: :disabled
@@ -296,7 +353,7 @@ defmodule Featurevisor.Evaluator do
           base
       end
 
-    report_evaluation(options.report, evaluation, "feature is disabled")
+    debug(options, evaluation, "feature is disabled")
     evaluation
   end
 
@@ -327,15 +384,17 @@ defmodule Featurevisor.Evaluator do
 
   defp return_sticky(options, values) do
     evaluation =
-      struct(
-        Evaluation,
-        Map.merge(
-          %{type: options.type, feature_key: options.feature_key, reason: :sticky},
-          values
-        )
+      Map.merge(
+        %Evaluation{
+          type: options.type,
+          key: options.feature_key,
+          feature_key: options.feature_key,
+          reason: :sticky
+        },
+        values
       )
 
-    report_evaluation(options.report, evaluation, "using sticky value")
+    debug(options, evaluation, "using sticky value")
     {:return, evaluation}
   end
 
@@ -418,6 +477,7 @@ defmodule Featurevisor.Evaluator do
   defp missing_variable(options) do
     evaluation = %Evaluation{
       type: options.type,
+      key: options.feature_key,
       feature_key: options.feature_key,
       variable_key: options.variable_key,
       reason: :variable_not_found
@@ -437,6 +497,7 @@ defmodule Featurevisor.Evaluator do
   defp no_variations(options) do
     evaluation = %Evaluation{
       type: :variation,
+      key: options.feature_key,
       feature_key: options.feature_key,
       reason: :no_variations
     }
@@ -456,6 +517,7 @@ defmodule Featurevisor.Evaluator do
             options.type == :flag and Map.has_key?(force, "enabled") ->
               %Evaluation{
                 type: :flag,
+                key: options.feature_key,
                 feature_key: options.feature_key,
                 reason: :forced,
                 force: force,
@@ -470,6 +532,7 @@ defmodule Featurevisor.Evaluator do
               if variation,
                 do: %Evaluation{
                   type: :variation,
+                  key: options.feature_key,
                   feature_key: options.feature_key,
                   reason: :forced,
                   force: force,
@@ -481,6 +544,7 @@ defmodule Featurevisor.Evaluator do
                 Map.has_key?(force["variables"], options.variable_key) ->
               %Evaluation{
                 type: :variable,
+                key: options.feature_key,
                 feature_key: options.feature_key,
                 reason: :forced,
                 force: force,
@@ -495,7 +559,7 @@ defmodule Featurevisor.Evaluator do
           end
 
         if evaluation do
-          report_evaluation(options.report, evaluation, "forced value found")
+          debug(options, evaluation, "forced value found")
           {:return, evaluation}
         else
           :continue
@@ -519,13 +583,14 @@ defmodule Featurevisor.Evaluator do
          not Conditions.matches?(feature["conditions"], options) do
       evaluation = %Evaluation{
         type: :flag,
+        key: options.feature_key,
         feature_key: options.feature_key,
         reason: :conditions_unmet,
         conditions: Featurevisor.Normalize.public(feature["conditions"]),
         enabled: false
       }
 
-      report_evaluation(options.report, evaluation, "root conditions did not match")
+      debug(options, evaluation, "root conditions did not match")
       {:return, evaluation}
     else
       :continue
@@ -547,7 +612,7 @@ defmodule Featurevisor.Evaluator do
       Enum.reduce(options.state_source.().evaluation_modules, bucket_key, fn module, value ->
         if module.bucket_key,
           do:
-            module.bucket_key.(%{
+            Featurevisor.Module.call(module.bucket_key, %{
               feature_key: options.feature_key,
               context: options.context,
               bucket_by: feature["bucketBy"],
@@ -562,7 +627,7 @@ defmodule Featurevisor.Evaluator do
       Enum.reduce(options.state_source.().evaluation_modules, bucket_value, fn module, value ->
         if module.bucket_value,
           do:
-            module.bucket_value.(%{
+            Featurevisor.Module.call(module.bucket_value, %{
               feature_key: options.feature_key,
               bucket_key: bucket_key,
               context: options.context,
@@ -606,7 +671,7 @@ defmodule Featurevisor.Evaluator do
           variable_traffic(options, feature, schema, key, value, traffic, allocation)
       end
 
-    report_evaluation(options.report, result, diagnostic_message(result))
+    debug(options, result, diagnostic_message(result))
     result
   end
 
@@ -740,18 +805,22 @@ defmodule Featurevisor.Evaluator do
 
   defp map_value(_, _), do: :missing
 
+  # The evaluation as one struct literal, its extra fields merged in one pass: every key of
+  # extras is a field, which struct/2 would check by updating the struct once per key.
   defp evaluation(options, reason, key, value, traffic, extras) do
-    base = %{
-      type: options.type,
-      feature_key: options.feature_key,
-      reason: reason,
-      bucket_key: key,
-      bucket_value: value,
-      rule_key: traffic && traffic["key"],
-      traffic: traffic
-    }
-
-    struct(Evaluation, Map.merge(base, extras))
+    Map.merge(
+      %Evaluation{
+        type: options.type,
+        key: options.feature_key,
+        feature_key: options.feature_key,
+        reason: reason,
+        bucket_key: key,
+        bucket_value: value,
+        rule_key: traffic && traffic["key"],
+        traffic: traffic
+      },
+      extras
+    )
   end
 
   defp variable_value_present?(%Evaluation{variable_value: value}) when not is_nil(value),
@@ -776,6 +845,13 @@ defmodule Featurevisor.Evaluator do
   defp variable_value_present?(_), do: false
 
   defp diagnostic_message(%Evaluation{reason: reason}), do: Atom.to_string(reason)
+
+  # A :debug diagnostic of how the evaluation went, built only when something receives that
+  # level, since its details carry the whole evaluation in its wire form.
+  defp debug(%{reports_debug: false}, _evaluation, _message), do: :ok
+
+  defp debug(options, evaluation, message),
+    do: report_evaluation(options.report, evaluation, message)
 
   defp report_evaluation(report, evaluation, message, level \\ :debug, code \\ nil) do
     report.(%{

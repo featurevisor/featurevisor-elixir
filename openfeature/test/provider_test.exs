@@ -441,6 +441,33 @@ defmodule FeaturevisorOpenFeature.ProviderTest do
     Provider.shutdown(provider)
   end
 
+  test "a reason a module gives as text reaches the metadata as it is" do
+    relabel = %Featurevisor.Module{
+      name: "relabel",
+      after_evaluation: fn evaluation, _options -> %{evaluation | reason: "relabelled"} end
+    }
+
+    provider =
+      provider(
+        featurevisor_options: %{datafile: @datafile, log_level: :fatal, modules: [relabel]}
+      )
+
+    assert {:ok,
+            %ResolutionDetails{
+              value: "on",
+              reason: :default,
+              flag_metadata: %{"featurevisorReason" => "relabelled"}
+            }} =
+             Provider.resolve_string_value(
+               provider,
+               "allocated:variation",
+               "fallback",
+               %{"targetingKey" => "allocated-user"}
+             )
+
+    Provider.shutdown(provider)
+  end
+
   test "real unmet feature prerequisites map to disabled" do
     datafile =
       put_in(@datafile, ["features", "blockedByRequirement"], %{

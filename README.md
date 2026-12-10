@@ -60,7 +60,6 @@ The Featurevisor Elixir SDK evaluates flags, variations and variables in Elixir 
 - [GitHub repositories](#github-repositories)
 - [Development](#development)
 - [Publishing](#publishing)
-  - [Release notes](#release-notes)
 - [License](#license)
 
 <!-- FEATUREVISOR_DOCS_BEGIN -->
@@ -72,7 +71,7 @@ Add `featurevisor` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.2"}
+    {:featurevisor, "~> 2.3"}
   ]
 end
 ```
@@ -270,6 +269,8 @@ label =
 ```
 
 A default counts as given whenever the key is present, so `""`, `0`, `false` and `nil` are all valid defaults.
+
+A failed variation or variable returns the call's default whatever failed, a module's `before_evaluation` or `after_evaluation`, the evaluation or its dependencies, a global variable's included. The detailed evaluation carries it too, with reason `:error`. Without a default, a failed read returns `nil`. A flag that failed is `false`.
 
 ## Evaluate everything at once
 
@@ -526,6 +527,7 @@ For `user-4`, `evaluate_flag` returns a `Featurevisor.Evaluation` with these fie
 | Field          | Value               |
 | -------------- | ------------------- |
 | `type`         | `:flag`             |
+| `key`          | `"checkout"`        |
 | `feature_key`  | `"checkout"`        |
 | `reason`       | `:rule`             |
 | `bucket_key`   | `"user-4.checkout"` |
@@ -533,7 +535,7 @@ For `user-4`, `evaluate_flag` returns a `Featurevisor.Evaluation` with these fie
 | `rule_key`     | `"netherlands"`     |
 | `enabled`      | `true`              |
 
-Every evaluation has a type and a reason. The others are `nil` unless they apply:
+Every evaluation has a type, a `key` and a reason. `key` names the datafile entry it read: the feature's key, or the one a module's `before_evaluation` redirected to, a global variable's own key, or a package entry's key. The others are `nil` unless they apply:
 
 - `feature_key`, `nil` for global variables
 - `bucket_key` and `bucket_value`, from 0 to 100,000, and the `rule_key` that matched
@@ -543,6 +545,7 @@ Every evaluation has a type and a reason. The others are `nil` unless they apply
 - `variable_override_paths`, every override path matched in order, for [accumulating overrides](https://featurevisor.com/docs/mutations/#accumulate-overrides). The singular fields describe the last match
 - `conditions` when a [root gate](https://featurevisor.com/docs/conditions/) stopped the evaluation
 - `error` when evaluation failed
+- `details`, a package's answer, such as a [schema](#schemas) validation's
 
 `Featurevisor.Evaluation.to_map/1` gives it with the camel case names JSON uses.
 
@@ -570,9 +573,11 @@ Every evaluation has a type and a reason. The others are `nil` unless they apply
 | `:allocated`                   | Bucketing allocated the result                                                   |
 | `:error`                       | Evaluation failed. See `error`                                                   |
 
+A package's evaluation has its own type and reasons as text, such as a schema validation's type `"schema"` and reasons `"valid"`, `"invalid"` and `"schema_not_found"`, and `:error` as every type has it. A module that counts entries not found across types compares `to_string(evaluation.reason)` with a suffix of `_not_found`, since the SDK's reasons are atoms and a package's are text.
+
 ## Modules
 
-A module hooks into evaluation. It can change the context before an evaluation, change the result after it, or decide how users are bucketed. Set the callbacks you need on a `Featurevisor.Module`:
+A module hooks into evaluation. It can change the context before an evaluation, change the result after it, watch every result the caller gets, or decide how users are bucketed. Set the callbacks you need on a `Featurevisor.Module`:
 
 ```elixir
 module = %Featurevisor.Module{
@@ -587,6 +592,10 @@ module = %Featurevisor.Module{
   after_evaluation: fn evaluation, _options ->
     evaluation
   end,
+  observe_evaluation: fn evaluation, options ->
+    # options.source is :application, :dependency or :bulk
+    IO.puts("#{evaluation.type} #{evaluation.key} #{options.source}")
+  end,
   # between 0 and 100,000
   bucket_value: fn options ->
     options.bucket_value
@@ -598,9 +607,11 @@ module = %Featurevisor.Module{
 }
 ```
 
-`before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a feature key is a global one. A module without either, or the bucket callbacks, costs evaluations nothing.
+`before_evaluation` and `after_evaluation` run for flags, variations and both kinds of variable, every module in registration order. A variable evaluation without a feature key is a global one. A module changes an evaluation by returning new options, with a new context, from `before_evaluation`, and a new evaluation from `after_evaluation`, such as `%{evaluation | enabled: false}`. A new evaluation built without a `key` gets the key it replaces as soon as the module returns it, a global variable's own key for a global one. Elixir's values never change in place, so the options, context and evaluation a module gets stay as other evaluations and observers see them. `after_evaluation` runs only for an evaluation that completes, so one that failed in any phase skips it, one that failed while evaluating included, such as when a `bucket_key` hook raised. The call's `default_variation_value` and `default_variable_value` still apply to that one. A hook that raises, throws or exits fails the evaluation with reason `:error`, and a throw or an exit is its `error` as a `Featurevisor.CallbackError`. So does a `before_evaluation` that answers anything but options, or an `after_evaluation` that answers anything but a `Featurevisor.Evaluation`, such as `nil`, with an error naming the module. A variation or a variable whose flag failed fails with the flag's error, reported once. A module without either, or the bucket callbacks, costs evaluations nothing.
 
-`before_evaluation` also runs when a [schema](#schemas) validates, with `type` `schema` and the schema's `key` instead of a feature key, so context it adds reaches the schema's conditions too. `after_evaluation` does not run then, since a validation's result is not an evaluation. Check `type` before reading the keys.
+They run for a package's evaluations too, such as a [schema](#schemas) validation, with `type` `"schema"` and the schema's `key` instead of a feature key, so context `before_evaluation` adds reaches the schema's conditions too. A module that changes every evaluation in `after_evaluation` changes the validation's answer too, so check `type` before changing one or reading its keys. The datafile and the sticky values in a module's options, a getter's and a package evaluation's alike, are read only views of the instance's own, read with Access during the callback, such as `options.datafile["features"]["checkout"]`, so neither a getter nor a validation copies the datafile. The top level datafile stays a map, but its `"features"`, `"variables"` and `"segments"`, its sections and the sticky values are views, read with Access, as in `options.datafile["features"]["checkout"]` or `get_in/2`. `Map.get/2`, `Map.fetch/2`, `Map.has_key?/2` and `Map.keys/1` on a view give wrong answers without raising, and `Enum` does not work on one. A child's modules may get a plain map for sticky values, which Access reads the same way. A view is valid only during the callback, so keep the entries you need, not the view, since it raises once the datafile or the sticky values are replaced.
+
+`observe_evaluation` sees every evaluation the caller gets, errors included, once each, after `after_evaluation`. It cannot change the answer, since what it returns is ignored. One that raises, throws or exits is reported once per module and datafile revision as `module_observer_error` at `:error`, and the modules after it still observe. `options.source` is `:application` for a getter, a child's or a package's function, `:dependency` for an evaluation another one asked for, observed before the one that asked, and `:bulk` for the reads `get_feature_evaluations` and `get_global_variable_evaluations` make, a child's included. What a module or another process reads meanwhile is its own `:application` read. `options.context` is the context after every `before_evaluation`, a failed evaluation's included, and a failed evaluation's `key` names the feature or variable those modules redirected to, as a successful one's does. A dependency whose session fails, such as one in a cycle or past the depth limit, is not observed, since its failure reaches the evaluation that asked for it, which is. A dependency that fails on its own, such as one whose module raises, is observed as `:error`. A getter pays nothing for observing while no module observes.
 
 The before evaluation and after evaluation phases each use the module membership at the start of that phase, and the bucket key and bucket value phases each use their own. Adding or removing a module during a phase does not change the iteration already in progress.
 
@@ -608,7 +619,7 @@ The before evaluation and after evaluation phases each use the module membership
 
 [Conditions](https://featurevisor.com/docs/conditions/) and [composition members](https://featurevisor.com/docs/variables/#compose-values) are evaluated through modules too. Their options carry `dependency_of`, naming the requesting evaluation, and `dependency_purpose`, `:condition` for an eligibility check and `:composition` for a consumed member value. Direct calls have neither.
 
-When tracking consumed evaluations, skip eligibility checks, not every read with `dependency_of`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose are memoized, so callbacks can run fewer times than there are reads. Return the same result for the same input during one evaluation, and pass values that change through the context.
+When tracking consumed evaluations, skip eligibility checks, not every read with `dependency_of`, since a variation read through a composition can be an experiment exposure. Within one call, repeated reads with the same inputs and purpose by the same evaluation are memoized, so callbacks can run fewer times than there are reads: a dependency is evaluated, sent to `after_evaluation` and observed once for each evaluation that reads it, however often, since a module may answer it differently for each. Return the same result for the same input during one evaluation, and pass values that change through the context. The memo compares the context it was evaluated in, by exact equality, so a context of any term, however large, keeps it at little cost.
 
 ### Register a module
 
@@ -632,7 +643,8 @@ A package, such as [schemas](#schemas), reads the datafile through the API `setu
 
 - `api.get_entry.(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, or `nil`, and `api.get_entry_keys.(section)` lists a section's keys.
 - `api.match_conditions.(conditions, context, type: type, key: key, readers: readers)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `context` is merged over the instance's. `type:` and `key:` name the package's entry, `type` falling back to the module's name, as `dependency_of` and as `condition_unsupported`'s `entityType` and `entityKey`. Readers answer leaves only the package knows, such as `input`, with `{:ok, value}`, or `:error` for no value, and may be named by text or atoms. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `%{"input" => "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`. Conditions given as JSON text, as Core writes them, are parsed and checked once per text, up to 1,000 texts per datafile, after which the cache starts over. Conditions given as maps or lists are checked on each call.
-- `api.evaluate.(%{type: type, key: key, context: context}, fn scope -> ... end)` evaluates the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the function answers with `Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)` read the context the modules leave, in one dependency session.
+- `api.evaluate.(%{type: type, key: key, context: context}, fn scope -> ... end)` answers for the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the function answers with `Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)` read the context the modules leave, in one dependency session. The function answers `%{reason: reason, details: details}`, the reason as text, and the `Featurevisor.Evaluation` built from it, with the request's type and key, goes through `after_evaluation` and is observed. Build the package's result from the evaluation that comes back. To fail, raise: a raise, throw or exit in any phase, an answer of `"error"`, or a condition that cannot be answered gives reason `:error` with one `evaluation_error`, and once a condition has failed every later one raises it again, so the function can never answer in part. An answer without a reason as text fails with an error naming `read`.
+- `api.read.(request, fn scope -> ... end)` reads the entry the same way without answering for it, such as for a field's description, and returns the function's result as it is. No `after_evaluation` runs, nothing is observed, and a condition that cannot be answered fails only itself. A `before_evaluation` that fails reports `evaluation_error` and the read goes on with the options it began with. Its diagnostics reach every subscriber, the reading module's own included. It was named `evaluate` before.
 
 Feature and variable leaves reach modules as dependencies, whose `dependency_of` names the package's entry by `type` and `key`.
 
@@ -649,8 +661,8 @@ They are a separate Hex package, released with the same version as the SDK:
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.2"},
-    {:featurevisor_schemas, "~> 2.2"}
+    {:featurevisor, "~> 2.3"},
+    {:featurevisor_schemas, "~> 2.3"}
   ]
 end
 ```
@@ -681,7 +693,7 @@ end
 - `FeaturevisorSchemas.validate(s, key, value, context: context)` returns `{:ok, value}` or `{:error, issues}`. It never coerces, fills defaults or strips keys.
 - `FeaturevisorSchemas.valid?/4` returns a boolean, and `validate!/4` returns the value or raises `FeaturevisorSchemas.ValidationError` with the issues.
 - `:context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
-- A validation runs as the schema's own evaluation, so a [module](#modules)'s `before_evaluation` sees it, with `type` `schema` and the schema's `key`, and context the module adds reaches every condition, as it does for flags.
+- A validation runs as the schema's own evaluation, so a [module](#modules)'s `before_evaluation` sees it, with `type` `schema` and the schema's `key`, and context the module adds reaches every condition, as it does for flags. `after_evaluation` and `observe_evaluation` see it too, with reason `"valid"`, `"invalid"` or `"schema_not_found"`, and `details` with `valid`, the schema's `hash` and each issue's `path`, `code` and `mutation`, never a value or a message. The result follows what comes back: `"valid"` passes the value, and `:error`, or `"invalid"` with no issues, fails it closed with one `refineError`. Checks in code run after the evaluation.
 - `FeaturevisorSchemas.keys(s)` lists the schemas the datafile has, and `FeaturevisorSchemas.has?(s, key)` says whether it has one.
 
 A value can be maps with string or atom keys, lists, primitives and structs. Lengths count code points, as the other SDKs do, where `String.length/1` counts graphemes.
@@ -950,8 +962,8 @@ The OpenFeature provider is published as a separate Hex package. Applications th
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.2"},
-    {:featurevisor_openfeature, "~> 2.2"},
+    {:featurevisor, "~> 2.3"},
+    {:featurevisor_openfeature, "~> 2.3"},
     {:open_feature, "~> 0.1.3"}
   ]
 end
@@ -1123,18 +1135,9 @@ The repository publishes `featurevisor`, `featurevisor_openfeature` and `feature
 
 Hex can only resolve the provider's exact base package dependency after the matching `featurevisor` release is visible. The workflow waits for that release before it performs the final provider dry run and publication.
 
-Each published Hex package holds its runtime source, `mix.exs`, the README and the licence. Tests and conformance fixtures stay in the repository, which is where the verification runs.
+Each published Hex package holds its runtime source, `mix.exs`, the README, the release notes and the licence. Tests and conformance fixtures stay in the repository, which is where the verification runs.
 
-### Release notes
-
-Changes in 2.2.0 that an application may notice:
-
-- Conditions written for a newer release than the SDK, such as an operator or a `valueFrom` source it does not know, fail closed and report [`condition_unsupported`](#evaluation-errors), in definitions and in a package's conditions alike. Before, an unknown key was ignored and an unknown operator answered `false`, which `not` turned into a match.
-- A comparison can read its other side through `valueFrom`, from the context, a global variable or a feature's variable, and in a package's conditions from its readers.
-- A package's conditions holding a segment that fails closed no longer match under `not`, and a reader's leaf with no `value` and no `valueFrom` answers `includes` and `notIncludes` with `false`, as JavaScript does.
-- A package's conditions given as JSON text are kept parsed for at most 1,000 texts per datafile, where before every text was kept.
-- A package's readers may be named by atoms or given as a keyword list, where before only names as text answered a leaf.
-- A comparison lint refuses and Core never writes, such as one with no operator or a negative number or a fraction in a variable's path, does not match and never fails the evaluation, so the next rule is tried and `not` around it matches. Before, such a path failed the evaluation with reason `:error`, and a comparison with no operator reported `condition_match_error`.
+Each release's notes are in [RELEASE_NOTES.md](RELEASE_NOTES.md).
 
 ## License
 
