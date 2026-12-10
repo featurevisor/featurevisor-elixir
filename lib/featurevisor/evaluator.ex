@@ -79,8 +79,6 @@ defmodule Featurevisor.Evaluator do
         # every failure is.
         modules = if evaluation.reason == :error, do: [], else: current.evaluation_modules
 
-        after_options = options
-
         key = evaluation.key
 
         evaluation =
@@ -90,7 +88,7 @@ defmodule Featurevisor.Evaluator do
                 Featurevisor.Module.after_evaluation(
                   module,
                   current,
-                  Map.drop(after_options, @private_options),
+                  Map.drop(options, @private_options),
                   key
                 ),
               else: current
