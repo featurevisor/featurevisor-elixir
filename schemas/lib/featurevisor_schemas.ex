@@ -69,6 +69,17 @@ defmodule FeaturevisorSchemas do
       raise ArgumentError, "FeaturevisorSchemas needs an open Featurevisor instance"
     end
 
+    # Validations answer through every module phase since the evaluation contract, which
+    # renamed the module API's earlier evaluate to read, so an SDK from before has no read.
+    unless Map.has_key?(api, :read) do
+      remove.()
+      Owner.stop(owner)
+
+      raise ArgumentError,
+            "FeaturevisorSchemas needs a Featurevisor SDK whose modules answer package " <>
+              "evaluations, #{release()} or later"
+    end
+
     store = %Store{
       instance: featurevisor,
       api: api,
@@ -150,6 +161,14 @@ defmodule FeaturevisorSchemas do
               Map.update(flattened.field_errors, field, [issue.message], &(&1 ++ [issue.message]))
         }
     end)
+  end
+
+  # The featurevisor release published with this package, which it depends on exactly.
+  defp release do
+    case Application.spec(:featurevisor_schemas, :vsn) do
+      nil -> "the release published with FeaturevisorSchemas"
+      version -> "featurevisor #{version}"
+    end
   end
 
   @doc false
