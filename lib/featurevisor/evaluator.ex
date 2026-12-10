@@ -353,17 +353,14 @@ defmodule Featurevisor.Evaluator do
 
   defp return_sticky(options, values) do
     evaluation =
-      struct(
-        Evaluation,
-        Map.merge(
-          %{
-            type: options.type,
-            key: options.feature_key,
-            feature_key: options.feature_key,
-            reason: :sticky
-          },
-          values
-        )
+      Map.merge(
+        %Evaluation{
+          type: options.type,
+          key: options.feature_key,
+          feature_key: options.feature_key,
+          reason: :sticky
+        },
+        values
       )
 
     report_evaluation(options.report, evaluation, "using sticky value")
@@ -777,19 +774,22 @@ defmodule Featurevisor.Evaluator do
 
   defp map_value(_, _), do: :missing
 
+  # The evaluation as one struct literal, its extra fields merged in one pass: every key of
+  # extras is a field, which struct/2 would check by updating the struct once per key.
   defp evaluation(options, reason, key, value, traffic, extras) do
-    base = %{
-      type: options.type,
-      key: options.feature_key,
-      feature_key: options.feature_key,
-      reason: reason,
-      bucket_key: key,
-      bucket_value: value,
-      rule_key: traffic && traffic["key"],
-      traffic: traffic
-    }
-
-    struct(Evaluation, Map.merge(base, extras))
+    Map.merge(
+      %Evaluation{
+        type: options.type,
+        key: options.feature_key,
+        feature_key: options.feature_key,
+        reason: reason,
+        bucket_key: key,
+        bucket_value: value,
+        rule_key: traffic && traffic["key"],
+        traffic: traffic
+      },
+      extras
+    )
   end
 
   defp variable_value_present?(%Evaluation{variable_value: value}) when not is_nil(value),
