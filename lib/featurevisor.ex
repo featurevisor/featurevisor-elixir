@@ -586,7 +586,7 @@ defmodule Featurevisor do
 
             # Diagnostics above may reach handlers, so observing reads the membership again.
             if observe,
-              do: {evaluation, {evaluation, evaluation_options.context, nil}},
+              do: {evaluation, evaluation_options.context, nil},
               else: evaluation
           end,
           observe
@@ -1051,10 +1051,10 @@ defmodule Featurevisor do
 
   defp observer(instance, _snap, options) do
     source =
-      cond do
-        options[:__prerequisite] == true -> :dependency
-        options[:__bulk] == true -> :bulk
-        true -> :application
+      case options do
+        %{__prerequisite: true} -> :dependency
+        %{__bulk: true} -> :bulk
+        _ -> :application
       end
 
     fn {evaluation, context, current} ->
@@ -1076,26 +1076,27 @@ defmodule Featurevisor do
   defp observe_each([], _instance, _snap, _evaluation, _options), do: :ok
 
   defp observe_each([module | rest], instance, snap, evaluation, options) do
-    observe_with(instance, snap, module, evaluation, options)
+    try do
+      module.observe_evaluation.(evaluation, options)
+    catch
+      kind, reason ->
+        observer_failed(instance, snap, module, evaluation, kind, reason, __STACKTRACE__)
+    end
+
     observe_each(rest, instance, snap, evaluation, options)
   end
 
-  defp observe_with(instance, snap, module, evaluation, options) do
-    module.observe_evaluation.(evaluation, options)
-  catch
-    kind, reason ->
-      error = Exception.normalize(kind, reason, __STACKTRACE__)
-
-      if first_observer_failure?(instance, module, snap) do
-        report(instance, %{
-          level: :error,
-          code: "module_observer_error",
-          message: "observeEvaluation failed",
-          moduleName: module.name,
-          originalError: error,
-          details: %{type: evaluation.type, key: evaluation.key}
-        })
-      end
+  defp observer_failed(instance, snap, module, evaluation, kind, reason, stacktrace) do
+    if first_observer_failure?(instance, module, snap) do
+      report(instance, %{
+        level: :error,
+        code: "module_observer_error",
+        message: "observeEvaluation failed",
+        moduleName: module.name,
+        originalError: Exception.normalize(kind, reason, stacktrace),
+        details: %{type: evaluation.type, key: evaluation.key}
+      })
+    end
   end
 
   # Once per module and datafile, for every process: the owner deletes the records

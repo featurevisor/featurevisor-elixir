@@ -52,10 +52,10 @@ defmodule Featurevisor.EvaluationSession do
     :ets.insert(session, {:active, [%{frame | memoable: false} | ancestors]})
   end
 
-  # Runs fun in a frame of its own, or answers from the session's memo. With observe,
-  # fun answers {result, observation}, and observe gets the observation once the frame is
-  # released, before a memo step rewrites the result, and never for an answer from the
-  # memo, since a session remembers its dependencies and observes each once.
+  # Runs fun in a frame of its own, or answers from the session's memo. With observe, fun
+  # answers a tuple whose first element is the result, and observe gets that tuple once the
+  # frame is released, before a memo step rewrites the result, and never for an answer
+  # from the memo, since a session remembers its dependencies and observes each once.
   def run(session, options, prerequisite, fun, observe \\ nil) do
     identity = identity(options)
 
@@ -113,7 +113,7 @@ defmodule Featurevisor.EvaluationSession do
               do: put_memo(session, key, minimal, options[:dependency_purpose])
           end
 
-          if observe, do: {result, elem(answer, 1)}, else: result
+          if observe, do: {result, answer}, else: result
         rescue
           error ->
             [{:active, [frame | _]}] = :ets.lookup(session, :active)

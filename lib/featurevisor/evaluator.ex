@@ -99,10 +99,7 @@ defmodule Featurevisor.Evaluator do
           end)
 
         if observe,
-          do:
-            {evaluation,
-             {evaluation, options.context,
-              if(modules == [] and options[:prerequisite] != true, do: current)}},
+          do: {evaluation, options.context, unchanged(modules, current, options)},
           else: evaluation
       end,
       observe
@@ -140,6 +137,11 @@ defmodule Featurevisor.Evaluator do
       if observe, do: observe.({evaluation, options.context, nil})
       evaluation
   end
+
+  # The after phase's snapshot, when no module ran in it and nothing reports after it.
+  defp unchanged(_modules, _current, %{prerequisite: true}), do: nil
+  defp unchanged([], current, _options), do: current
+  defp unchanged(_modules, _current, _options), do: nil
 
   defp before_modules(original_options) do
     module_options =
