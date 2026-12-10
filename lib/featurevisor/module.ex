@@ -89,9 +89,14 @@ defmodule Featurevisor.Module do
 
   @doc false
   # A module's after_evaluation, which must answer an evaluation: one that answers nothing,
-  # or anything else, fails the evaluation as a raise does, naming the module.
-  def after_evaluation(module, evaluation, options) do
+  # or anything else, fails the evaluation as a raise does, naming the module. A new
+  # evaluation without a key gets key, the one the phase began with, as soon as the module
+  # returns it, so nothing observes it keyless and nothing writes into it afterwards.
+  def after_evaluation(module, evaluation, options, key) do
     case call(module.after_evaluation, evaluation, options) do
+      %Evaluation{key: nil} = evaluation ->
+        %{evaluation | key: key}
+
       %Evaluation{} = evaluation ->
         evaluation
 

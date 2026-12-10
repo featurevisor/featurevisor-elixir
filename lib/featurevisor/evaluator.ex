@@ -98,6 +98,8 @@ defmodule Featurevisor.Evaluator do
               |> Map.update!(:sticky_features, &StickyStore.materialize/1)
               |> Map.update!(:sticky_variables, &StickyStore.materialize/1)
 
+        key = evaluation.key
+
         evaluation =
           Enum.reduce(modules, evaluation, fn module, current ->
             if module.after_evaluation,
@@ -105,7 +107,8 @@ defmodule Featurevisor.Evaluator do
                 Featurevisor.Module.after_evaluation(
                   module,
                   current,
-                  Map.drop(after_options, @private_options)
+                  Map.drop(after_options, @private_options),
+                  key
                 ),
               else: current
           end)

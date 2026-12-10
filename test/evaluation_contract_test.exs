@@ -666,6 +666,32 @@ defmodule Featurevisor.EvaluationContractTest do
              )
     end
 
+    test "an evaluation a module returns new, without a key, keeps the key before anything observes it" do
+      parent = self()
+
+      # A module that builds a fresh evaluation from the fields it keeps, leaving key out.
+      rebuilder = %Module{
+        name: "rebuilder",
+        after_evaluation: fn evaluation, _options ->
+          struct!(Evaluation, evaluation |> Map.from_struct() |> Map.delete(:key))
+        end,
+        observe_evaluation: fn evaluation, _options -> send(parent, {:key, evaluation.key}) end
+      }
+
+      {f, api} = setup_instance([rebuilder])
+
+      assert Featurevisor.evaluate_flag(f, "paid").key == "paid"
+      assert Featurevisor.evaluate_variable(f, "plain", "limit").key == "plain"
+      # A global variable's own key.
+      assert Featurevisor.evaluate_global_variable(f, "theme").key == "theme"
+
+      assert api.evaluate.(%{type: "test", key: "first"}, fn _ -> %{reason: "answered"} end).key ==
+               "first"
+
+      for key <- ["paid", "plain", "theme", "first"], do: assert_received({:key, ^key})
+      refute_received {:key, _}
+    end
+
     test "an evaluation that fails in after_evaluation is named by the request" do
       {_f, api} =
         setup_instance([
