@@ -817,4 +817,60 @@ defmodule Featurevisor.EvaluationContractTest do
                Enum.sort([{{:observer_failed, :b, current}}, {:snapshot, :kept}])
     end
   end
+
+  describe "package evaluations' options" do
+    test "carry the datafile and sticky values as the snapshot's views, never copies" do
+      parent = self()
+
+      inspect = fn phase ->
+        fn options ->
+          if is_binary(options.type) do
+            send(parent, {
+              phase,
+              options.datafile["features"],
+              options.datafile["features"]["paid"]["hash"],
+              options.datafile["tests"]["first"]
+            })
+          end
+        end
+      end
+
+      for modules <- [
+            [
+              %Module{
+                name: "after",
+                after_evaluation: fn e, o ->
+                  inspect.(:after).(o)
+                  e
+                end
+              }
+            ],
+            [
+              %Module{
+                name: "before",
+                before_evaluation: fn o ->
+                  inspect.(:before).(o)
+                  o
+                end
+              },
+              %Module{
+                name: "after",
+                after_evaluation: fn e, o ->
+                  inspect.(:after).(o)
+                  e
+                end
+              }
+            ]
+          ] do
+        {_f, api} = setup_instance(modules)
+
+        assert %Evaluation{reason: "answered"} =
+                 api.evaluate.(%{type: "test", key: "first"}, fn _ -> %{reason: "answered"} end)
+
+        for phase <- Enum.map(modules, &String.to_atom(&1.name)) do
+          assert_received {^phase, %Featurevisor.EntityCollection{}, "f1", %{"value" => "1"}}
+        end
+      end
+    end
+  end
 end

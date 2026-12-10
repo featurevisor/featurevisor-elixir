@@ -1857,16 +1857,18 @@ defmodule Featurevisor do
     kind, reason -> {:failed, {kind, reason, __STACKTRACE__}}
   end
 
-  # The options modules see for a package's entry.
+  # The options modules see for a package's entry. The datafile and the sticky values are
+  # the snapshot's own views, read with Access during the callback, as JavaScript hands an
+  # adapter: a copy of every entry would cost a validation more than the validation does.
   defp package_options(snap, dependencies, type, key) do
     %{
       type: type,
       key: key,
       context: dependencies.context,
-      datafile: Server.materialize_datafile(snap.datafile),
+      datafile: snap.datafile,
       modules: snap.evaluation_modules,
-      sticky_features: StickyStore.materialize(dependencies.sticky_features),
-      sticky_variables: StickyStore.materialize(dependencies.sticky_variables)
+      sticky_features: dependencies.sticky_features,
+      sticky_variables: dependencies.sticky_variables
     }
   end
 
