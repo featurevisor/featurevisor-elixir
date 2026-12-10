@@ -1154,6 +1154,7 @@ Changes in the next release that an application may notice:
 - A `read`'s failures and a module API `match_conditions` that fails report `evaluation_error` from the instance, so the reading module's own subscription gets them too, where before they were reported as that module's and it never heard them.
 - A reason a module gives as text, as `after_evaluation` may, reaches a debug diagnostic and the OpenFeature provider's `featurevisorReason` as it is, where before it raised.
 - An `after_evaluation` that returns a new evaluation without a `key` has the key put on it as soon as it returns, so observers and the caller never get one keyless.
+- A module's `setup` that throws or exits fails as one that raises: it reports `module_setup_error` with a `Featurevisor.CallbackError`, its `close` runs, and its name is free again. Before, the throw or exit escaped `add_module` and the name stayed held, so no module of that name could be added afterwards.
 
 Changes in 2.2.0 that an application may notice:
 

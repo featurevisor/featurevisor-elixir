@@ -666,6 +666,81 @@ defmodule Featurevisor.EvaluationContractTest do
              )
     end
 
+    test "holds a module's name while its setup runs, so nothing added meanwhile can take it" do
+      parent = self()
+
+      only = fn name ->
+        %Module{name: "only", setup: fn _api -> send(parent, {:setup, name}) end}
+      end
+
+      f =
+        Featurevisor.create_featurevisor(
+          datafile: datafile(),
+          log_level: :error,
+          on_diagnostic: fn diagnostic ->
+            send(parent, {:diagnostic, diagnostic.code})
+
+            # A handler that adds a module of the name while its setup runs. It runs in the
+            # process that reported, this one.
+            if diagnostic.code == "custom",
+              do: Featurevisor.add_module(Process.get(:instance), only.("handler"))
+          end
+        )
+
+      Process.put(:instance, f)
+
+      remove =
+        Featurevisor.add_module(f, %Module{
+          name: "only",
+          setup: fn api ->
+            send(parent, {:setup, "first"})
+            Featurevisor.add_module(f, only.("second"))
+            api.report_diagnostic.(%{level: :error, code: "custom", message: "custom"})
+          end
+        })
+
+      assert_received {:setup, "first"}
+      refute_received {:setup, _}
+
+      assert_received {:diagnostic, "duplicate_module"}
+      assert_received {:diagnostic, "custom"}
+      assert_received {:diagnostic, "duplicate_module"}
+      refute_received {:diagnostic, _}
+      assert is_function(remove, 0)
+    end
+
+    test "gives a module's name back when its setup throws or exits, as when it raises" do
+      parent = self()
+
+      f =
+        Featurevisor.create_featurevisor(
+          datafile: datafile(),
+          log_level: :error,
+          on_diagnostic: &send(parent, {:diagnostic, &1})
+        )
+
+      failures = [
+        {"raising", fn -> raise "broken" end},
+        {"throwing", fn -> throw(:broken) end},
+        {"exiting", fn -> exit(:broken) end}
+      ]
+
+      for {name, failure} <- failures do
+        failing = %Module{
+          name: name,
+          setup: fn _api -> failure.() end,
+          close: fn -> send(parent, {:closed, name}) end
+        }
+
+        assert Featurevisor.add_module(f, failing) == nil
+        assert_received {:diagnostic, %{code: "module_setup_error", module_name: ^name}}
+        assert_received {:closed, ^name}
+        assert is_function(Featurevisor.add_module(f, %Module{name: name}), 0)
+      end
+
+      refute_received {:diagnostic, _}
+    end
+
     test "an evaluation a module returns new, without a key, keeps the key before anything observes it" do
       parent = self()
 

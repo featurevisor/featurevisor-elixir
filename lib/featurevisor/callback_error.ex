@@ -1,8 +1,9 @@
 defmodule Featurevisor.CallbackError do
   @moduledoc """
-  A module's or a package's callback that threw or exited during an evaluation, as the
-  evaluation's `error`. `kind` is `:throw` or `:exit`, and `reason` what it threw or exited
-  with. A callback that raises gives its own exception instead.
+  A module's or a package's callback that threw or exited, as an evaluation's `error`, or a
+  module's `setup` that did, as the `original_error` of `module_setup_error`. `kind` is
+  `:throw` or `:exit`, and `reason` what it threw or exited with. A callback that raises gives
+  its own exception instead.
   """
 
   defexception [:kind, :reason]

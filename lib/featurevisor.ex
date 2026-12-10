@@ -847,8 +847,11 @@ defmodule Featurevisor do
         once(fn ->
           if Process.alive?(instance.pid), do: remove_module_by_id(instance, module.id), else: :ok
         end)
-      rescue
-        error ->
+      catch
+        # A setup that throws or exits fails as one that raises, so its name, held while it
+        # ran, is given back rather than held for good.
+        kind, reason ->
+          error = Featurevisor.CallbackError.wrap(kind, reason, __STACKTRACE__)
           clear_pending_module(instance, module.id)
           clear_module_subscriptions(instance, module.id)
 
