@@ -195,17 +195,11 @@ defmodule Featurevisor.EvaluationSession do
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, value), do: Map.put(map, key, value)
 
+  # Any term encodes, a context holding a DateTime or a tuple included, so every context keeps
+  # the memo, and deterministic encoding writes equal maps alike whatever their history.
   defp fingerprint(identity, requester, options) do
-    owner_sticky = options[:sticky_owner] == true
-
-    unless safe_json?(options[:context]) and
-             (owner_sticky or
-                (safe_json?(options[:sticky_features]) and
-                   safe_json?(options[:sticky_variables]))),
-           do: raise(ArgumentError, "Unsupported memo input")
-
     sticky =
-      if owner_sticky,
+      if options[:sticky_owner] == true,
         do:
           {options[:sticky_features_token] || :owner, options[:sticky_variables_token] || :owner},
         else: {options[:sticky_features], options[:sticky_variables]}
@@ -213,7 +207,8 @@ defmodule Featurevisor.EvaluationSession do
     :erlang.term_to_binary(
       {identity, requester, options[:dependency_purpose] || :condition, options[:context], sticky,
        options[:regex_cache], options[:state_signature] && options[:state_signature].(),
-       options[:child_signature] && options[:child_signature].()}
+       options[:child_signature] && options[:child_signature].()},
+      [:deterministic]
     )
   rescue
     _ -> nil

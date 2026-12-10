@@ -691,7 +691,7 @@ defmodule Featurevisor.EvaluationSessionTest do
     Featurevisor.EvaluationSession.close(session)
   end
 
-  test "unsupported memo inputs and results are evaluated each time" do
+  test "contexts of any term are remembered, and results that are not JSON are evaluated each time" do
     session = Featurevisor.EvaluationSession.new()
     parent = self()
     root = %{type: :variable, variable_key: "root", context: %{}}
@@ -723,7 +723,8 @@ defmodule Featurevisor.EvaluationSessionTest do
       :ok
     end)
 
-    for _ <- 1..6, do: assert_receive(:read)
+    # A tuple and a deep list in the context are read once each, a tuple as a result twice.
+    for _ <- 1..4, do: assert_receive(:read)
     refute_receive :read
     Featurevisor.EvaluationSession.close(session)
   end

@@ -742,4 +742,63 @@ defmodule Featurevisor.EvaluationContractTest do
       assert [_] = diagnostics("evaluation_error")
     end
   end
+
+  describe "the session's memo" do
+    test "a dependency read twice is observed once, whatever terms the context holds" do
+      for context <- [%{}, %{"now" => ~U[2026-12-09 10:00:00Z]}, %{"tags" => {:a, :b}}] do
+        parent = self()
+
+        datafile =
+          put_in(datafile(), ["features", "twice"], %{
+            "hash" => "f6",
+            "bucketBy" => "userId",
+            "traffic" => [
+              %{
+                "key" => "dutch",
+                "conditions" => [
+                  %{"feature" => "paid"},
+                  %{"attribute" => "country", "operator" => "equals", "value" => "nl"}
+                ],
+                "percentage" => 100_000
+              },
+              %{
+                "key" => "paying",
+                "conditions" => [%{"feature" => "paid"}],
+                "percentage" => 100_000
+              }
+            ]
+          })
+
+        f =
+          Featurevisor.create_featurevisor(
+            datafile: datafile,
+            log_level: :fatal,
+            context: %{"userId" => "u"}
+          )
+
+        Featurevisor.add_module(f, %Module{
+          name: "recorder",
+          after_evaluation: fn evaluation, _options ->
+            send(parent, {:after, evaluation.key})
+            evaluation
+          end,
+          observe_evaluation: fn evaluation, options ->
+            send(parent, {:observed, "audit", seen(evaluation, options)})
+          end
+        })
+
+        assert Featurevisor.enabled?(f, "twice", context)
+
+        assert observed() == [
+                 {"flag", "paid", "rule", :dependency},
+                 {"flag", "twice", "rule", :application}
+               ]
+
+        assert_received {:after, "paid"}
+        assert_received {:after, "twice"}
+        refute_received {:after, _}
+        Featurevisor.close(f)
+      end
+    end
+  end
 end
