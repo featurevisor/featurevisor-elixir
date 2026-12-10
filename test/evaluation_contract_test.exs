@@ -1090,6 +1090,12 @@ defmodule Featurevisor.EvaluationContractTest do
               "tiny" => 5.0e-324,
               "local" => ~N[2026-12-09 10:00:00],
               "day" => ~D[2026-12-09]
+            },
+            # Large values, compared rather than walked into a key.
+            %{
+              "seen" => MapSet.new(1..4_000),
+              "scores" => Map.new(1..4_000, &{"item-#{&1}", &1}),
+              "history" => Enum.to_list(1..100_000)
             }
           ] do
         parent = self()

@@ -44,7 +44,7 @@ defmodule Featurevisor.EvaluationSession do
   defp take(session, part), do: Process.delete({__MODULE__, session, part})
 
   @doc false
-  # The fingerprints the session remembers, for tests of its bounds.
+  # The keys the session remembers, for tests of its bounds.
   def memo_keys(session), do: Map.keys(get(session, :memo, %{}))
 
   def dependency_of(session) do
@@ -90,9 +90,9 @@ defmodule Featurevisor.EvaluationSession do
         raise(Featurevisor.RequirementCycleError, message: "Evaluation dependency depth exceeded")
 
     requester = dependency_of(session)
-    key = if prerequisite, do: fingerprint(identity, requester, options), else: nil
+    key = if prerequisite, do: memo_key(identity, requester, options), else: nil
 
-    remembered = if key, do: Map.fetch(get(session, :memo, %{}), key), else: :error
+    remembered = if key, do: recall(session, key, options[:context]), else: :error
 
     if remembered != :error do
       elem(remembered, 1)
@@ -120,9 +120,11 @@ defmodule Featurevisor.EvaluationSession do
 
           [frame | _] = get(session, :active)
 
-          if frame.memoable && key && key == fingerprint(identity, requester, options) do
+          # The context is the term the read began with, so only what a callback could have
+          # changed meanwhile, the state and the child, is read again.
+          if frame.memoable && key && key === memo_key(identity, requester, options) do
             if minimal = minimal(result, options[:dependency_purpose]),
-              do: put_memo(session, key, minimal, options[:dependency_purpose])
+              do: put_memo(session, key, options[:context], minimal)
           end
 
           if observe, do: {result, answer}, else: result
@@ -150,26 +152,37 @@ defmodule Featurevisor.EvaluationSession do
   def remember(session, options, result, true) do
     identity = identity(options)
     pending = take(session, :pending_error)
-    key = fingerprint(identity, dependency_of(session), options)
+    requester = dependency_of(session)
+    key = memo_key(identity, requester, options)
 
-    if pending == {identity, dependency_of(session), key} && key &&
-         minimal(result, options[:dependency_purpose]),
-       do:
-         put_memo(
-           session,
-           key,
-           minimal(result, options[:dependency_purpose]),
-           options[:dependency_purpose]
-         )
+    if pending === {identity, requester, key} do
+      if minimal = minimal(result, options[:dependency_purpose]),
+        do: put_memo(session, key, options[:context], minimal)
+    end
 
     :ok
   end
 
   def remember(_session, _options, _result, _prerequisite), do: :ok
 
-  # BEAM values are immutable, so the memo keeps every value on this request's heap as it is.
-  defp put_memo(session, key, value, _purpose),
-    do: put(session, :memo, Map.put(get(session, :memo, %{}), key, value))
+  # What the session remembers for a key, when read in the context it was evaluated in. BEAM
+  # values never change, so the context of a dependency read is most often the very term the
+  # last read of that dependency had, which compares at once, and a context that is only
+  # equal compares in C without copying, however large. A read in another context forgets the
+  # last, which costs at most one more evaluation, never a wrong answer. From OTP 27, exact
+  # equality tells -0.0 from 0.0. Before it they are one value to every comparison the SDK
+  # makes, and bucketing writes both as 0.
+  defp recall(session, key, context) do
+    case get(session, :memo, %{}) do
+      %{^key => {remembered, value}} when remembered === context -> {:ok, value}
+      _ -> :error
+    end
+  end
+
+  # BEAM values are immutable, so the memo keeps every value on this request's heap as it is,
+  # and the context it was evaluated in by reference.
+  defp put_memo(session, key, context, value),
+    do: put(session, :memo, Map.put(get(session, :memo, %{}), key, {context, value}))
 
   defp identity(options) do
     %{type: options.type}
@@ -182,23 +195,20 @@ defmodule Featurevisor.EvaluationSession do
   defp maybe_put(map, _key, nil), do: map
   defp maybe_put(map, key, value), do: Map.put(map, key, value)
 
-  # Any term encodes, a context holding a DateTime or a tuple included, so every context keeps
-  # the memo, and deterministic encoding writes equal maps alike whatever their history.
-  defp fingerprint(identity, requester, options) do
+  # Everything a dependency's answer follows but the context, which recall compares, so a
+  # context of any term keeps the memo and costs a read nothing to key. Encoding the context
+  # into the key, as before, walked the whole context twice a read: about 3 ms for a context
+  # holding a map of 4,000 entries.
+  defp memo_key(identity, requester, options) do
     sticky =
       if options[:sticky_owner] == true,
         do:
           {options[:sticky_features_token] || :owner, options[:sticky_variables_token] || :owner},
         else: {options[:sticky_features], options[:sticky_variables]}
 
-    :erlang.term_to_binary(
-      {identity, requester, options[:dependency_purpose] || :condition, options[:context], sticky,
-       options[:regex_cache], options[:state_signature] && options[:state_signature].(),
-       options[:child_signature] && options[:child_signature].()},
-      [:deterministic]
-    )
-  rescue
-    _ -> nil
+    {identity, requester, options[:dependency_purpose] || :condition, sticky,
+     options[:regex_cache], options[:state_signature] && options[:state_signature].(),
+     options[:child_signature] && options[:child_signature].()}
   end
 
   def segment(session, key, fun) do
