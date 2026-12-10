@@ -1064,6 +1064,29 @@ defmodule Featurevisor.EvaluationContractTest do
       assert diagnostics("evaluation_error") == []
     end
 
+    test "a hook that throws or exits with nothing fails the evaluation as any other" do
+      {f, api} =
+        setup_instance([
+          observer("audit", %{
+            before_evaluation: fn options ->
+              if options.type == :flag, do: throw(nil), else: options
+            end,
+            after_evaluation: fn evaluation, _options ->
+              if evaluation.type == "test", do: exit(nil), else: evaluation
+            end
+          })
+        ])
+
+      assert %Evaluation{reason: :error, error: %Featurevisor.CallbackError{kind: :throw}} =
+               Featurevisor.evaluate_flag(f, "paid")
+
+      assert %Evaluation{reason: :error, error: %Featurevisor.CallbackError{kind: :exit}} =
+               api.evaluate.(%{type: "test", key: "first"}, fn _ -> %{reason: "answered"} end)
+
+      assert Enum.map(observed(), &elem(&1, 2)) == ["error", "error"]
+      assert length(diagnostics("evaluation_error")) == 2
+    end
+
     test "a read keeps going past a before_evaluation that throws, as past one that raises" do
       {_f, api} =
         setup_instance([%Module{name: "thrower", before_evaluation: fn _ -> throw(:no) end}])
@@ -1210,6 +1233,100 @@ defmodule Featurevisor.EvaluationContractTest do
 
       for key <- ["paid", "left", "paid", "right", "both"], do: assert_received({:after, ^key})
       refute_received {:after, _}
+    end
+  end
+
+  describe "everything at once" do
+    # Observations land in the process that evaluated, so each call checks its own.
+    defp seen_here do
+      seen = Process.get(:seen, [])
+      Process.put(:seen, [])
+      Enum.reverse(seen)
+    end
+
+    test "getters, bulk reads, children, packages, modules, datafiles and contexts from many processes" do
+      recorder = %Module{
+        name: "recorder",
+        observe_evaluation: fn evaluation, options ->
+          Process.put(:seen, [{options.source, evaluation.key} | Process.get(:seen, [])])
+        end
+      }
+
+      {f, api} = setup_instance([recorder], log_level: :fatal)
+
+      worker = fn index ->
+        Task.async(fn ->
+          for round <- 1..60 do
+            case rem(round + index, 7) do
+              0 ->
+                assert Featurevisor.enabled?(f, "checkout")
+                assert seen_here() == [{:dependency, "paid"}, {:application, "checkout"}]
+
+              1 ->
+                evaluations = Featurevisor.get_feature_evaluations(f, %{}, ["paid", "plain"])
+                assert evaluations["paid"].enabled
+                assert Enum.all?(seen_here(), &(elem(&1, 0) == :bulk))
+
+              2 ->
+                child = Featurevisor.spawn(f, %{"userId" => "user-#{index}"})
+
+                assert Featurevisor.Child.get_feature_evaluations(child, %{}, ["paid"])["paid"].enabled
+
+                assert Featurevisor.Child.enabled?(child, "paid")
+                assert seen_here() == [{:bulk, "paid"}, {:application, "paid"}]
+                Featurevisor.Child.close(child)
+
+              3 ->
+                evaluation =
+                  api.evaluate.(%{type: "test", key: "entry-#{index}"}, fn scope ->
+                    %{
+                      reason: "answered",
+                      details:
+                        PackageEvaluationScope.match_conditions(scope, [%{"feature" => "paid"}])
+                    }
+                  end)
+
+                assert %Evaluation{reason: "answered", details: true} = evaluation
+
+                assert seen_here() == [
+                         {:dependency, "paid"},
+                         {:application, "entry-#{index}"}
+                       ]
+
+              4 ->
+                remove =
+                  Featurevisor.add_module(f, %Module{
+                    name: "thrower-#{index}-#{round}",
+                    observe_evaluation: fn _evaluation, _options -> throw(:observer) end
+                  })
+
+                assert Featurevisor.get_global_variable(f, "theme") == "light"
+                if remove, do: remove.()
+                assert {:application, "theme"} in seen_here()
+
+              5 ->
+                assert Featurevisor.set_datafile(f, datafile("#{index}-#{round}"), true)
+                Featurevisor.set_context(f, %{"round" => round})
+                assert Featurevisor.get_variation(f, "plain") == "treatment"
+                assert seen_here() == [{:application, "plain"}]
+
+              6 ->
+                assert Featurevisor.get_global_variable_evaluations(f, %{}, ["theme"]) == %{
+                         "theme" => "light"
+                       }
+
+                assert seen_here() == [{:bulk, "theme"}]
+            end
+          end
+
+          :done
+        end)
+      end
+
+      assert 1..8 |> Enum.map(worker) |> Enum.map(&Task.await(&1, 60_000)) ==
+               List.duplicate(:done, 8)
+
+      assert Featurevisor.enabled?(f, "paid")
     end
   end
 
