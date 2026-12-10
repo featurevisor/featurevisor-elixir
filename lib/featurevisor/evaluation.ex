@@ -1,5 +1,14 @@
 defmodule Featurevisor.Evaluation do
-  @moduledoc "Detailed result returned by Featurevisor evaluation functions."
+  @moduledoc """
+  Detailed result returned by Featurevisor evaluation functions.
+
+  `type` is `:flag`, `:variation` or `:variable` for the SDK's own evaluations,
+  and a package's type as text, such as `"schema"`, for a package's. `key` names
+  the datafile entry it read: the feature's key, or the one a module's
+  `before_evaluation` redirected to, a global variable's own key, or a package
+  entry's key. A package's evaluation has its own reasons as text, such as
+  `"valid"`, and its answer in `details`. `:error` means it failed, in every type.
+  """
 
   @type reason ::
           :feature_not_found
@@ -19,10 +28,12 @@ defmodule Featurevisor.Evaluation do
           | :rule
           | :allocated
           | :error
+          | String.t()
 
   @type t :: %__MODULE__{}
   defstruct [
     :type,
+    :key,
     :feature_key,
     :reason,
     :bucket_key,
@@ -45,6 +56,7 @@ defmodule Featurevisor.Evaluation do
     :variable_override_key,
     :variable_override_path,
     :variable_override_paths,
+    :details,
     __getter_value_normalized: false,
     # Whether a variable evaluation has no value, worked out when a dependency
     # read returns it, while its definitions are still whole. nil until then.

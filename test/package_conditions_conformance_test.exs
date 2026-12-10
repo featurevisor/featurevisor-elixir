@@ -105,7 +105,7 @@ defmodule Featurevisor.PackageConditionsConformanceTest do
     readers = Map.new(names, &{&1, read})
     request = %{type: "schema", key: key, context: test_case["context"] || %{}}
 
-    api.evaluate.(request, fn scope ->
+    api.read.(request, fn scope ->
       Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)
     end)
   end

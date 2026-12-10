@@ -61,7 +61,7 @@ defmodule FeaturevisorSchemas.Store do
   # segment means in a schema what it means in a flag. fun gets the context and a matcher
   # of conditions and an input reader.
   def evaluate(store, schema, context, fun) do
-    store.api.evaluate.(%{type: "schema", key: schema, context: context || %{}}, fn scope ->
+    store.api.read.(%{type: "schema", key: schema, context: context || %{}}, fn scope ->
       fun.(scope.context, fn conditions, reader ->
         Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, %{
           "input" => reader

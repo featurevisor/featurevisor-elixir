@@ -23,6 +23,7 @@ defmodule Featurevisor.Server do
     on_diagnostic: nil,
     modules: [],
     evaluation_modules: [],
+    observers: [],
     pending_modules: [],
     subscriptions: [],
     listeners: %{},
@@ -72,6 +73,7 @@ defmodule Featurevisor.Server do
       on_diagnostic: Map.get(options, :on_diagnostic),
       modules: [],
       evaluation_modules: [],
+      observers: [],
       pending_modules: [],
       subscriptions: [],
       listeners: %{},
@@ -173,6 +175,9 @@ defmodule Featurevisor.Server do
     snapshot = Map.delete(snapshot, :normalization_update)
     publish(state.table, snapshot)
 
+    # An observer that failed is reported again for the next datafile.
+    if datafile_changed, do: :ets.match_delete(state.table, {{:observer_failed, :_, :_}})
+
     if snapshot.regex_cache != state.snapshot.regex_cache,
       do: DatafileStore.retire(state.store, state.snapshot.regex_cache)
 
@@ -194,6 +199,7 @@ defmodule Featurevisor.Server do
       | closed: true,
         modules: [],
         evaluation_modules: [],
+        observers: [],
         subscriptions: [],
         listeners: %{},
         generation: snapshot.generation + 1
@@ -219,6 +225,7 @@ defmodule Featurevisor.Server do
           | closed: true,
             modules: [],
             evaluation_modules: [],
+            observers: [],
             subscriptions: [],
             listeners: %{}
         })

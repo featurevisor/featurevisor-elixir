@@ -1,0 +1,633 @@
+defmodule Featurevisor.EvaluationContractTest do
+  # The evaluation contract beyond what conformance/sdk-observations.json holds: observers
+  # that read, raise, throw or exit, other processes, membership, key, and the module API's
+  # answering evaluate beside read.
+  use ExUnit.Case, async: true
+
+  alias Featurevisor.{Evaluation, Module, PackageEvaluationScope}
+
+  @everyone %{"key" => "everyone", "conditions" => "*", "percentage" => 100_000}
+
+  defp datafile(revision \\ "1") do
+    %{
+      "schemaVersion" => "4",
+      "revision" => revision,
+      "segments" => %{},
+      "features" => %{
+        "paid" => %{"hash" => "f1", "bucketBy" => "userId", "traffic" => [@everyone]},
+        "plain" => %{
+          "hash" => "f2",
+          "bucketBy" => "userId",
+          "variations" => [%{"value" => "control"}, %{"value" => "treatment"}],
+          "variablesSchema" => %{"limit" => %{"type" => "integer", "defaultValue" => 5}},
+          "traffic" => [
+            Map.put(@everyone, "allocation", [
+              %{"variation" => "treatment", "range" => [0, 100_000]}
+            ])
+          ]
+        },
+        "checkout" => %{
+          "hash" => "f3",
+          "bucketBy" => "userId",
+          "traffic" => [
+            %{
+              "key" => "paying",
+              "conditions" => [%{"feature" => "paid"}],
+              "percentage" => 100_000
+            }
+          ]
+        },
+        "beta" => %{
+          "hash" => "f4",
+          "bucketBy" => "userId",
+          "traffic" => [
+            %{
+              "key" => "light",
+              "conditions" => [
+                %{"variable" => "theme", "operator" => "equals", "value" => "light"}
+              ],
+              "percentage" => 100_000
+            }
+          ]
+        },
+        "loop" => %{
+          "hash" => "f5",
+          "bucketBy" => "userId",
+          "traffic" => [
+            %{"key" => "self", "conditions" => [%{"feature" => "loop"}], "percentage" => 100_000}
+          ]
+        }
+      },
+      "variables" => %{
+        "theme" => %{"type" => "string", "defaultValue" => "light"},
+        "legacy" => %{"type" => "string", "defaultValue" => "old", "deprecated" => true}
+      },
+      "tests" => %{"first" => %{"value" => revision}}
+    }
+  end
+
+  # An instance with the modules, then one that reaches the module API. Diagnostics
+  # reach the test process, which reports them, so the mailbox holds them in order.
+  defp setup_instance(modules \\ [], options \\ []) do
+    parent = self()
+
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: datafile(),
+        log_level: Keyword.get(options, :log_level, :error),
+        context: %{"userId" => "user-1", "user" => %{"country" => "nl"}},
+        on_diagnostic: &send(parent, {:diagnostic, &1})
+      )
+
+    Enum.each(modules, &Featurevisor.add_module(f, &1))
+    Featurevisor.add_module(f, %Module{name: "package", setup: &send(parent, {:api, &1})})
+    assert_received {:api, api}
+    {f, api}
+  end
+
+  # A module that sends each observation to the test process as {type, key, reason, source}.
+  defp observer(name \\ "audit", extra \\ %{}) do
+    parent = self()
+
+    struct!(
+      %Module{
+        name: name,
+        observe_evaluation: fn evaluation, options ->
+          send(parent, {:observed, name, seen(evaluation, options)})
+        end
+      },
+      extra
+    )
+  end
+
+  defp seen(evaluation, options),
+    do: {to_string(evaluation.type), evaluation.key, to_string(evaluation.reason), options.source}
+
+  defp observed(name \\ "audit") do
+    receive do
+      {:observed, ^name, seen} -> [seen | observed(name)]
+    after
+      0 -> []
+    end
+  end
+
+  defp diagnostics(code) do
+    receive do
+      {:diagnostic, %{code: ^code} = diagnostic} -> [diagnostic | diagnostics(code)]
+    after
+      0 -> []
+    end
+  end
+
+  describe "observe_evaluation" do
+    test "sees every application read once, with its key, type, reason and context" do
+      parent = self()
+
+      {f, _api} =
+        setup_instance([
+          %Module{
+            name: "audit",
+            before_evaluation: fn options ->
+              Map.update!(options, :context, &Map.put(&1, "region", "eu"))
+            end,
+            observe_evaluation: fn evaluation, options ->
+              send(parent, {:observed, "audit", seen(evaluation, options)})
+              send(parent, {:region, options.context["region"]})
+            end
+          }
+        ])
+
+      assert Featurevisor.enabled?(f, "paid")
+      assert Featurevisor.get_variation(f, "plain") == "treatment"
+      assert Featurevisor.get_variable(f, "plain", "limit") == 5
+      assert Featurevisor.get_global_variable(f, "theme") == "light"
+
+      assert [
+               {"flag", "paid", "rule", :application},
+               {"variation", "plain", "allocated", :application},
+               {"variable", "plain", "variable_default", :application},
+               {"variable", "theme", "variable_default", :application}
+             ] = observed()
+
+      # The context after every before_evaluation.
+      for _ <- 1..4, do: assert_received({:region, "eu"})
+    end
+
+    test "sees dependencies as their own evaluations, before the one that asked for them" do
+      {f, _api} = setup_instance([observer()])
+
+      assert Featurevisor.enabled?(f, "checkout")
+      assert Featurevisor.enabled?(f, "beta")
+
+      assert observed() == [
+               {"flag", "paid", "rule", :dependency},
+               {"flag", "checkout", "rule", :application},
+               {"variable", "theme", "variable_default", :dependency},
+               {"flag", "beta", "rule", :application}
+             ]
+    end
+
+    test "sees the bulk getters' reads as bulk, a child's included, and a child's other reads as application" do
+      {f, _api} = setup_instance([observer()])
+      child = Featurevisor.spawn(f, %{"userId" => "user-2"})
+
+      Featurevisor.get_feature_evaluations(f, %{}, ["paid"])
+      Featurevisor.get_global_variable_evaluations(f, %{}, ["theme"])
+      Featurevisor.Child.enabled?(child, "paid")
+      Featurevisor.Child.get_feature_evaluations(child, %{}, ["paid"])
+      Featurevisor.Child.get_global_variable_evaluations(child, %{}, ["theme"])
+
+      assert observed() == [
+               {"flag", "paid", "rule", :bulk},
+               {"variable", "theme", "variable_default", :bulk},
+               {"flag", "paid", "rule", :application},
+               {"flag", "paid", "rule", :bulk},
+               {"variable", "theme", "variable_default", :bulk}
+             ]
+    end
+
+    test "sees what an observer reads during a bulk read as application, since the bulk getter did not ask for it" do
+      parent = self()
+
+      reader = %Module{
+        name: "reader",
+        observe_evaluation: fn evaluation, options ->
+          send(parent, {:observed, "reader", seen(evaluation, options)})
+
+          # A guard against reading again from the observation of its own read.
+          unless Process.get(:reading) do
+            Process.put(:reading, true)
+            Featurevisor.enabled?(Process.get(:instance), "paid")
+            Process.delete(:reading)
+          end
+        end
+      }
+
+      {f, _api} = setup_instance([reader])
+      Process.put(:instance, f)
+
+      Featurevisor.get_feature_evaluations(f, %{}, ["paid"])
+
+      assert observed("reader") == [
+               {"flag", "paid", "rule", :bulk},
+               {"flag", "paid", "rule", :application}
+             ]
+    end
+
+    test "sees another process's read during a bulk read as that process's application read" do
+      parent = self()
+
+      before = %Module{
+        name: "elsewhere",
+        before_evaluation: fn options ->
+          # While the bulk read is under way, another process reads the same flag.
+          if self() == parent and not Process.get(:read_elsewhere, false) do
+            Process.put(:read_elsewhere, true)
+            f = Process.get(:instance)
+            Task.await(Task.async(fn -> Featurevisor.enabled?(f, "paid") end))
+          end
+
+          options
+        end
+      }
+
+      {f, _api} = setup_instance([before, observer()])
+      Process.put(:instance, f)
+
+      Featurevisor.get_feature_evaluations(f, %{}, ["paid"])
+
+      assert observed() == [
+               {"flag", "paid", "rule", :application},
+               {"flag", "paid", "rule", :bulk}
+             ]
+    end
+
+    test "sees what after_evaluation returned, and errors, which after_evaluation never gets" do
+      parent = self()
+
+      {f, _api} =
+        setup_instance([
+          %Module{
+            name: "kill switch",
+            before_evaluation: fn options ->
+              if options.type == :flag and options.feature_key == "plain", do: raise("boom")
+              options
+            end,
+            after_evaluation: fn evaluation, _options ->
+              send(parent, {:after, evaluation.type, evaluation.key})
+
+              if evaluation.type == :flag,
+                do: %{evaluation | enabled: false},
+                else: evaluation
+            end,
+            observe_evaluation: fn evaluation, options ->
+              send(parent, {:observed, "audit", {seen(evaluation, options), evaluation.enabled}})
+            end
+          }
+        ])
+
+      refute Featurevisor.enabled?(f, "paid")
+      refute Featurevisor.enabled?(f, "plain")
+
+      assert_received {:after, :flag, "paid"}
+      refute_received {:after, _, _}
+
+      assert observed() == [
+               {{"flag", "paid", "rule", :application}, false},
+               {{"flag", "plain", "error", :application}, nil}
+             ]
+    end
+
+    test "ignores what an observer returns, and reports one that raises, throws or exits once per module and revision" do
+      for failure <- [:raise, :throw, :exit] do
+        broken = %Module{
+          name: "broken",
+          observe_evaluation: fn evaluation, _options ->
+            if evaluation.key == "paid" do
+              case failure do
+                :raise -> raise "observer failed"
+                :throw -> throw(:observer_failed)
+                :exit -> exit(:observer_failed)
+              end
+            end
+
+            %{evaluation | enabled: false}
+          end
+        }
+
+        {f, _api} = setup_instance([broken, observer()])
+
+        assert Featurevisor.enabled?(f, "paid")
+        assert Featurevisor.enabled?(f, "paid")
+        assert Featurevisor.get_global_variable(f, "theme") == "light"
+
+        # The observers after it still see every evaluation.
+        assert Enum.map(observed(), &elem(&1, 1)) == ["paid", "paid", "theme"]
+
+        assert [diagnostic] = diagnostics("module_observer_error")
+        assert diagnostic.level == :error
+        assert diagnostic.module_name == "broken"
+        assert diagnostic.details == %{type: :flag, key: "paid"}
+
+        assert Featurevisor.set_datafile(f, datafile("2"), true)
+        assert Featurevisor.enabled?(f, "paid")
+        assert [_] = diagnostics("module_observer_error")
+        assert observed() == [{"flag", "paid", "rule", :application}]
+        Featurevisor.close(f)
+      end
+    end
+
+    test "reports an observer that fails in many processes at once only once per revision" do
+      broken = %Module{name: "broken", observe_evaluation: fn _, _ -> raise "observer failed" end}
+      {f, _api} = setup_instance([broken])
+
+      1..8
+      |> Enum.map(fn _ -> Task.async(fn -> Featurevisor.enabled?(f, "paid") end) end)
+      |> Enum.each(&assert(Task.await(&1)))
+
+      assert [_] = diagnostics("module_observer_error")
+    end
+
+    test "reads the observers when observing begins, so one removed during after_evaluation does not observe" do
+      parent = self()
+
+      remover = %Module{
+        name: "remover",
+        after_evaluation: fn evaluation, _options ->
+          Featurevisor.remove_module(Process.get(:instance), "removed")
+          evaluation
+        end
+      }
+
+      removed = %Module{
+        name: "removed",
+        close: fn -> send(parent, :closed) end,
+        observe_evaluation: fn _evaluation, _options -> send(parent, :observed) end
+      }
+
+      {f, _api} = setup_instance([remover, removed])
+      Process.put(:instance, f)
+
+      assert Featurevisor.enabled?(f, "paid")
+      assert_received :closed
+      refute_received :observed
+    end
+
+    test "costs a getter nothing when no module observes, and a module without the hook is no observer" do
+      {f, _api} = setup_instance([%Module{name: "plain", after_evaluation: fn e, _ -> e end}])
+      assert Featurevisor.enabled?(f, "paid")
+      assert :sys.get_state(f.pid).snapshot.observers == []
+    end
+
+    test "sets key on every evaluation: the feature read, a redirected one included, and a global variable's own" do
+      {f, _api} =
+        setup_instance([
+          %Module{
+            name: "redirect",
+            before_evaluation: fn options ->
+              if options.type == :flag and options.feature_key == "old",
+                do: %{options | feature_key: "paid"},
+                else: options
+            end
+          }
+        ])
+
+      assert Featurevisor.evaluate_flag(f, "paid").key == "paid"
+      assert Featurevisor.evaluate_flag(f, "old").key == "paid"
+      assert Featurevisor.evaluate_variation(f, "plain").key == "plain"
+      assert Featurevisor.evaluate_variable(f, "plain", "limit").key == "plain"
+      assert Featurevisor.evaluate_global_variable(f, "theme").key == "theme"
+
+      assert %Evaluation{key: "missing", reason: :feature_not_found} =
+               Featurevisor.evaluate_flag(f, "missing")
+
+      assert %Evaluation{key: "loop", reason: :error} = Featurevisor.evaluate_flag(f, "loop")
+      assert Evaluation.to_map(Featurevisor.evaluate_flag(f, "paid"))["key"] == "paid"
+    end
+
+    test "names the entry in every diagnostic's evaluation, a value getter's deprecated_variable included" do
+      {f, _api} = setup_instance([], log_level: :debug)
+
+      assert Featurevisor.get_global_variable(f, "legacy") == "old"
+      assert [deprecated] = diagnostics("deprecated_variable")
+      assert deprecated.details.evaluation["key"] == "legacy"
+
+      assert Featurevisor.enabled?(f, "paid")
+      assert [debug] = diagnostics("rule")
+      assert debug.details.evaluation["key"] == "paid"
+    end
+  end
+
+  describe "evaluate and read" do
+    test "evaluate answers through every phase, with an evaluation built from the callback's answer" do
+      parent = self()
+
+      {_f, api} =
+        setup_instance([
+          %Module{
+            name: "phases",
+            before_evaluation: fn options ->
+              send(parent, {:call, "before #{options.type}"})
+              Map.update!(options, :context, &Map.put(&1, "region", "eu"))
+            end,
+            after_evaluation: fn evaluation, options ->
+              send(parent, {:call, "after #{evaluation.type} #{options.key}"})
+              evaluation
+            end,
+            observe_evaluation: fn evaluation, options ->
+              send(parent, {:call, "observe #{evaluation.type}"})
+              send(parent, {:observe_options, options})
+            end
+          }
+        ])
+
+      evaluation =
+        api.evaluate.(%{type: "test", key: "first", context: %{"plan" => "pro"}}, fn scope ->
+          send(parent, {:call, "callback"})
+
+          %{
+            reason: "answered",
+            details: %{
+              value: [
+                scope.context["region"],
+                scope.context["plan"],
+                PackageEvaluationScope.match_conditions(scope, "*")
+              ]
+            }
+          }
+        end)
+
+      assert evaluation == %Evaluation{
+               type: "test",
+               key: "first",
+               reason: "answered",
+               details: %{value: ["eu", "pro", true]}
+             }
+
+      for call <- ["before test", "callback", "after test first", "observe test"],
+          do: assert_received({:call, ^call})
+
+      assert_received {:observe_options, %{source: :application, context: context}}
+      assert %{"region" => "eu", "plan" => "pro", "userId" => "user-1"} = context
+    end
+
+    test "a failed dependency fails the answer once, even when the callback catches it" do
+      {_f, api} = setup_instance([observer()])
+
+      evaluation =
+        api.evaluate.(%{type: "test", key: "first"}, fn scope ->
+          # A package that catches broadly cannot answer in part.
+          try do
+            PackageEvaluationScope.match_conditions(scope, [%{"feature" => "loop"}])
+          rescue
+            _ -> nil
+          end
+
+          later =
+            try do
+              PackageEvaluationScope.match_conditions(scope, "*")
+            rescue
+              error -> error
+            end
+
+          send(self(), {:later, later})
+          %{reason: "answered"}
+        end)
+
+      assert %Evaluation{type: "test", key: "first", reason: :error} = evaluation
+      assert Exception.message(evaluation.error) =~ "Circular dependency"
+      assert_received {:later, later}
+      assert later == evaluation.error
+      assert [_] = diagnostics("evaluation_error")
+      assert observed() == [{"test", "first", "error", :application}]
+    end
+
+    test "a raise, throw or exit in the callback, before_evaluation or after_evaluation answers error, observed" do
+      {_f, api} =
+        setup_instance([
+          observer("audit", %{
+            before_evaluation: fn options ->
+              if Process.get(:fail_in) == "before", do: raise("before failed")
+              options
+            end,
+            after_evaluation: fn evaluation, _options ->
+              if Process.get(:fail_in) == "after", do: exit(:after_failed)
+              evaluation
+            end
+          })
+        ])
+
+      answers =
+        for phase <- ["raise", "throw", "exit", "before", "after"] do
+          Process.put(:fail_in, phase)
+
+          api.evaluate.(%{type: "test", key: "first"}, fn _scope ->
+            case phase do
+              "raise" -> raise "callback failed"
+              "throw" -> throw(:callback_failed)
+              "exit" -> exit(:callback_failed)
+              _ -> %{reason: "answered"}
+            end
+          end)
+        end
+
+      assert Enum.map(answers, & &1.reason) == List.duplicate(:error, 5)
+
+      assert Enum.map(answers, & &1.error) == [
+               %RuntimeError{message: "callback failed"},
+               :callback_failed,
+               :callback_failed,
+               %RuntimeError{message: "before failed"},
+               :after_failed
+             ]
+
+      assert length(diagnostics("evaluation_error")) == 5
+      assert Enum.map(observed(), &elem(&1, 2)) == List.duplicate("error", 5)
+    end
+
+    test "evaluate answers error when the callback answers no reason as text, as one written for read would" do
+      {_f, api} = setup_instance([observer()])
+
+      for answer <- [true, %{reason: :valid}, %{details: %{}}, nil] do
+        evaluation = api.evaluate.(%{type: "test", key: "first"}, fn _scope -> answer end)
+
+        assert %Evaluation{type: "test", key: "first", reason: :error} = evaluation
+        assert %ArgumentError{} = evaluation.error
+        assert Exception.message(evaluation.error) =~ "use read"
+      end
+
+      assert length(diagnostics("evaluation_error")) == 4
+      assert length(observed()) == 4
+    end
+
+    test "evaluate treats an answered error as a raised one, so it has an error and after_evaluation never gets it" do
+      parent = self()
+
+      {_f, api} =
+        setup_instance([
+          observer("audit", %{
+            after_evaluation: fn evaluation, _options ->
+              send(parent, {:after, evaluation.reason})
+              evaluation
+            end
+          })
+        ])
+
+      evaluation =
+        api.evaluate.(%{type: "test", key: "first"}, fn _scope ->
+          %{reason: "error", details: %{}}
+        end)
+
+      assert %Evaluation{type: "test", key: "first", reason: :error} = evaluation
+      assert Exception.message(evaluation.error) =~ "Raise the error instead"
+      assert [_] = diagnostics("evaluation_error")
+      refute_received {:after, _}
+      assert observed() == [{"test", "first", "error", :application}]
+    end
+
+    test "read returns the callback's result as released: no after_evaluation, and nothing observed" do
+      parent = self()
+
+      {_f, api} =
+        setup_instance([
+          observer("audit", %{
+            after_evaluation: fn evaluation, _options ->
+              send(parent, :after)
+              evaluation
+            end
+          })
+        ])
+
+      result =
+        api.read.(%{type: "schema", key: "signUp", context: %{"region" => "eu"}}, fn scope ->
+          %{
+            matched: PackageEvaluationScope.match_conditions(scope, "*"),
+            region: scope.context["region"]
+          }
+        end)
+
+      assert result == %{matched: true, region: "eu"}
+      refute_received :after
+      assert observed() == []
+    end
+
+    test "read fails only the condition that failed, with one evaluation_error" do
+      {_f, api} = setup_instance()
+
+      result =
+        api.read.(%{type: "test", key: "first"}, fn scope ->
+          [
+            PackageEvaluationScope.match_conditions(scope, [%{"feature" => "loop"}]),
+            PackageEvaluationScope.match_conditions(scope, "*")
+          ]
+        end)
+
+      assert result == [false, true]
+      assert [_] = diagnostics("evaluation_error")
+    end
+
+    test "a package's evaluations from many processes answer each in its own session" do
+      {_f, api} = setup_instance([observer()])
+
+      answers =
+        1..8
+        |> Enum.map(fn index ->
+          Task.async(fn ->
+            api.evaluate.(%{type: "test", key: "entry-#{index}"}, fn scope ->
+              if rem(index, 2) == 0,
+                do: PackageEvaluationScope.match_conditions(scope, [%{"feature" => "loop"}])
+
+              %{reason: "answered", details: PackageEvaluationScope.match_conditions(scope, "*")}
+            end)
+          end)
+        end)
+        |> Enum.map(&Task.await/1)
+
+      for {evaluation, index} <- Enum.with_index(answers, 1) do
+        assert evaluation.key == "entry-#{index}"
+        expected = if rem(index, 2) == 0, do: :error, else: "answered"
+        assert evaluation.reason == expected
+      end
+    end
+  end
+end

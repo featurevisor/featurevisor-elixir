@@ -52,7 +52,11 @@ defmodule Featurevisor.EvaluationSession do
     :ets.insert(session, {:active, [%{frame | memoable: false} | ancestors]})
   end
 
-  def run(session, options, prerequisite, fun) do
+  # Runs fun in a frame of its own, or answers from the session's memo. With observe,
+  # fun answers {result, observation}, and observe gets the observation once the frame is
+  # released, before a memo step rewrites the result, and never for an answer from the
+  # memo, since a session remembers its dependencies and observes each once.
+  def run(session, options, prerequisite, fun, observe \\ nil) do
     identity = identity(options)
 
     active =
@@ -83,43 +87,53 @@ defmodule Featurevisor.EvaluationSession do
         {:active, [%{identity: identity, current: identity, memoable: true} | active]}
       )
 
-      try do
-        options =
-          if prerequisite,
-            do:
-              options
-              |> Map.put(:dependency_of, requester)
-              |> Map.put(:dependency_purpose, options[:dependency_purpose] || :condition),
-            else: options
+      computed =
+        try do
+          options =
+            if prerequisite,
+              do:
+                options
+                |> Map.put(:dependency_of, requester)
+                |> Map.put(:dependency_purpose, options[:dependency_purpose] || :condition),
+              else: options
 
-        options =
-          if is_nil(options[:dependency_purpose]),
-            do: Map.delete(options, :dependency_purpose),
-            else: options
+          options =
+            if is_nil(options[:dependency_purpose]),
+              do: Map.delete(options, :dependency_purpose),
+              else: options
 
-        result = fun.(options)
-        result = if prerequisite, do: normalize_getter(result, options), else: result
+          answer = fun.(options)
+          result = if observe, do: elem(answer, 0), else: answer
+          result = if prerequisite, do: normalize_getter(result, options), else: result
 
-        [{:active, [frame | _]}] = :ets.lookup(session, :active)
-
-        if frame.memoable && key && key == fingerprint(identity, requester, options) do
-          if minimal = minimal(result, options[:dependency_purpose]),
-            do: put_memo(session, key, minimal, options[:dependency_purpose])
-        end
-
-        result
-      rescue
-        error ->
           [{:active, [frame | _]}] = :ets.lookup(session, :active)
 
-          :ets.insert(
-            session,
-            {:pending_error, {identity, requester, if(frame.memoable, do: key, else: nil)}}
-          )
+          if frame.memoable && key && key == fingerprint(identity, requester, options) do
+            if minimal = minimal(result, options[:dependency_purpose]),
+              do: put_memo(session, key, minimal, options[:dependency_purpose])
+          end
 
-          reraise error, __STACKTRACE__
-      after
-        :ets.insert(session, {:active, active})
+          if observe, do: {result, elem(answer, 1)}, else: result
+        rescue
+          error ->
+            [{:active, [frame | _]}] = :ets.lookup(session, :active)
+
+            :ets.insert(
+              session,
+              {:pending_error, {identity, requester, if(frame.memoable, do: key, else: nil)}}
+            )
+
+            reraise error, __STACKTRACE__
+        after
+          :ets.insert(session, {:active, active})
+        end
+
+      if observe do
+        {result, observation} = computed
+        observe.(observation)
+        result
+      else
+        computed
       end
     end
   end
@@ -277,6 +291,7 @@ defmodule Featurevisor.EvaluationSession do
   defp minimal_json(evaluation) do
     %Featurevisor.Evaluation{
       type: evaluation.type,
+      key: evaluation.key,
       feature_key: evaluation.feature_key,
       variable_key: evaluation.variable_key,
       reason: evaluation.reason,

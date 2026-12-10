@@ -179,7 +179,7 @@ defmodule Featurevisor.ModuleConditionsTest do
     refute_received {:seen, _, _}
   end
 
-  test "evaluates the entry with the modules a getter runs, and answers in one session" do
+  test "read runs the modules for the entry, as a getter does, and answers in one session" do
     parent = self()
 
     geo = %Featurevisor.Module{
@@ -201,7 +201,7 @@ defmodule Featurevisor.ModuleConditionsTest do
     request = %{type: "schema", key: "signUp", context: %{"country" => "de"}}
 
     result =
-      api.evaluate.(request, fn scope ->
+      api.read.(request, fn scope ->
         match = &Featurevisor.PackageEvaluationScope.match_conditions(scope, &1)
 
         %{
