@@ -135,6 +135,10 @@ defmodule Featurevisor.Evaluator do
         "evaluation_error"
       )
 
+      # The call's default applies whatever failed, after the diagnostic, as to one that failed
+      # while evaluating. A dependency's options carry none.
+      evaluation = apply_default(evaluation, options)
+
       if observe, do: observe.({evaluation, context, nil})
       evaluation
   end
@@ -209,22 +213,23 @@ defmodule Featurevisor.Evaluator do
     end
   end
 
-  defp apply_default(
-         %Evaluation{type: :variation, variation: nil, variation_value: nil} = evaluation,
-         %{default_variation_present: true} = options
-       ),
-       do: %{evaluation | variation_value: options.default_variation_value}
+  @doc false
+  def apply_default(
+        %Evaluation{type: :variation, variation: nil, variation_value: nil} = evaluation,
+        %{default_variation_present: true} = options
+      ),
+      do: %{evaluation | variation_value: options.default_variation_value}
 
-  defp apply_default(
-         %Evaluation{type: :variable} = evaluation,
-         %{default_variable_present: true} = options
-       ) do
+  def apply_default(
+        %Evaluation{type: :variable} = evaluation,
+        %{default_variable_present: true} = options
+      ) do
     if variable_value_present?(evaluation),
       do: evaluation,
       else: %{evaluation | variable_value: options.default_variable_value}
   end
 
-  defp apply_default(evaluation, _), do: evaluation
+  def apply_default(evaluation, _), do: evaluation
 
   # The evaluation, or one with reason :error for what failed while evaluating, reported once.
   defp evaluate(options) do

@@ -808,6 +808,66 @@ defmodule Featurevisor.EvaluationContractTest do
     end
   end
 
+  describe "defaults on failure" do
+    test "a failed variation or variable gives the call's default, whatever failed, in the detailed getters too" do
+      {f, _api} =
+        setup_instance([
+          %Module{
+            name: "failing",
+            before_evaluation: fn options ->
+              if options.type == :variable and is_nil(options[:feature_key]),
+                do: raise("before failed"),
+                else: options
+            end,
+            after_evaluation: fn evaluation, _options ->
+              if evaluation.type == :variation or evaluation.key == "plain",
+                do: raise("after failed"),
+                else: evaluation
+            end
+          }
+        ])
+
+      # after_evaluation fails a feature's variation and variable, before_evaluation a global one.
+      variation =
+        Featurevisor.evaluate_variation(f, "plain", %{}, %{default_variation_value: "fallback"})
+
+      assert variation.reason == :error
+      assert variation.variation_value == "fallback"
+
+      assert Featurevisor.get_variation(f, "plain", %{}, %{default_variation_value: "fallback"}) ==
+               "fallback"
+
+      assert Featurevisor.get_variation(f, "plain") == nil
+
+      theme =
+        Featurevisor.evaluate_global_variable(f, "theme", %{}, %{default_variable_value: "dark"})
+
+      assert theme.reason == :error
+      assert theme.variable_value == "dark"
+
+      assert Featurevisor.get_global_variable(f, "theme", %{}, %{default_variable_value: "dark"}) ==
+               "dark"
+
+      assert Featurevisor.get_global_variable(f, "theme") == nil
+
+      limit =
+        Featurevisor.evaluate_variable(f, "plain", "limit", %{}, %{default_variable_value: 3})
+
+      assert limit.reason == :error
+      assert limit.variable_value == 3
+
+      assert Featurevisor.get_variable(f, "plain", "limit", %{}, %{default_variable_value: 3}) ==
+               3
+
+      assert Featurevisor.get_variable(f, "plain", "limit") == nil
+
+      assert Featurevisor.get_variation(f, "loop", %{}, %{default_variation_value: "control"}) ==
+               "control"
+
+      assert length(diagnostics("evaluation_error")) == 10
+    end
+  end
+
   describe "failed evaluations" do
     test "a failed evaluation is named and observed as a successful one would be" do
       parent = self()

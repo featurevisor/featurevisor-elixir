@@ -271,6 +271,8 @@ label =
 
 A default counts as given whenever the key is present, so `""`, `0`, `false` and `nil` are all valid defaults.
 
+A failed variation or variable returns the call's default whatever failed, a module's `before_evaluation` or `after_evaluation`, the evaluation or its dependencies, a global variable's included. The detailed evaluation carries it too, with reason `:error`. Without a default, a failed read returns `nil`. A flag that failed is `false`.
+
 ## Evaluate everything at once
 
 `get_feature_evaluations` evaluates every loaded feature, or only the keys you pass:
@@ -1150,6 +1152,7 @@ Changes in the next release that an application may notice:
 - A module's options hold the datafile and the sticky values as the instance's views, read with Access, where before a package evaluation's were maps copied for every validation with a `before_evaluation` module, and a getter's for every read while any module had `before_evaluation` or `after_evaluation`. A getter with such a module went from about 70 microseconds to 7 at 50 features, and from 2 milliseconds to 8 at 2,000. A module that reads `opts.datafile["features"]["checkout"]` works as before. One that calls `Map.keys/1` or `Enum` on `opts.datafile`, its `"features"` or the sticky values breaks, since a view is a struct. Read an entry by key, or ask `Featurevisor.get_feature_keys/1` for the keys.
 - A context holding a term JSON cannot, such as a `DateTime`, keeps the memo of dependencies within one call, where before such a dependency read twice was evaluated twice. The memo compares the context rather than encoding it, so a dependency read costs the same however large the context is, where before it walked the whole context twice.
 - An evaluation that fails while evaluating, such as when a `bucket_key` hook raises, skips `after_evaluation` and keeps the call's default value, and a variation or a variable whose flag failed reports one `evaluation_error`, where before it reported two.
+- A failed variation or variable returns the call's default whatever failed, a module's `before_evaluation` or `after_evaluation`, the evaluation or its dependencies, a global variable's included, and the detailed evaluation carries it with reason `:error`. Before, only one that failed while evaluating kept the default, and any other failure returned `nil`. A dependency never gets the caller's default.
 - A `before_evaluation` that answers anything but options fails the evaluation with an error naming the module, where before a getter failed with a `BadMapError`, and a package evaluation went on.
 - A `read`'s failures and a module API `match_conditions` that fails report `evaluation_error` from the instance, so the reading module's own subscription gets them too, where before they were reported as that module's and it never heard them.
 - A package's failed evaluation, such as a schema validation reading a dependency cycle, reports `evaluation_error` from the instance, with no module name, to every diagnostic subscriber, the package's own included, as JavaScript does. Before, it was reported as the package module's own, with its name.

@@ -627,6 +627,9 @@ defmodule Featurevisor do
             details: Featurevisor.Evaluation.to_map(evaluation)
           })
 
+          # The call's default applies whatever failed, after the diagnostic.
+          evaluation = Evaluator.apply_default(evaluation, evaluation_options)
+
           if observe,
             do: observe.({evaluation, (failed && failed[:context]) || memo_options.context, nil})
 
@@ -1037,6 +1040,8 @@ defmodule Featurevisor do
               originalError: error,
               details: Featurevisor.Evaluation.to_map(evaluation)
             })
+
+            evaluation = Evaluator.apply_default(evaluation, evaluation_options)
 
             if observe, do: observe.({evaluation, context, nil})
 

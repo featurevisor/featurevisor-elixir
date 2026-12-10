@@ -88,7 +88,7 @@ defmodule Featurevisor.ObservationsConformanceTest do
   # a module the runner would build without it is not the module the case means.
   @known %{
     "beforeEvaluation" => ["context", "throwFor", "featureKey"],
-    "afterEvaluation" => ["type", "set"],
+    "afterEvaluation" => ["type", "set", "throwFor"],
     "bucketKey" => ["throws"],
     "observeEvaluation" => ["throws"]
   }
@@ -116,7 +116,7 @@ defmodule Featurevisor.ObservationsConformanceTest do
             module
             | before_evaluation: fn options ->
                 throw_for = before["throwFor"]
-                key = options[:feature_key] || options[:key]
+                key = options[:feature_key] || options[:key] || options[:variable_key]
 
                 if throw_for && text(options.type) == throw_for["type"] &&
                      key == throw_for["key"],
@@ -142,13 +142,21 @@ defmodule Featurevisor.ObservationsConformanceTest do
         nil ->
           module
 
-        %{"type" => type, "set" => set} ->
-          fields = Enum.map(set, fn {field, value} -> {field_of(field), value} end)
+        after_spec ->
+          set = after_spec["set"]
+          throw_for = after_spec["throwFor"]
+
+          fields =
+            Enum.map(set || %{}, fn {field, value} -> {field_of(field), value} end)
 
           %{
             module
             | after_evaluation: fn evaluation, _options ->
-                if text(evaluation.type) == type,
+                if throw_for && text(evaluation.type) == throw_for["type"] &&
+                     evaluation.key == throw_for["key"],
+                   do: raise("module failed")
+
+                if set && text(evaluation.type) == after_spec["type"],
                   do: struct!(evaluation, fields),
                   else: evaluation
               end
@@ -254,24 +262,48 @@ defmodule Featurevisor.ObservationsConformanceTest do
 
   defp call(f, _api, %{"method" => method} = call) do
     args = call["args"] || []
+    options = options_of(call["options"])
 
     case call["child"] do
-      nil -> getter(Featurevisor, f, method, args)
-      context -> getter(Featurevisor.Child, Featurevisor.spawn(f, context), method, args)
+      nil -> getter(Featurevisor, f, method, args, options)
+      context -> getter(Featurevisor.Child, Featurevisor.spawn(f, context), method, args, options)
     end
   end
 
-  defp getter(target, f, "isEnabled", [key]), do: target.enabled?(f, key)
-  defp getter(target, f, "getVariation", [key]), do: target.get_variation(f, key)
-  defp getter(target, f, "getVariable", [key]), do: target.get_global_variable(f, key)
+  # A call's getter options, as the SDK reads them. Only the two defaults appear.
+  defp options_of(nil), do: nil
 
-  defp getter(target, f, "getVariable", [feature, variable]),
+  defp options_of(options) do
+    Map.new(options, fn
+      {"defaultVariationValue", value} -> {:default_variation_value, value}
+      {"defaultVariableValue", value} -> {:default_variable_value, value}
+      {name, _} -> flunk("the runner cannot pass the option #{inspect(name)}")
+    end)
+  end
+
+  # A getter's options come after its keys and its context, an empty one when args give none.
+  defp getter(target, f, "isEnabled", [key], nil), do: target.enabled?(f, key)
+
+  defp getter(target, f, "getVariation", [key], nil), do: target.get_variation(f, key)
+
+  defp getter(target, f, "getVariation", [key], options),
+    do: target.get_variation(f, key, %{}, options)
+
+  defp getter(target, f, "getVariable", [key], nil), do: target.get_global_variable(f, key)
+
+  defp getter(target, f, "getVariable", [key], options),
+    do: target.get_global_variable(f, key, %{}, options)
+
+  defp getter(target, f, "getVariable", [feature, variable], nil),
     do: target.get_variable(f, feature, variable)
 
-  defp getter(target, f, "getFeatureEvaluations", [context, keys]),
+  defp getter(target, f, "getVariable", [feature, variable], options),
+    do: target.get_variable(f, feature, variable, %{}, options)
+
+  defp getter(target, f, "getFeatureEvaluations", [context, keys], nil),
     do: target.get_feature_evaluations(f, context, keys)
 
-  defp getter(target, f, "getVariableEvaluations", [context, keys]),
+  defp getter(target, f, "getVariableEvaluations", [context, keys], nil),
     do: target.get_global_variable_evaluations(f, context, keys)
 
   defp attempt(fun) do
