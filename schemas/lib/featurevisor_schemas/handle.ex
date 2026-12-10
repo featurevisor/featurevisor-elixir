@@ -387,7 +387,7 @@ defmodule FeaturevisorSchemas.Handle do
         walk = %{
           value: Views.place(view.values, Enum.drop(handle.steps, view.start), value),
           start: view.start,
-          adjust: Views.adjuster(run.match)
+          adjust: Views.adjuster(run.match, true)
         }
 
         case Store.locate(store, root, handle.steps, [], [], walk) do

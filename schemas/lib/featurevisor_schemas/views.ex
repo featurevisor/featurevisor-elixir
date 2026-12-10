@@ -5,19 +5,35 @@ defmodule FeaturevisorSchemas.Views do
 
   alias FeaturevisorSchemas.{Engine, Store, Values}
 
-  # Applies a node's mutations whose conditions match the value at it, in the schema's package evaluation.
-  def adjuster(match) do
+  # Applies a node's mutations whose conditions match the value at it, in the schema's package
+  # evaluation. A node whose mutations cannot be applied stays as it is, since a view
+  # describes a form and validating reports the failure. While validating, fail_closed, a
+  # condition that fails is raised on instead, so the walk stops there: the value fails
+  # closed, and nothing words issues the caller never gets.
+  def adjuster(match, fail_closed \\ false) do
     fn node, value ->
-      if Engine.mutations?(node) do
-        try do
-          Engine.mutated_rules(node, Engine.matching_mutations(node, value, match))
-        rescue
-          _ -> node
-        end
-      else
-        node
-      end
+      if Engine.mutations?(node), do: adjust(node, value, match, fail_closed), else: node
     end
+  end
+
+  defp adjust(node, value, match, fail_closed) do
+    matched =
+      try do
+        {:ok, Engine.matching_mutations(node, value, match)}
+      rescue
+        error -> if fail_closed, do: reraise(error, __STACKTRACE__), else: :failed
+      end
+
+    case matched do
+      {:ok, matched} -> mutated_or_kept(node, matched)
+      :failed -> node
+    end
+  end
+
+  defp mutated_or_kept(node, matched) do
+    Engine.mutated_rules(node, matched)
+  rescue
+    _ -> node
   end
 
   defp map_children(node, map) do

@@ -222,8 +222,8 @@ defmodule FeaturevisorSchemas.EvaluationTest do
 
     s = setup_schemas(cyclic: true, schemas: [translate: translate])
 
-    # A field of a view: the view's walk passes over the mutation whose condition fails, and
-    # the field's own issue then reaches the translator, after the evaluation has failed.
+    # A field of a view: the view's walk meets the mutation whose condition fails and stops
+    # there, and the store would not raise a translator's error from after it either.
     field =
       s
       |> FeaturevisorSchemas.get("signUp")
@@ -234,6 +234,32 @@ defmodule FeaturevisorSchemas.EvaluationTest do
              Handle.validate(field, 5)
 
     assert [%{reason: :error}] = observed()
+  end
+
+  test "words nothing the caller never gets once a condition failed, in a view too" do
+    parent = self()
+
+    translate = fn issue, _ ->
+      send(parent, {:worded, issue.code})
+      if issue.code != "refineError", do: raise("translator broke")
+    end
+
+    s = setup_schemas(cyclic: true, schemas: [translate: translate])
+
+    # In a view, a mutation's condition is matched while the field is located. Once the
+    # cycle fails the evaluation, the field's own issue is never worded.
+    field =
+      s
+      |> FeaturevisorSchemas.get("signUp")
+      |> Handle.with_input(%{"country" => "NL"})
+      |> Handle.field("email")
+
+    assert {:error, [%{path: [], code: "refineError"}]} = Handle.validate(field, "a")
+    assert_received {:worded, "refineError"}
+    refute_received {:worded, _}
+
+    # A description keeps the node a failed condition could not adjust.
+    assert Handle.constraints(field).min_length == 3
   end
 
   test "validations from many processes are each observed with their own answer" do
