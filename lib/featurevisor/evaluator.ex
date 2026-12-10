@@ -181,7 +181,7 @@ defmodule Featurevisor.Evaluator do
         Map.drop(original_options, @private_options),
         fn module, current ->
           if module.before_evaluation,
-            do: Featurevisor.Module.call(module.before_evaluation, current),
+            do: Featurevisor.Module.before_evaluation(module, current),
             else: current
         end
       )

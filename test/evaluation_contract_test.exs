@@ -628,6 +628,44 @@ defmodule Featurevisor.EvaluationContractTest do
       assert [_] = diagnostics("evaluation_error")
     end
 
+    test "read's failures reach every diagnostic subscriber, the reading module's own included" do
+      parent = self()
+
+      {_f, api} =
+        setup_instance([
+          %Module{
+            name: "refusing",
+            before_evaluation: fn options ->
+              if Process.get(:refuse), do: raise("refused"), else: options
+            end
+          }
+        ])
+
+      api.on_diagnostic.(&send(parent, {:own, &1.message}), %{log_level: :error})
+
+      refute api.read.(%{type: "test", key: "first"}, fn scope ->
+               PackageEvaluationScope.match_conditions(scope, [%{"feature" => "loop"}])
+             end)
+
+      Process.put(:refuse, true)
+      assert api.read.(%{type: "test", key: "first"}, fn _scope -> :read end) == :read
+      Process.delete(:refuse)
+      refute api.match_conditions.([%{"feature" => "loop"}], %{}, %{type: "test", key: "first"})
+
+      assert_received {:own, "matchConditions failed"}
+      assert_received {:own, "beforeEvaluation failed"}
+      assert_received {:own, "matchConditions failed"}
+
+      # Reported by the instance, not as the module's own diagnostic.
+      failures = diagnostics("evaluation_error")
+      assert length(failures) == 3
+
+      assert Enum.all?(
+               failures,
+               &(is_nil(&1.module) and &1.details == %{type: "test", key: "first"})
+             )
+    end
+
     test "a package's evaluations from many processes answer each in its own session" do
       {_f, api} = setup_instance([observer()])
 
@@ -898,6 +936,57 @@ defmodule Featurevisor.EvaluationContractTest do
         assert observed() == [{"variable", "theme", "variable_default", :application}]
         Featurevisor.close(f)
       end
+    end
+
+    test "a before_evaluation that answers no options fails the evaluation on every path, naming the module" do
+      {f, api} =
+        setup_instance([
+          observer("audit", %{
+            before_evaluation: fn options ->
+              if Process.get(:answer_nothing), do: :ok, else: options
+            end
+          })
+        ])
+
+      Process.put(:answer_nothing, true)
+
+      evaluations = [
+        Featurevisor.evaluate_flag(f, "paid"),
+        Featurevisor.evaluate_variation(f, "plain"),
+        Featurevisor.evaluate_variable(f, "plain", "limit"),
+        Featurevisor.evaluate_global_variable(f, "theme"),
+        api.evaluate.(%{type: "test", key: "first"}, fn _scope -> %{reason: "answered"} end)
+      ]
+
+      for evaluation <- evaluations do
+        assert evaluation.reason == :error
+
+        assert %ArgumentError{message: "before_evaluation of audit returned no options"} =
+                 evaluation.error
+      end
+
+      assert Enum.map(observed(), &elem(&1, 1)) == ["paid", "plain", "plain", "theme", "first"]
+
+      # A read reports it and reads with the options it began with.
+      assert api.read.(%{type: "test", key: "first", context: %{"region" => "eu"}}, fn scope ->
+               scope.context["region"]
+             end) == "eu"
+
+      assert length(diagnostics("evaluation_error")) == 6
+    end
+
+    test "a reason a module gives as text reaches diagnostics as it is" do
+      {f, _api} =
+        setup_instance(
+          [
+            %Module{name: "relabel", after_evaluation: fn e, _ -> %{e | reason: "relabelled"} end}
+          ],
+          log_level: :debug
+        )
+
+      assert Featurevisor.evaluate_global_variable(f, "theme").reason == "relabelled"
+      assert [_] = diagnostics("relabelled")
+      assert diagnostics("evaluation_error") == []
     end
 
     test "a read keeps going past a before_evaluation that throws, as past one that raises" do

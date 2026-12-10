@@ -372,7 +372,7 @@ defmodule FeaturevisorOpenFeature.Provider do
 
   defp metadata(provider, evaluation) do
     %{
-      "featurevisorReason" => Atom.to_string(evaluation.reason),
+      "featurevisorReason" => to_string(evaluation.reason),
       "schemaVersion" => Featurevisor.get_schema_version(provider.featurevisor),
       "revision" => Featurevisor.get_revision(provider.featurevisor),
       "featureKey" => evaluation.feature_key,

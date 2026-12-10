@@ -74,6 +74,20 @@ defmodule Featurevisor.Module do
   end
 
   @doc false
+  # A module's before_evaluation, which must answer options: one that answers anything else
+  # fails the evaluation as a raise does, naming the module, before the next module gets it.
+  def before_evaluation(module, options) do
+    case call(module.before_evaluation, options) do
+      %{} = options when not is_struct(options) ->
+        options
+
+      _ ->
+        raise ArgumentError,
+              "before_evaluation of #{module.name || "a module"} returned no options"
+    end
+  end
+
+  @doc false
   # A module's after_evaluation, which must answer an evaluation: one that answers nothing,
   # or anything else, fails the evaluation as a raise does, naming the module.
   def after_evaluation(module, evaluation, options) do

@@ -580,7 +580,7 @@ defmodule Featurevisor do
             if snap.reports_debug do
               report(instance, %{
                 level: :debug,
-                code: Atom.to_string(evaluation.reason),
+                code: to_string(evaluation.reason),
                 message: "Global variable evaluated",
                 details: Featurevisor.Evaluation.to_map(evaluation)
               })
@@ -650,7 +650,7 @@ defmodule Featurevisor do
         ]),
         fn module, current ->
           if module.before_evaluation,
-            do: Module.call(module.before_evaluation, current),
+            do: Module.before_evaluation(module, current),
             else: current
         end
       )
@@ -1701,12 +1701,12 @@ defmodule Featurevisor do
       # before_evaluation runs first, and the callback answers conditions with the
       # context the modules leave, in one dependency session. Its result is returned,
       # and nothing observes it. This was evaluate before the evaluation contract.
-      read: fn request, callback -> evaluate_package(instance, request, callback, module) end
+      read: fn request, callback -> evaluate_package(instance, request, callback) end
     }
   end
 
   # A package's own entry, read with the module phases a getter runs before evaluating.
-  defp evaluate_package(instance, request, callback, module) do
+  defp evaluate_package(instance, request, callback) do
     request = normalize_options(request || %{})
     type = to_string(request[:type] || "package")
     key = request[:key]
@@ -1721,12 +1721,12 @@ defmodule Featurevisor do
 
         # One session for every condition the package answers in this evaluation.
         EvaluationSession.run(sources.__session, %{type: type, entry_key: key}, false, fn _ ->
-          evaluated = package_before_modules(instance, snap, dependencies, type, key, module)
+          evaluated = package_before_modules(instance, snap, dependencies, type, key)
 
           callback.(%Featurevisor.PackageEvaluationScope{
             context: evaluated.context,
             match: fn conditions, readers ->
-              match_in_evaluation(instance, conditions, evaluated, readers, type, key, module)
+              match_in_evaluation(instance, conditions, evaluated, readers, type, key)
             end
           })
         end)
@@ -1735,21 +1735,21 @@ defmodule Featurevisor do
   end
 
   # Every module's before_evaluation in registration order, as a getter runs them,
-  # with options naming the package's entry. A module that raises reports
-  # evaluation_error, and the evaluation goes on with the options before the modules.
-  defp package_before_modules(instance, snap, dependencies, type, key, module) do
+  # with options naming the package's entry. A module that fails, or answers no options,
+  # reports evaluation_error, and the evaluation goes on with the options before the modules.
+  defp package_before_modules(instance, snap, dependencies, type, key) do
     if Enum.any?(snap.evaluation_modules, & &1.before_evaluation),
-      do: run_package_before_modules(instance, snap, dependencies, type, key, module),
+      do: run_package_before_modules(instance, snap, dependencies, type, key),
       else: dependencies
   end
 
-  defp run_package_before_modules(instance, snap, dependencies, type, key, module) do
+  defp run_package_before_modules(instance, snap, dependencies, type, key) do
     public = package_options(snap, dependencies, type, key)
 
     result =
       Enum.reduce(snap.evaluation_modules, public, fn current_module, current ->
         if current_module.before_evaluation,
-          do: Module.call(current_module.before_evaluation, current),
+          do: Module.before_evaluation(current_module, current),
           else: current
       end)
 
@@ -1759,7 +1759,7 @@ defmodule Featurevisor do
     |> replace_sticky(:sticky_variables, :sticky_variables_token, result, public)
   rescue
     error ->
-      package_evaluation_failed(instance, module, type, key, "beforeEvaluation failed", error)
+      package_evaluation_failed(instance, type, key, "beforeEvaluation failed", error)
       dependencies
   end
 
@@ -1844,7 +1844,7 @@ defmodule Featurevisor do
       result =
         Enum.reduce(snap.evaluation_modules, public, fn current_module, current ->
           if current_module.before_evaluation,
-            do: current_module.before_evaluation.(current),
+            do: Module.before_evaluation(current_module, current),
             else: current
         end)
 
@@ -1990,32 +1990,29 @@ defmodule Featurevisor do
       else: dependencies
   end
 
-  defp match_in_evaluation(instance, conditions, evaluated, readers, type, key, module) do
+  defp match_in_evaluation(instance, conditions, evaluated, readers, type, key) do
     Featurevisor.PackageConditions.match(conditions, evaluated, readers, type, key)
   rescue
     error ->
-      package_evaluation_failed(instance, module, type, key, "matchConditions failed", error)
+      package_evaluation_failed(instance, type, key, "matchConditions failed", error)
       false
   catch
     kind, reason ->
       error = Exception.normalize(kind, reason, __STACKTRACE__)
-      package_evaluation_failed(instance, module, type, key, "matchConditions failed", error)
+      package_evaluation_failed(instance, type, key, "matchConditions failed", error)
       false
   end
 
-  defp package_evaluation_failed(instance, module, type, key, message, error) do
-    report(
-      instance,
-      %{
-        level: :error,
-        code: "evaluation_error",
-        message: message,
-        originalError: error,
-        details: Map.reject(%{type: type, key: key}, fn {_name, value} -> is_nil(value) end),
-        module: module.name
-      },
-      module.id
-    )
+  # Reported by the instance, as evaluate's failures are, so every diagnostic subscriber
+  # gets it, the subscription of the module that read included.
+  defp package_evaluation_failed(instance, type, key, message, error) do
+    report(instance, %{
+      level: :error,
+      code: "evaluation_error",
+      message: message,
+      originalError: error,
+      details: Map.reject(%{type: type, key: key}, fn {_name, value} -> is_nil(value) end)
+    })
   end
 
   defp section(snap, name) do
@@ -2071,31 +2068,28 @@ defmodule Featurevisor do
       end)
     end)
   rescue
-    error -> package_conditions_failed(instance, module, type_of(options, module), options, error)
+    error -> package_conditions_failed(instance, type_of(options, module), options, error)
   catch
     kind, reason ->
       error = Exception.normalize(kind, reason, __STACKTRACE__)
-      package_conditions_failed(instance, module, type_of(options, module), options, error)
+      package_conditions_failed(instance, type_of(options, module), options, error)
   end
 
   defp type_of(options, module),
     do: to_string(normalize_options(options || %{})[:type] || module.name || "package")
 
-  defp package_conditions_failed(instance, module, type, options, error) do
+  # Reported by the instance, so every diagnostic subscriber gets it, the subscription of
+  # the module that asked included.
+  defp package_conditions_failed(instance, type, options, error) do
     key = normalize_options(options || %{})[:key]
 
-    report(
-      instance,
-      %{
-        level: :error,
-        code: "evaluation_error",
-        message: "matchConditions failed",
-        module: module.name,
-        originalError: error,
-        details: if(key, do: %{type: type, key: key}, else: %{type: type})
-      },
-      module.id
-    )
+    report(instance, %{
+      level: :error,
+      code: "evaluation_error",
+      message: "matchConditions failed",
+      originalError: error,
+      details: if(key, do: %{type: type, key: key}, else: %{type: type})
+    })
 
     false
   end
