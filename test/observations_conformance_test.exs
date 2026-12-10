@@ -84,8 +84,25 @@ defmodule Featurevisor.ObservationsConformanceTest do
     {collect(ref, :observed), collect(ref, :after), collect(ref, :diagnostic)}
   end
 
+  # What a module of the fixture may describe, by hook. Anything else fails the case, since
+  # a module the runner would build without it is not the module the case means.
+  @known %{
+    "beforeEvaluation" => ["context", "throwFor"],
+    "afterEvaluation" => ["type", "set"],
+    "observeEvaluation" => ["throws"]
+  }
+
+  defp known!(spec) do
+    for {hook, fields} <- spec do
+      allowed = Map.get(@known, hook) || flunk("the runner cannot build a module with #{hook}")
+      unknown = Map.keys(fields) -- allowed
+      if unknown != [], do: flunk("the runner cannot build #{hook} with #{inspect(unknown)}")
+    end
+  end
+
   # A module that behaves as the fixture describes it.
   defp module_of(spec, index) do
+    known!(spec)
     module = %Featurevisor.Module{name: "case-module-#{index}"}
 
     module =
@@ -134,8 +151,11 @@ defmodule Featurevisor.ObservationsConformanceTest do
       %{"throws" => true} ->
         %{module | observe_evaluation: fn _evaluation, _options -> raise "observer failed" end}
 
-      _ ->
+      nil ->
         module
+
+      other ->
+        flunk("the runner cannot build observeEvaluation #{inspect(other)}")
     end
   end
 

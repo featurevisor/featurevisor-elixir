@@ -873,4 +873,99 @@ defmodule Featurevisor.EvaluationContractTest do
       end
     end
   end
+
+  describe "nested package evaluations" do
+    # Keys of the test process's dictionary an evaluation could leave behind.
+    defp own_keys do
+      Process.get_keys()
+      |> Enum.reject(fn key ->
+        (is_atom(key) and String.starts_with?(Atom.to_string(key), "$")) or
+          key in [:rand_seed, :elixir_checker_info] or match?({ExUnit, _}, key)
+      end)
+    end
+
+    test "keep their failures apart and leave no key in the process dictionary" do
+      parent = self()
+
+      nested = %Module{
+        name: "nested",
+        observe_evaluation: fn evaluation, _options ->
+          # An observer that evaluates a package of its own, once.
+          if evaluation.type == "outer" and not Process.get(:nested) do
+            Process.put(:nested, true)
+
+            Process.get(:api).evaluate.(%{type: "inner", key: "from-observer"}, fn scope ->
+              PackageEvaluationScope.match_conditions(scope, [%{"feature" => "loop"}])
+              %{reason: "answered"}
+            end)
+
+            Process.delete(:nested)
+          end
+        end
+      }
+
+      {_f, api} = setup_instance([nested])
+      before = own_keys()
+      Process.put(:api, api)
+
+      outer =
+        api.evaluate.(%{type: "outer", key: "a"}, fn scope ->
+          try do
+            PackageEvaluationScope.match_conditions(scope, [%{"feature" => "loop"}])
+          rescue
+            _ -> nil
+          end
+
+          # The outer failure does not reach an inner evaluation.
+          inner =
+            api.evaluate.(%{type: "inner", key: "b"}, fn inner_scope ->
+              %{
+                reason: "answered",
+                details:
+                  PackageEvaluationScope.match_conditions(inner_scope, [%{"feature" => "paid"}])
+              }
+            end)
+
+          send(parent, {:inner, inner.reason, inner.details})
+
+          # An inner failure does not clear the outer's.
+          failed =
+            api.evaluate.(%{type: "inner", key: "c"}, fn inner_scope ->
+              PackageEvaluationScope.match_conditions(inner_scope, [%{"feature" => "loop"}])
+              %{reason: "answered"}
+            end)
+
+          send(parent, {:failed, failed.reason})
+
+          later =
+            try do
+              PackageEvaluationScope.match_conditions(scope, "*")
+            rescue
+              error -> error.__struct__
+            end
+
+          send(parent, {:later, later})
+          %{reason: "answered"}
+        end)
+
+      assert outer.reason == :error
+      assert_received {:inner, "answered", true}
+      assert_received {:failed, :error}
+      assert_received {:later, Featurevisor.RequirementCycleError}
+
+      for failure <- [:throw, :exit, :raise] do
+        api.evaluate.(%{type: "test", key: "first"}, fn _ ->
+          case failure do
+            :throw -> throw(:x)
+            :exit -> exit(:x)
+            :raise -> raise "x"
+          end
+        end)
+      end
+
+      Process.delete(:api)
+      assert own_keys() -- before == []
+      assert before -- own_keys() == []
+    end
+  end
 end
