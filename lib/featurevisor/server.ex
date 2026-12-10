@@ -20,6 +20,7 @@ defmodule Featurevisor.Server do
     sticky_variables: nil,
     generation: 0,
     log_level: :fatal,
+    reports_debug: false,
     on_diagnostic: nil,
     modules: [],
     evaluation_modules: [],
@@ -63,6 +64,7 @@ defmodule Featurevisor.Server do
     regex_cache = DatafileStore.create(store, @empty_datafile)
 
     snapshot = %{
+      reports_debug: false,
       datafile: @empty_datafile,
       context: Map.get(options, :context, %{}),
       sticky_features: Map.get(options, :sticky_features),
@@ -81,6 +83,7 @@ defmodule Featurevisor.Server do
       closed: false
     }
 
+    snapshot = reports_debug(snapshot)
     publish(table, snapshot)
 
     {:ok,
@@ -133,7 +136,7 @@ defmodule Featurevisor.Server do
       Map.has_key?(snapshot, :normalization_update) or
         snapshot.datafile !== state.snapshot.datafile
 
-    snapshot = %{snapshot | generation: state.snapshot.generation + 1}
+    snapshot = reports_debug(%{snapshot | generation: state.snapshot.generation + 1})
 
     snapshot =
       if snapshot.sticky_features !== state.snapshot.sticky_features or
@@ -254,6 +257,16 @@ defmodule Featurevisor.Server do
     end
 
     :ok
+  end
+
+  # Whether anything receives a :debug diagnostic, the instance's handler or a module's, so
+  # an evaluation builds the diagnostic of how it went only then.
+  defp reports_debug(snapshot) do
+    receives =
+      Featurevisor.Diagnostic.allowed?(snapshot.log_level, :debug) or
+        Enum.any?(snapshot.subscriptions, &Featurevisor.Diagnostic.allowed?(&1.log_level, :debug))
+
+    %{snapshot | reports_debug: receives}
   end
 
   @doc false

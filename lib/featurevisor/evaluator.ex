@@ -13,6 +13,7 @@ defmodule Featurevisor.Evaluator do
 
   @private_options [
     :session,
+    :reports_debug,
     :prerequisite,
     :state_signature,
     :state_source,
@@ -351,7 +352,7 @@ defmodule Featurevisor.Evaluator do
           base
       end
 
-    report_evaluation(options.report, evaluation, "feature is disabled")
+    debug(options, evaluation, "feature is disabled")
     evaluation
   end
 
@@ -392,7 +393,7 @@ defmodule Featurevisor.Evaluator do
         values
       )
 
-    report_evaluation(options.report, evaluation, "using sticky value")
+    debug(options, evaluation, "using sticky value")
     {:return, evaluation}
   end
 
@@ -557,7 +558,7 @@ defmodule Featurevisor.Evaluator do
           end
 
         if evaluation do
-          report_evaluation(options.report, evaluation, "forced value found")
+          debug(options, evaluation, "forced value found")
           {:return, evaluation}
         else
           :continue
@@ -588,7 +589,7 @@ defmodule Featurevisor.Evaluator do
         enabled: false
       }
 
-      report_evaluation(options.report, evaluation, "root conditions did not match")
+      debug(options, evaluation, "root conditions did not match")
       {:return, evaluation}
     else
       :continue
@@ -669,7 +670,7 @@ defmodule Featurevisor.Evaluator do
           variable_traffic(options, feature, schema, key, value, traffic, allocation)
       end
 
-    report_evaluation(options.report, result, diagnostic_message(result))
+    debug(options, result, diagnostic_message(result))
     result
   end
 
@@ -843,6 +844,13 @@ defmodule Featurevisor.Evaluator do
   defp variable_value_present?(_), do: false
 
   defp diagnostic_message(%Evaluation{reason: reason}), do: Atom.to_string(reason)
+
+  # A :debug diagnostic of how the evaluation went, built only when something receives that
+  # level, since its details carry the whole evaluation in its wire form.
+  defp debug(%{reports_debug: false}, _evaluation, _message), do: :ok
+
+  defp debug(options, evaluation, message),
+    do: report_evaluation(options.report, evaluation, message)
 
   defp report_evaluation(report, evaluation, message, level \\ :debug, code \\ nil) do
     report.(%{

@@ -385,6 +385,27 @@ defmodule Featurevisor.EvaluationContractTest do
       assert Evaluation.to_map(Featurevisor.evaluate_flag(f, "paid"))["key"] == "paid"
     end
 
+    test "builds the debug diagnostic of an evaluation for whatever receives that level, and only then" do
+      {f, api} = setup_instance()
+      parent = self()
+
+      # Nothing receives :debug: the instance reports at :error and no module listens.
+      assert Featurevisor.enabled?(f, "paid")
+      assert Featurevisor.get_global_variable(f, "theme") == "light"
+      assert diagnostics("rule") == []
+
+      stop = api.on_diagnostic.(&send(parent, {:module, &1.code}), %{log_level: :debug})
+      assert Featurevisor.enabled?(f, "paid")
+      assert Featurevisor.get_global_variable(f, "theme") == "light"
+      assert_received {:module, "rule"}
+      assert_received {:module, "variable_default"}
+
+      stop.()
+      Featurevisor.set_log_level(f, :debug)
+      assert Featurevisor.enabled?(f, "paid")
+      assert [_] = diagnostics("rule")
+    end
+
     test "names the entry in every diagnostic's evaluation, a value getter's deprecated_variable included" do
       {f, _api} = setup_instance([], log_level: :debug)
 

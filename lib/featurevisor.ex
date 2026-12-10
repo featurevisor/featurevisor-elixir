@@ -577,12 +577,14 @@ defmodule Featurevisor do
               })
             end
 
-            report(instance, %{
-              level: :debug,
-              code: Atom.to_string(evaluation.reason),
-              message: "Global variable evaluated",
-              details: Featurevisor.Evaluation.to_map(evaluation)
-            })
+            if snap.reports_debug do
+              report(instance, %{
+                level: :debug,
+                code: Atom.to_string(evaluation.reason),
+                message: "Global variable evaluated",
+                details: Featurevisor.Evaluation.to_map(evaluation)
+              })
+            end
 
             # Diagnostics above may reach handlers, so observing reads the membership again.
             if observe,
@@ -983,6 +985,7 @@ defmodule Featurevisor do
           ),
         regex_cache: snap.regex_cache,
         report: reporter(instance),
+        reports_debug: snap.reports_debug,
         modules: snap.evaluation_modules,
         sticky_features:
           if(snap.evaluation_modules == [],
