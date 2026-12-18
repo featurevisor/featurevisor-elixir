@@ -129,3 +129,29 @@ jobs:
           fi
         env:
           HEX_API_KEY: ${{ secrets.HEX_API_KEY }}
+      - name: Check every package is on Hex.pm
+        # mix hex.publish can exit 0 when Hex.pm refuses a package: featurevisor_schemas 2.1.0
+        # and 2.2.0 never arrived while their step passed. So look for each release, and fail
+        # with the packages that are missing.
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          missing=""
+          for package in featurevisor featurevisor_openfeature featurevisor_schemas; do
+            found=false
+            for attempt in {1..18}; do
+              if curl --fail --silent "https://hex.pm/api/packages/$package/releases/$version" >/dev/null; then
+                found=true
+                break
+              fi
+              sleep 10
+            done
+            if [ "$found" = false ]; then
+              missing="$missing $package"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Hex.pm has no $version of ${missing# }. Check that HEX_API_KEY may publish each of them, then rerun this job, which skips what Hex.pm already has, or publish them by hand."
+            exit 1
+          fi
+          echo "Hex.pm has $version of featurevisor, featurevisor_openfeature and featurevisor_schemas."
