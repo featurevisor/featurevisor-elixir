@@ -31,6 +31,15 @@ API changes of the schemas package, new in this release:
 - `Handle.searchable?/1` is `Handle.can_search?/1`, with no alias, and `FieldConstraints.step` is typed as a number like `min` and `max`.
 - A schema key the datafile does not have leaves nothing behind per key beyond the bounded record of diagnostics already told.
 
+Round 2 of the schemas tutorial loop, new in this release:
+
+- Form data reads by the value. Each row and each open value is found under the mutations its own value brings, rows posted under far indexes or out of order by their places, and a field several variants share by the variant the value chooses, so `0042` stays text for a bank and is 42 for a card. Only a box reads a missing answer as `false`, an optional object nothing was posted for is absent, a key of an object that allows any value is read as text, and readings that go round end at the first one seen again.
+- A key a path would read otherwise is written quoted in brackets, `labels["member.joined"]`, wherever a path is written, and `field` takes a whole number as a row's index.
+- `readOnly` on an object reaches its fields, an open object's value issue carries its key in `params`, `additionalProperties: true` has fields of any value, and a missing discriminator names only a mutation that changes which variants there are.
+- A limit looked up by a field with no value waits without an issue or a diagnostic, and `progress` counts a choice a lookup took away as missing.
+- `version` follows a datafile that keeps its revision, a saved optional object that holds nothing starts as nothing saved, and checks and lookups run only for a field the rules have now. A check reading its own field across rows lists the other rows as dependents, and its params must be JSON values.
+- Schema specs fail each case of a refused spec with the refusals of its own, or the spec's, and reach fields by walking keys and indexes. A construct's keys in the SDK's words are listed in order of code points.
+
 Round 1 of the schemas tutorial loop, new in this release:
 
 - A module's API has `find_unsupported_condition/2`, the first construct in conditions the SDK does not know, in words, or `nil`. It is an addition, and nothing else in the SDK changes. A schema node whose mutations' or issues' conditions hold such a construct fails the value with `refineError` and `schema_keyword_unsupported` with `keyword: "conditions"` and the `construct`, where such conditions did not match.
