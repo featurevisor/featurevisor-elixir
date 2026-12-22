@@ -51,6 +51,7 @@ Also new in the schemas package:
 - An `enum` issue of a list of consts names the mutation that changed one of its branches.
 - A check answers `true`, `false` or `{:invalid, params}`, whose params join its issue's and fill its message, never over `refine` or `title`. Checks that reach one place run in order, lookups first, and stop at the first that fails. A check's issue on a field only a mutation adds has that field's title.
 - `reads` and `dependents` include what checks and option sources name in their `reads`, each such read listing the check's field among its dependents.
+- `dependents` of a path also lists what reads around it and what reads inside it, bar the fields at or inside the path. A field's handle runs a check that reads only inside the field. The fields of an object its parent always requires no longer list each other.
 - `version` is the schema's hash and a digest of what its rules read outside the value in the handle's context, not the context itself, so a context change nothing reads keeps it.
 - `get/3`, and a call's options, refuse an option they do not take with an `ArgumentError` that names the shape, since ignoring a misplaced context could turn a server's rules off.
 - A spec that lint refuses, which the execution protocol lists with `_test.refusal`, fails every one of its cases with one error for each refusal, in the form `source, path: message`, without building anything for it, and the other specs run as usual.
