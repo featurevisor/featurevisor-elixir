@@ -9,8 +9,8 @@ Schemas are experimental, so their API may change in a minor release, as in Java
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.3"},
-    {:featurevisor_schemas, "~> 2.3"}
+    {:featurevisor, "~> 2.4"},
+    {:featurevisor_schemas, "~> 2.4"}
   ]
 end
 ```

@@ -77,7 +77,7 @@ Add `featurevisor` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.3"}
+    {:featurevisor, "~> 2.4"}
   ]
 end
 ```
@@ -671,8 +671,8 @@ The schemas package is a separate Hex package, released with the same version as
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.3"},
-    {:featurevisor_schemas, "~> 2.3"}
+    {:featurevisor, "~> 2.4"},
+    {:featurevisor_schemas, "~> 2.4"}
   ]
 end
 ```
@@ -1293,8 +1293,8 @@ The OpenFeature provider is published as a separate Hex package. Applications th
 ```elixir
 def deps do
   [
-    {:featurevisor, "~> 2.3"},
-    {:featurevisor_openfeature, "~> 2.3"},
+    {:featurevisor, "~> 2.4"},
+    {:featurevisor_openfeature, "~> 2.4"},
     {:open_feature, "~> 0.1.3"}
   ]
 end
