@@ -1432,7 +1432,10 @@ defmodule Featurevisor.CLI.TestRunner do
 
   defp schema_assertion(schema, assertion, datafile) do
     {errors, found} = schema_errors(schema, assertion, datafile)
-    errors ++ constraint_errors(assertion["expectedConstraints"], found)
+
+    errors ++
+      constraint_errors(assertion["expectedConstraints"], found.constraints) ++
+      excluded_errors(assertion, found.excluded)
   end
 
   # Why an assertion's datafile lacks the schema it tests, for each way it can.
@@ -1465,7 +1468,7 @@ defmodule Featurevisor.CLI.TestRunner do
              schema,
              nil
            )
-         ], []}
+         ], %{constraints: [], excluded: []}}
 
       not Code.ensure_loaded?(FeaturevisorSchemas) ->
         {[
@@ -1474,7 +1477,7 @@ defmodule Featurevisor.CLI.TestRunner do
              "featurevisor_schemas",
              nil
            )
-         ], []}
+         ], %{constraints: [], excluded: []}}
 
       true ->
         {issues, found} = validate_schema(schema, assertion, datafile)
@@ -1503,7 +1506,7 @@ defmodule Featurevisor.CLI.TestRunner do
   end
 
   # The order a spec's expected constraints are compared in, whatever order it lists them in.
-  @constraint_members ~w(required minLength maxLength min max step multiple)
+  @constraint_members ~w(required minLength maxLength min max step multiple minItems maxItems)
 
   # The constraints that differ from what an assertion expects at its fields, as one error.
   defp constraint_errors(expected, found) when is_list(expected) do
@@ -1577,7 +1580,12 @@ defmodule Featurevisor.CLI.TestRunner do
 
   # The issues a value has, as a test result shows them, without the schema key every issue repeats.
   # FeaturevisorSchemas is optional, so dialyzer cannot see it.
-  @dialyzer {:nowarn_function, validate_schema: 3, constraints_found: 3, constraints_at: 2}
+  @dialyzer {:nowarn_function,
+             validate_schema: 3,
+             constraints_found: 3,
+             constraints_at: 2,
+             excluded_found: 3,
+             excluded_in: 4}
   defp validate_schema(schema, assertion, datafile) do
     f =
       Featurevisor.create_featurevisor(%{
@@ -1597,7 +1605,11 @@ defmodule Featurevisor.CLI.TestRunner do
           {:error, issues} -> Enum.map(issues, &describe_issue/1)
         end
 
-      {issues, constraints_found(schemas, schema, assertion)}
+      {issues,
+       %{
+         constraints: constraints_found(schemas, schema, assertion),
+         excluded: excluded_found(schemas, schema, assertion)
+       }}
     after
       Featurevisor.close(f)
     end
@@ -1615,6 +1627,84 @@ defmodule Featurevisor.CLI.TestRunner do
   end
 
   defp constraints_found(_schemas, _schema, _assertion), do: []
+
+  # The fields a view of the value leaves out, as `expectedExcluded` lists them: every field of each
+  # object the value holds, the root included, and each key it holds besides, such as one of
+  # another variant, and each row of each list it holds. An excluded field is listed, and
+  # nothing inside it. A field the value lacks is listed when excluded, but an object or a list
+  # it lacks is not walked.
+  defp excluded_found(schemas, schema, %{"expectedExcluded" => _, "value" => value}) do
+    view =
+      schemas
+      |> FeaturevisorSchemas.get(schema)
+      |> FeaturevisorSchemas.Handle.with_input(value)
+
+    view |> excluded_in(value, [], []) |> Enum.reverse()
+  end
+
+  defp excluded_found(_schemas, _schema, _assertion), do: []
+
+  defp excluded_in(handle, value, path, found) do
+    alias FeaturevisorSchemas.Handle
+
+    cond do
+      is_map(value) or path == [] ->
+        names = handle |> Handle.fields() |> Enum.map(&Handle.name/1)
+        own = if is_map(value), do: value |> Map.keys() |> Enum.reject(&(&1 in names)), else: []
+
+        Enum.reduce(names ++ own, found, fn key, found ->
+          child = Handle.child(handle, key)
+          inside = if is_map(value), do: Map.get(value, key)
+
+          cond do
+            Handle.excluded?(child) -> [path ++ [key] | found]
+            is_map(inside) or is_list(inside) -> excluded_in(child, inside, path ++ [key], found)
+            true -> found
+          end
+        end)
+
+      is_list(value) and Handle.render_as(handle) == "list" ->
+        value
+        |> Enum.with_index()
+        |> Enum.reduce(found, fn
+          {row, index}, found when is_map(row) or is_list(row) ->
+            excluded_in(
+              Handle.field(handle, Integer.to_string(index)),
+              row,
+              path ++ [index],
+              found
+            )
+
+          _row, found ->
+            found
+        end)
+
+      true ->
+        found
+    end
+  end
+
+  # Every field listed, and no other, in any order.
+  defp excluded_errors(%{"expectedExcluded" => expected} = _assertion, found) do
+    wanted = if is_list(expected), do: Enum.map(expected, &Jason.encode!/1), else: []
+    got = Enum.map(found, &Jason.encode!/1)
+
+    lines =
+      Enum.map(wanted -- got, &("       missing: " <> &1)) ++
+        Enum.map(got -- wanted, &("       unexpected: " <> &1))
+
+    if lines == [],
+      do: [],
+      else: [
+        schema_error(
+          "The excluded fields differ from expectedExcluded:\n" <> Enum.join(lines, "\n"),
+          expected,
+          found
+        )
+      ]
+  end
+
+  defp excluded_errors(_assertion, _found), do: []
 
   # A field's constraints as a form reads them from a view: the object holding it lists them
   # by key, so a row's field reads its row's, and the value itself has its own.
@@ -1659,7 +1749,9 @@ defmodule Featurevisor.CLI.TestRunner do
       "min" => constraints.min,
       "max" => constraints.max,
       "step" => constraints.step,
-      "multiple" => constraints.multiple || nil
+      "multiple" => constraints.multiple || nil,
+      "minItems" => constraints.min_items,
+      "maxItems" => constraints.max_items
     }
     |> Map.reject(fn {_name, value} -> is_nil(value) end)
   end
