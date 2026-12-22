@@ -13,6 +13,14 @@ Changes for anyone upgrading, in the SDK and in the schemas package. Update both
 - `Featurevisor.portable_timestamp/1` answers `nil` for a time on a day that does not exist, such as February 30, where it raised.
 - `Handle.subscribe/2` also calls back when the context or the sticky values change what the schema's rules say, where it called back for a new datafile alone.
 - `uniqueItems` finds a repeat in one pass over the list, where it compared every pair.
+- A reference that comes back to a schema already being followed, at the same place in the value, fails closed at once with `refineError` and `schema_reference_depth`, where branches that each led back multiplied to as many steps as a value was deep. The diagnostic's message says so.
+- A listed `const` or `enum` value is checked against every `format`, not only `date-time`.
+- Text that is not UTF-8 never raises: an invalid byte counts as one character and matches no pattern. A pattern that backtracks is cut short after a fixed amount of work and matches nothing.
+- `Handle.from_form_data/2` reads a fraction for an `integer` field as the number, takes the raw body as text, ignores a name of more than 256 steps, and raises an `ArgumentError` that says what it takes for a map, which has lost the order of its names.
+- A `Decimal` validates as a number, and where two keys become the same text, such as `:name` and `"name"`, the text key wins. Any other struct is still a map of its fields.
+- What a validation remembers having reported, such as each schema key not found, holds at most 1,024 entries before it starts again.
+- A schema without a `hash` has what its rules say of it worked out once per datafile revision, where it was worked out on every validation.
+- Schema specs list differing constraints in a fixed order, and tell a target of schema "2" and a datafile without a target from one that does not deliver the schema.
 
 New:
 

@@ -704,6 +704,13 @@ end
 
 A value can be maps with string or atom keys, lists, primitives and structs. Lengths count code points, as the other SDKs do, where `String.length/1` counts graphemes.
 
+Values are read as JSON has them:
+
+- Keys become text. Where two keys become the same text, such as `:name` and `"name"`, the text key wins, so which one is kept never depends on the order of the map.
+- A `Decimal` is a number, a whole one where it is whole. NaN and infinity are text. A `DateTime`, `Date`, `NaiveDateTime` and `Time` are their ISO 8601 text, and any other struct is a map of its fields, so a request struct validates as an object.
+- Text that is not UTF-8 is a value like any other. Each invalid byte counts as one character, it matches no pattern and no format, and a key made of such bytes is one the schema does not have.
+- A pattern that backtracks is cut short after a fixed amount of work and matches nothing, so a value a request chose cannot hold a process for minutes.
+
 A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `:warn`, once per key until the next datafile.
 
 `required` applies with or without `properties`, so an object with only `additionalProperties` and `required: ["en-GB"]` must have an `en-GB` key.
@@ -1007,7 +1014,7 @@ city =
 
 ### Read form data
 
-A form posted to a server arrives as text. Validation never coerces, so read the names and texts by the schema's types first. `Handle.from_form_data/2` takes a list of `{name, text}` tuples in the order a browser posted them, which `URI.query_decoder/1` gives for a body:
+A form posted to a server arrives as text. Validation never coerces, so read the names and texts by the schema's types first. `Handle.from_form_data/2` takes a list of `{name, text}` tuples in the order a browser posted them, which `URI.query_decoder/1` gives for a body, or the raw body itself as text, which it reads that way. A map or anything else raises an `ArgumentError` that says what it takes:
 
 ```elixir
 data = body |> URI.query_decoder() |> Enum.to_list()
