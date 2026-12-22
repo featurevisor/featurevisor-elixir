@@ -6,6 +6,13 @@ defmodule Featurevisor.NativeTimestampTest do
     %{cache: :ets.new(:native_dates, [:set, :public])}
   end
 
+  test "a timestamp that is no day of the calendar has no milliseconds" do
+    assert Featurevisor.portable_timestamp("2026-01-31T09:00:00Z") == 1_769_850_000_000
+    assert Featurevisor.portable_timestamp("2026-02-30T09:00:00Z") == nil
+    assert Featurevisor.portable_timestamp("2026-01-31") == nil
+    assert Featurevisor.portable_timestamp(5) == nil
+  end
+
   test "native values truncate rather than round around the epoch", %{cache: cache} do
     for stamp <- ["2026-01-01T00:00:00Z", "1969-12-31T23:59:59.999Z"] do
       {:ok, boundary, 0} = DateTime.from_iso8601(stamp)

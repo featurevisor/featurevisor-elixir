@@ -15,6 +15,7 @@ defmodule Featurevisor.Module do
 
   @type api :: %{
           get_revision: (-> String.t()),
+          get_generation: (-> non_neg_integer()),
           on_diagnostic: (function(), keyword() -> function()),
           report_diagnostic: (Diagnostic.t() | map() -> :ok),
           get_entry: (String.t(), String.t() -> term() | nil),

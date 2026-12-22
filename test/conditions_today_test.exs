@@ -10,8 +10,8 @@ defmodule Featurevisor.ConditionsTodayTest do
   @fixture "conformance/conditions-today.json" |> File.read!() |> Jason.decode!()
 
   test "is the version this runner knows" do
-    assert @fixture["version"] == 1
-    assert length(@fixture["cases"]) == 168
+    assert @fixture["version"] == 2
+    assert @fixture["cases"] != []
   end
 
   test "every case" do

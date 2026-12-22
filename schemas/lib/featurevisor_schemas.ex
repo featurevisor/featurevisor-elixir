@@ -7,7 +7,7 @@ defmodule FeaturevisorSchemas do
 
       case FeaturevisorSchemas.validate(schemas, "signUp", params) do
         {:ok, params} -> create_account(params)
-        {:error, issues} -> render_errors(FeaturevisorSchemas.flatten(issues))
+        {:error, issues} -> render_errors(FeaturevisorSchemas.flatten_issues(issues))
       end
 
   It holds no copy of the schemas: every call reads the current datafile, so a
@@ -40,7 +40,7 @@ defmodule FeaturevisorSchemas do
   @spec create(Featurevisor.t(), keyword() | map()) :: t()
   def create(featurevisor, options \\ []) do
     options = Map.new(options)
-    {:ok, owner} = Owner.start()
+    {:ok, owner} = Owner.start(featurevisor.pid)
     ref = make_ref()
 
     # Only one module on an instance can hold the package's name, so later instances register unnamed.
@@ -102,7 +102,26 @@ defmodule FeaturevisorSchemas do
   """
   @spec get(t(), String.t(), keyword()) :: Handle.t()
   def get(%__MODULE__{} = schemas, key, options \\ []),
-    do: Handle.new(schemas, key, Map.new(options))
+    do: Handle.new(schemas, key, handle_options(options))
+
+  @handle_options [:messages, :refine, :option_sources]
+
+  # A handle's options are messages, refinements and option sources, and nothing else, so a
+  # misspelt one, or a context passed here, is told rather than ignored.
+  defp handle_options(options) do
+    options = Map.new(options)
+
+    case Map.keys(options) -- @handle_options do
+      [] ->
+        options
+
+      unknown ->
+        raise ArgumentError,
+              "A handle takes the options #{inspect(@handle_options)}, and not " <>
+                "#{inspect(unknown)}. A context is given to validate, with_input or " <>
+                "starting_values as context: context."
+    end
+  end
 
   @doc """
   Validates a value: `{:ok, value}` when it passes, or `{:error, issues}`.
@@ -113,7 +132,7 @@ defmodule FeaturevisorSchemas do
   def validate(schemas, key, value, options \\ []),
     do: schemas |> get(key) |> Handle.validate(value, options)
 
-  @doc "The value when it passes, or raises `FeaturevisorSchemas.ValidationError` with the issues."
+  @doc "The value when it passes, or raises `FeaturevisorSchemas.Error` with the issues."
   @spec validate!(t(), String.t(), term(), keyword()) :: term()
   def validate!(schemas, key, value, options \\ []),
     do: schemas |> get(key) |> Handle.validate!(value, options)
@@ -136,31 +155,77 @@ defmodule FeaturevisorSchemas do
   def close(%__MODULE__{store: store}) do
     store.remove.()
     Owner.stop(store.owner)
+    Handle.forget_instance(store.table)
     :ok
   end
 
   @doc """
-  Issues' messages grouped by field, in the shape of Zod's flattenError:
-  `%{form_errors: [...], field_errors: %{"items.0.name" => [...]}}`.
+  Issues' messages grouped by field, in the shape of Zod's flattenError, as a
+  `FeaturevisorSchemas.FlattenedIssues` (`%{form_errors: [...], field_errors: %{"items.0.name" => [...]}}`)
+  that Jason writes as `formErrors` and `fieldErrors`. It takes any map with a
+  `path` and a `message`, so a finding your server makes, such as `FeaturevisorSchemas.Issue.new/3`,
+  goes beside its field like the rest.
   """
-  @spec flatten([Issue.t()]) :: %{
-          form_errors: [String.t()],
-          field_errors: %{String.t() => [String.t()]}
-        }
-  def flatten(issues) do
-    Enum.reduce(issues, %{form_errors: [], field_errors: %{}}, fn
-      %Issue{path: []} = issue, flattened ->
-        %{flattened | form_errors: flattened.form_errors ++ [issue.message]}
+  @spec flatten_issues([
+          %{required(:path) => [String.t() | integer()], required(:message) => String.t()}
+        ]) :: FeaturevisorSchemas.FlattenedIssues.t()
+  def flatten_issues(issues) do
+    {form, fields} =
+      Enum.reduce(issues, {[], %{}}, fn
+        %{path: [], message: message}, {form, fields} ->
+          {[message | form], fields}
 
-      issue, flattened ->
-        field = Issue.field(issue)
+        %{path: path, message: message}, {form, fields} ->
+          field = FeaturevisorSchemas.Paths.format_path(path)
+          {form, Map.update(fields, field, [message], &[message | &1])}
+      end)
 
-        %{
-          flattened
-          | field_errors:
-              Map.update(flattened.field_errors, field, [issue.message], &(&1 ++ [issue.message]))
-        }
-    end)
+    %FeaturevisorSchemas.FlattenedIssues{
+      form_errors: Enum.reverse(form),
+      field_errors: Map.new(fields, fn {field, messages} -> {field, Enum.reverse(messages)} end)
+    }
+  end
+
+  @doc """
+  Issues in the order a person reads the form, for an error summary or for focusing the first
+  field with an issue: issues about the whole value first, then by the handle's fields in
+  their order, depth first, rows by index, with a key the schema does not describe after those
+  it does. Give it the handle `FeaturevisorSchemas.Handle.with_input/3` makes for the value,
+  when mutations or a choice bring some of the fields. Issues at one place keep the order they
+  came in. Validation itself promises no order, since each platform walks a value in its own.
+  It takes any map with a `path`, as `flatten_issues/1` does.
+  """
+  @spec order_issues(
+          [%{required(:path) => [String.t() | integer()], optional(atom()) => term()}],
+          Handle.t()
+        ) :: [map()]
+  def order_issues(issues, %Handle{} = handle) do
+    issues
+    |> Enum.with_index()
+    |> Enum.map(fn {issue, index} -> {rank(issue.path, handle), index, issue} end)
+    |> Enum.sort_by(fn {rank, index, _issue} -> {rank, index} end)
+    |> Enum.map(&elem(&1, 2))
+  end
+
+  # Where an issue sits among the fields: a position at each step of its path, with a key the
+  # schema does not describe past every one it does, and nothing below it ordered. A place
+  # comes before the places inside it, which a list compares as a prefix.
+  defp rank(path, handle) do
+    {rank, _handle} =
+      Enum.map_reduce(path, handle, fn
+        step, at when is_integer(step) ->
+          {step, at && Handle.field(at, Integer.to_string(step))}
+
+        step, at ->
+          names = if at, do: Enum.map(Handle.fields(at), &Handle.name/1), else: []
+
+          case Enum.find_index(names, &(&1 == step)) do
+            nil -> {:infinity, nil}
+            position -> {position, Enum.at(Handle.fields(at), position)}
+          end
+      end)
+
+    rank
   end
 
   # The featurevisor release published with this package, which it depends on exactly.

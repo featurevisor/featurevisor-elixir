@@ -89,7 +89,13 @@ defmodule Featurevisor.EvaluationSession do
       do:
         raise(Featurevisor.RequirementCycleError, message: "Evaluation dependency depth exceeded")
 
-    requester = dependency_of(session)
+    # The frame above is the one `active` already holds, so it is not read again.
+    requester =
+      case active do
+        [parent | _] -> parent.current
+        _ -> nil
+      end
+
     key = if prerequisite, do: memo_key(identity, requester, options), else: nil
 
     remembered = if key, do: recall(session, key, options[:context]), else: :error
@@ -118,13 +124,15 @@ defmodule Featurevisor.EvaluationSession do
           result = if observe, do: elem(answer, 0), else: answer
           result = if prerequisite, do: normalize_getter(result, options), else: result
 
-          [frame | _] = get(session, :active)
-
           # The context is the term the read began with, so only what a callback could have
           # changed meanwhile, the state and the child, is read again.
-          if frame.memoable && key && key === memo_key(identity, requester, options) do
-            if minimal = minimal(result, options[:dependency_purpose]),
-              do: put_memo(session, key, options[:context], minimal)
+          if key do
+            [frame | _] = get(session, :active)
+
+            if frame.memoable && key === memo_key(identity, requester, options) do
+              if minimal = minimal(result, options[:dependency_purpose]),
+                do: put_memo(session, key, options[:context], minimal)
+            end
           end
 
           if observe, do: {result, answer}, else: result

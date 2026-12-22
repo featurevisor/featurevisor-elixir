@@ -103,6 +103,15 @@ defmodule Featurevisor.Conditions do
     end)
   end
 
+  # What a package's evaluation reads, as a condition's valueFrom does: {:ok, value}, or
+  # :error for no value. A read that fails raises, as a condition does.
+  def read_value(source, options) do
+    case RequirementError.wrap(fn -> read(source, options) end) do
+      :missing -> :error
+      value -> {:ok, value}
+    end
+  end
+
   # What one side of a comparison reads: an attribute from the context, a key a
   # package's reader answers, or a global or feature's variable through the
   # dependency session, with its compiled path. :missing when it reads nothing,
@@ -452,7 +461,8 @@ defmodule Featurevisor.Conditions do
   defp empty_value?(_value, _expected), do: false
 
   defp compare_dates(left, right, direction) do
-    with {:ok, left_date} <- date_time(left), {:ok, right_date} <- date_time(right) do
+    with {:ok, left_date} <- day_or_date_time(left),
+         {:ok, right_date} <- day_or_date_time(right) do
       DateTime.compare(left_date, right_date) == direction
     else
       _ -> false
@@ -461,6 +471,12 @@ defmodule Featurevisor.Conditions do
 
   @doc false
   def portable_date(value), do: date_time(value)
+
+  # before and after read a date alone, such as 2026-12-24, as midnight UTC.
+  defp day_or_date_time(value) when is_binary(value) and byte_size(value) == 10,
+    do: date_time(value <> "T00:00:00Z")
+
+  defp day_or_date_time(value), do: date_time(value)
 
   defp date_time(%DateTime{} = value), do: bounded_date(value)
   defp date_time(value) when is_binary(value), do: iso_date(value)
@@ -477,7 +493,7 @@ defmodule Featurevisor.Conditions do
 
       case DateTime.from_iso8601(normalized) do
         {:ok, date, _offset} -> bounded_date(date)
-        error -> error
+        _ -> :error
       end
     else
       :error

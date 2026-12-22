@@ -178,6 +178,24 @@ defmodule Featurevisor.Server do
     snapshot = Map.delete(snapshot, :normalization_update)
     publish(state.table, snapshot)
 
+    # A count that moves only when the datafile does, which the generation, moving on every
+    # update of context, sticky values and modules, cannot tell, for what a package keeps of it.
+    if datafile_changed,
+      do: :ets.update_counter(state.table, :datafile_generation, 1, {:datafile_generation, 0})
+
+    # Moves only when the schemas do, so what follows from them alone outlives a merge of
+    # anything else. A section a merge leaves alone is the same term, which costs nothing to compare.
+    if datafile_changed and schemas_of(snapshot) !== schemas_of(state.snapshot),
+      do: :ets.update_counter(state.table, :schemas_generation, 1, {:schemas_generation, 0})
+
+    # What an evaluation can answer follows these, which listener and diagnostic registrations,
+    # moving the generation too, do not.
+    if datafile_changed or snapshot.context !== state.snapshot.context or
+         snapshot.sticky_features !== state.snapshot.sticky_features or
+         snapshot.sticky_variables !== state.snapshot.sticky_variables or
+         snapshot.modules !== state.snapshot.modules,
+       do: :ets.update_counter(state.table, :change_count, 1, {:change_count, 0})
+
     # An observer that failed is reported again for the next datafile.
     if datafile_changed, do: forget_observer_failures(state.table, snapshot.regex_cache)
 
@@ -285,6 +303,18 @@ defmodule Featurevisor.Server do
     do: GenServer.call(pid, {:set_datafile, incoming, replace})
 
   def table(pid), do: GenServer.call(pid, :table)
+
+  # How often what an evaluation can answer from has changed.
+  def change_count(table) do
+    case :ets.lookup(table, :change_count) do
+      [{_, count}] -> count
+      [] -> 0
+    end
+  end
+
+  defp schemas_of(%{datafile: datafile}) when is_map(datafile), do: datafile["schemas"]
+  defp schemas_of(_snapshot), do: nil
+
   def close(pid), do: GenServer.call(pid, :close)
 
   def snapshot(table) do

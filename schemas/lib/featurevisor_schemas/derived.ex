@@ -3,18 +3,19 @@ defmodule FeaturevisorSchemas.Derived do
 
   # What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations.
 
-  alias FeaturevisorSchemas.{Constraints, Engine, Option, Values}
+  alias FeaturevisorSchemas.{Engine, FieldConstraints, Option, Paths, Values}
 
   @max_depth 64
 
-  defp non_null_branch(node, store) do
+  # The branch a nullable field's rules come from: a oneOf whose other branches only allow null.
+  def non_null_branch(node, store, value \\ :undefined) do
     case Values.list(node, "oneOf") do
       nil ->
         node
 
       branches ->
         branches
-        |> Enum.map(&Engine.resolve_node(&1, store))
+        |> Enum.map(&Engine.resolve_node(&1, store, value))
         |> Enum.reject(&(is_nil(&1) or (Map.has_key?(&1, "const") and is_nil(&1["const"]))))
         |> case do
           [branch] -> branch
@@ -23,13 +24,23 @@ defmodule FeaturevisorSchemas.Derived do
     end
   end
 
-  defp object_node?(node),
+  # The branch that holds the rules of a nullable node, or nil for a node that is not one.
+  def nullable_of(node, store, value \\ :undefined),
+    do: if(is_list(node["oneOf"]), do: non_null_branch(node, store, value))
+
+  # The node a field's rules are read from: what it references, and a nullable one's other branch.
+  def rules_of(node, store) do
+    resolved = Engine.resolve_node(node, store)
+    resolved && non_null_branch(resolved, store)
+  end
+
+  def object_node?(node),
     do:
       is_map(node) and
         (node["type"] == "object" or
-           (not Map.has_key?(node, "type") and is_map(Values.map(node, "properties"))))
+           (node["type"] in [nil, ""] and is_map(Values.map(node, "properties"))))
 
-  defp takes_null?(node, store, depth \\ 0) do
+  def takes_null?(node, store, depth \\ 0) do
     resolved = Engine.resolve_node(node, store)
 
     cond do
@@ -52,20 +63,22 @@ defmodule FeaturevisorSchemas.Derived do
 
   defp boolean_choice?(nil), do: false
 
-  defp boolean_choice?(values),
-    do: Enum.any?(values, &is_boolean/1) and Enum.all?(values, &(is_boolean(&1) or is_nil(&1)))
+  # Whether choices are a box to tick: booleans, null aside, with one answer, such as `const: true`
+  # for accepting terms. Two answers, true and false, are a yes or no question, which no unticked
+  # box can answer.
+  defp boolean_choice?(values) do
+    Enum.any?(values, &is_boolean/1) and Enum.all?(values, &(is_boolean(&1) or is_nil(&1))) and
+      not (true in values and false in values)
+  end
 
   defp empty_fails?(rules, store) do
-    case rules["type"] do
-      "boolean" ->
-        false
-
-      "array" ->
-        is_number(rules["minItems"]) and rules["minItems"] > 0
-
-      _ ->
-        values = values_of(rules, store)
-        not boolean_choice?(values) or false not in values
+    if rules["type"] == "array" do
+      is_number(rules["minItems"]) and rules["minItems"] > 0
+    else
+      case values_of(rules, store) do
+        nil -> rules["type"] != "boolean"
+        values -> not boolean_choice?(values) or false not in values
+      end
     end
   end
 
@@ -77,31 +90,87 @@ defmodule FeaturevisorSchemas.Derived do
       required and not takes_null?(resolved, store) and
         (is_nil(rules) or empty_fails?(rules, store))
 
-    number = fn key -> Values.number(rules, key) end
-
     case rules && rules["type"] do
       "string" ->
-        %Constraints{
+        %FieldConstraints{
           required: required,
-          min_length: number.("minLength") && trunc(number.("minLength")),
-          max_length: number.("maxLength") && trunc(number.("maxLength"))
+          min_length: Values.number(rules, "minLength"),
+          max_length: Values.number(rules, "maxLength")
         }
 
       type when type in ["integer", "number"] ->
-        %Constraints{
-          required: required,
-          min: number.("minimum"),
-          max: number.("maximum"),
-          step: if(type == "integer", do: 1)
-        }
+        %FieldConstraints{required: required} |> struct(range_of(rules))
 
       type ->
-        %Constraints{required: required, multiple: type == "array"}
+        %FieldConstraints{
+          required: required,
+          multiple: type == "array",
+          min_items: if(type == "array", do: Values.number(rules, "minItems")),
+          max_items: if(type == "array", do: Values.number(rules, "maxItems"))
+        }
     end
   end
 
+  # A number's min, max and step. An integer above an exclusive bound starts at the next one,
+  # and a multiple at the next multiple, since a browser counts steps from min. A decimal has
+  # no next value, so its exclusive bound stays.
+  defp range_of(rules) do
+    number = fn keyword -> Values.number(rules, keyword) end
+    {minimum, maximum} = {number.("minimum"), number.("maximum")}
+
+    {exclusive_minimum, exclusive_maximum} =
+      {number.("exclusiveMinimum"), number.("exclusiveMaximum")}
+
+    multiple_of = number.("multipleOf")
+    integer = rules["type"] == "integer"
+
+    if exclusive_minimum == nil and exclusive_maximum == nil and multiple_of in [nil, 0] and
+         not integer do
+      [min: minimum, max: maximum]
+    else
+      step = if integer, do: if(multiple_of in [nil, 0], do: 1, else: multiple_of)
+
+      [
+        min: limit(minimum, exclusive_minimum, &Float.ceil/1, 1, integer, step),
+        max: limit(maximum, exclusive_maximum, &Float.floor/1, -1, integer, step),
+        step: step
+      ]
+    end
+  end
+
+  defp limit(bound, exclusive, round, towards, integer, step) do
+    limits =
+      Enum.reject(
+        [
+          bound,
+          exclusive &&
+            if(integer and Values.integer?(exclusive), do: exclusive + towards, else: exclusive)
+        ],
+        &is_nil/1
+      )
+
+    cond do
+      limits == [] ->
+        nil
+
+      step == nil ->
+        if towards == 1, do: Enum.max(limits), else: Enum.min(limits)
+
+      true ->
+        whole(
+          round.(if(towards == 1, do: Enum.max(limits), else: Enum.min(limits)) / step) * step
+        )
+    end
+  end
+
+  # A whole number as an integer, as JavaScript writes one.
+  defp whole(number) when is_float(number),
+    do: if(number == Float.round(number), do: trunc(number), else: number)
+
+  defp whole(number), do: number
+
   defp collect(node, store, visit) do
-    resolved = Engine.resolve_node(node, store)
+    resolved = rules_of(node, store)
 
     if object_node?(resolved),
       do: collect_object(resolved, "", 0, store, visit, %{}, []),
@@ -116,13 +185,13 @@ defmodule FeaturevisorSchemas.Derived do
         required = Values.list(current, "required") || []
 
         Enum.reduce(properties, result, fn {key, child}, result ->
-          path = prefix <> key
+          path = Paths.join_key(prefix, key)
           result = visit.(result, path, child, key in required)
-          resolved = Engine.resolve_node(child, store)
+          resolved = rules_of(child, store)
 
           if object_node?(resolved),
             do:
-              collect_object(resolved, path <> ".", depth + 1, store, visit, result, [
+              collect_object(resolved, path, depth + 1, store, visit, result, [
                 current | chain
               ]),
             else: result
@@ -200,17 +269,33 @@ defmodule FeaturevisorSchemas.Derived do
 
   # The keys of an object's fields: those its order annotation lists, then the rest in key order.
   def field_keys(node, store) do
-    case Values.map(Engine.resolve_node(node, store), "properties") do
+    resolved = rules_of(node, store)
+
+    case Values.map(resolved, "properties") do
       nil ->
         []
 
       properties ->
         keys = properties |> Map.keys() |> Enum.sort()
-        order = Values.list(Engine.annotations_of(node, store), "order") || []
+
+        order =
+          Values.list(Engine.annotations_of(node, store), "order") ||
+            Values.list(Values.map(resolved, "annotations"), "order") || []
+
         first = order |> Enum.filter(&(&1 in keys)) |> Enum.uniq()
         first ++ (keys -- first)
     end
   end
+
+  # Whether an object takes keys its properties do not list: any, for one without properties.
+  def allows_other_keys?(node, store) do
+    case rules_of(node, store) do
+      nil -> false
+      resolved -> truthy?(resolved["additionalProperties"]) or not is_map(resolved["properties"])
+    end
+  end
+
+  defp truthy?(value), do: value not in [nil, false, 0, ""]
 
   def annotations(node, store), do: Engine.annotations_of(node, store) || %{}
 
@@ -237,7 +322,9 @@ defmodule FeaturevisorSchemas.Derived do
       true ->
         case resolved["type"] do
           "string" ->
-            %{"date-time" => "date-time", "semver" => "version"}[resolved["format"]] || "text"
+            %{"date" => "date", "date-time" => "date-time", "semver" => "version"}[
+              resolved["format"]
+            ] || "text"
 
           "array" ->
             if render_as(resolved["items"], store, depth + 1, [resolved | chain]) == "select",

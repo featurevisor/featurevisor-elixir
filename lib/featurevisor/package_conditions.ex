@@ -37,6 +37,31 @@ defmodule Featurevisor.PackageConditions do
   def match(conditions, dependencies, readers, type, key),
     do: match_named(conditions, dependencies, readers, type, key)
 
+  # The first construct in conditions that neither this SDK nor the readers know, in words, or
+  # nil: what `match` would answer as not matching, asked without reporting anything. Text is
+  # parsed, and text that is no JSON, such as a segment key, holds none.
+  def find_unsupported(conditions, readers) do
+    names = (readers || %{}) |> Map.new(fn {name, _} -> {to_string(name), true} end) |> names()
+
+    parsed =
+      case conditions do
+        text when is_binary(text) ->
+          trimmed = String.trim_leading(text)
+
+          with true <- String.starts_with?(trimmed, ["{", "[", "\""]),
+               {:ok, parsed} <- Jason.decode(trimmed) do
+            parsed
+          else
+            _ -> nil
+          end
+
+        other ->
+          other
+      end
+
+    if is_map(parsed) or is_list(parsed), do: Supported.find(parsed, names)
+  end
+
   defp match_named(conditions, dependencies, readers, type, key) do
     readers = Map.new(readers, fn {name, reader} -> {to_string(name), reader} end)
     match(conditions, dependencies, readers, names(readers), type, key)

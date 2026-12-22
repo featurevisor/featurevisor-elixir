@@ -1647,6 +1647,9 @@ defmodule Featurevisor do
   defp module_api(instance, module) do
     %{
       get_revision: fn -> get_revision(instance) end,
+      # A count that grows when the datafile, the context, sticky values or the modules change,
+      # before any listener hears of it, for what a package keeps of an evaluation.
+      get_generation: fn -> Server.change_count(instance.table) end,
       on_diagnostic: fn handler, options ->
         options = normalize_options(options)
         id = make_ref()
@@ -1688,6 +1691,12 @@ defmodule Featurevisor do
       match_conditions: fn conditions, context, options ->
         match_package_conditions(instance, conditions, context, options, module)
       end,
+      # The first construct in conditions this SDK does not know, such as an operator from a newer
+      # release, in words, or nil, with the leaves the readers name known too. Asking reports nothing.
+      find_unsupported_condition: fn conditions, options ->
+        options = normalize_options(options || %{})
+        Featurevisor.PackageConditions.find_unsupported(conditions, options[:readers])
+      end,
       # Answers for a package's own entry as a getter evaluates a feature, through every
       # phase: before_evaluation with type and key naming the entry, the callback in one
       # dependency session answering %{reason: reason, details: details}, the evaluation
@@ -1723,7 +1732,8 @@ defmodule Featurevisor do
             context: evaluated.context,
             match: fn conditions, readers ->
               match_in_evaluation(instance, conditions, evaluated, readers, type, key)
-            end
+            end,
+            read: fn source -> read_in_evaluation(instance, source, evaluated, type, key) end
           })
         end)
       end)
@@ -1774,7 +1784,7 @@ defmodule Featurevisor do
       |> with_request_session(fn sources ->
         Server.seed_request_cache(instance.table, snap)
         context = Map.merge(snap.context, request[:context] || %{})
-        dependencies = global_dependencies(instance, snap, context, sources)
+        dependencies = package_dependencies(instance, snap, context, sources)
         entry = %{type: type, entry_key: key}
 
         {evaluation, context, current} =
@@ -1803,7 +1813,18 @@ defmodule Featurevisor do
             scope = %Featurevisor.PackageEvaluationScope{
               context: evaluated.context,
               match: fn conditions, readers ->
-                match_or_fail(conditions, evaluated, readers, type, key, failed)
+                or_fail(failed, fn ->
+                  Featurevisor.PackageConditions.match(
+                    conditions,
+                    forced(evaluated),
+                    readers,
+                    type,
+                    key
+                  )
+                end)
+              end,
+              read: fn source ->
+                or_fail(failed, fn -> Conditions.read_value(source, forced(evaluated)) end)
               end
             }
 
@@ -1828,8 +1849,37 @@ defmodule Featurevisor do
       {evaluation, context, current}
     after
       Process.delete(failed)
+      if lazy = dependencies[:lazy_key], do: Process.delete(lazy)
     end
   end
+
+  # What a package's evaluation reads its conditions with. Without a module that changes the
+  # context first, it holds the context alone until a condition or a read asks for the rest,
+  # and a schema whose rules have neither never builds it.
+  defp package_dependencies(instance, snap, context, sources) do
+    if Enum.any?(snap.evaluation_modules, & &1.before_evaluation),
+      do: global_dependencies(instance, snap, context, sources),
+      else: %{
+        context: context,
+        session: sources[:__session],
+        lazy_key: {__MODULE__, :dependencies, make_ref()},
+        lazy_build: fn -> global_dependencies(instance, snap, context, sources) end
+      }
+  end
+
+  defp forced(%{lazy_key: key, lazy_build: build}) do
+    case Process.get(key) do
+      nil ->
+        dependencies = build.()
+        Process.put(key, dependencies)
+        dependencies
+
+      dependencies ->
+        dependencies
+    end
+  end
+
+  defp forced(dependencies), do: dependencies
 
   # Every module's before_evaluation, as a getter runs them, with options naming the entry,
   # or the failure of the one that raised, threw or exited.
@@ -1873,11 +1923,13 @@ defmodule Featurevisor do
     }
   end
 
-  defp match_or_fail(conditions, evaluated, readers, type, key, failed) do
+  # Runs a condition or a read, keeping the first failure for this evaluation, which every
+  # later one raises again.
+  defp or_fail(failed, fun) do
     case Process.get(failed) do
       nil ->
         try do
-          Featurevisor.PackageConditions.match(conditions, evaluated, readers, type, key)
+          fun.()
         catch
           kind, reason ->
             Process.put(failed, {kind, reason, __STACKTRACE__})
@@ -1954,7 +2006,8 @@ defmodule Featurevisor do
 
       %{evaluation_modules: modules} ->
         # The options the before phase left, or those it would have started with.
-        options = options || package_options(snap, evaluated, evaluation.type, evaluation.key)
+        options =
+          options || package_options(snap, forced(evaluated), evaluation.type, evaluation.key)
 
         evaluation =
           Enum.reduce(modules, evaluation, fn module, current ->
@@ -1997,6 +2050,19 @@ defmodule Featurevisor do
       error = Exception.normalize(kind, reason, __STACKTRACE__)
       package_evaluation_failed(instance, type, key, "matchConditions failed", error)
       false
+  end
+
+  defp read_in_evaluation(instance, source, evaluated, type, key) do
+    Conditions.read_value(source, evaluated)
+  rescue
+    error ->
+      package_evaluation_failed(instance, type, key, "read failed", error)
+      :error
+  catch
+    kind, reason ->
+      error = Exception.normalize(kind, reason, __STACKTRACE__)
+      package_evaluation_failed(instance, type, key, "read failed", error)
+      :error
   end
 
   # Reported by the instance, as evaluate's failures are, so every diagnostic subscriber

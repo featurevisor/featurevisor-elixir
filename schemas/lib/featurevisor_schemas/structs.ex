@@ -7,8 +7,7 @@ defmodule FeaturevisorSchemas.Issue do
   from. `mutation` names the mutation that set the rule, when one did.
   """
 
-  @derive {Jason.Encoder, only: [:message, :path, :code, :params, :schema, :mutation]}
-  defstruct [:message, :code, :schema, :mutation, path: [], params: %{}]
+  defstruct [:message, :code, :mutation, schema: "", path: [], params: %{}]
 
   @type t :: %__MODULE__{
           message: String.t(),
@@ -19,9 +18,36 @@ defmodule FeaturevisorSchemas.Issue do
           mutation: String.t() | nil
         }
 
+  @doc """
+  An issue of your own, from a path, a code and a message, such as one your server finds that
+  a schema cannot, for `FeaturevisorSchemas.flatten_issues/1` and `FeaturevisorSchemas.order_issues/2`.
+  Its schema is empty and its params are empty.
+
+      FeaturevisorSchemas.Issue.new(["email"], "taken", "That email is registered")
+  """
+  @spec new([String.t() | non_neg_integer()], String.t(), String.t()) :: t()
+  def new(path, code, message) when is_list(path),
+    do: %__MODULE__{path: path, code: code, message: message}
+
   @doc "The path as a field name with dots, such as `items.0.name`."
   @spec field(t()) :: String.t()
-  def field(%__MODULE__{path: path}), do: Enum.map_join(path, ".", &to_string/1)
+  def field(%__MODULE__{path: path}), do: FeaturevisorSchemas.Paths.format_path(path)
+end
+
+# The members JavaScript's issues have, with `mutation` left out when no mutation set the rule.
+defimpl Jason.Encoder, for: FeaturevisorSchemas.Issue do
+  def encode(issue, options) do
+    members = [
+      message: FeaturevisorSchemas.Values.utf8(issue.message),
+      path: FeaturevisorSchemas.Values.utf8(issue.path),
+      code: issue.code,
+      params: FeaturevisorSchemas.Values.utf8(issue.params),
+      schema: issue.schema
+    ]
+
+    members = if issue.mutation, do: members ++ [mutation: issue.mutation], else: members
+    Jason.Encode.keyword(members, options)
+  end
 end
 
 defimpl String.Chars, for: FeaturevisorSchemas.Issue do
@@ -31,9 +57,24 @@ defimpl String.Chars, for: FeaturevisorSchemas.Issue do
     do: "#{FeaturevisorSchemas.Issue.field(issue)}: #{issue.message} (#{issue.code})"
 end
 
-defmodule FeaturevisorSchemas.ValidationError do
-  @moduledoc "Raised by `FeaturevisorSchemas.validate!/4` when a value fails, with the issues found."
-  defexception [:schema, issues: []]
+defmodule FeaturevisorSchemas.Error do
+  @moduledoc """
+  Raised by `FeaturevisorSchemas.validate!/4` when a value fails: the `schema` validated, its
+  `issues`, and `flattened`, the issues by field as `FeaturevisorSchemas.flatten_issues/1` gives
+  them, so one handler answers every bad request.
+  """
+  defexception [:schema, :flattened, issues: []]
+
+  @impl true
+  def exception(fields) do
+    fields = Map.new(fields)
+    issues = Map.get(fields, :issues, [])
+
+    struct!(
+      __MODULE__,
+      Map.put_new_lazy(fields, :flattened, fn -> FeaturevisorSchemas.flatten_issues(issues) end)
+    )
+  end
 
   @impl true
   def message(%{schema: schema, issues: issues}) do
@@ -46,16 +87,47 @@ defmodule FeaturevisorSchemas.ValidationError do
   end
 end
 
-defmodule FeaturevisorSchemas.Constraints do
-  @moduledoc "The HTML validation attributes a field's rules imply, nil where the rules set none."
-  @derive Jason.Encoder
+defmodule FeaturevisorSchemas.FlattenedIssues do
+  @moduledoc """
+  Issues' messages grouped by field, as `FeaturevisorSchemas.flatten_issues/1` returns them. It matches
+  `%{form_errors: _, field_errors: _}`, and encodes with Jason as JavaScript's
+  `{"formErrors": [...], "fieldErrors": {...}}`.
+  """
+  defstruct form_errors: [], field_errors: %{}
+
+  @type t :: %__MODULE__{
+          form_errors: [String.t()],
+          field_errors: %{String.t() => [String.t()]}
+        }
+end
+
+defimpl Jason.Encoder, for: FeaturevisorSchemas.FlattenedIssues do
+  def encode(flattened, options),
+    do:
+      Jason.Encode.keyword(
+        [
+          formErrors: FeaturevisorSchemas.Values.utf8(flattened.form_errors),
+          fieldErrors: FeaturevisorSchemas.Values.utf8(flattened.field_errors)
+        ],
+        options
+      )
+end
+
+defmodule FeaturevisorSchemas.FieldConstraints do
+  @moduledoc """
+  The HTML validation attributes a field's rules imply, nil where the rules set none. It encodes
+  with Jason as JavaScript's `FieldConstraints`: `required`, `minLength`, `maxLength`, `min`,
+  `max`, `step`, `multiple`, `minItems` and `maxItems`, leaving out what is unset.
+  """
   defstruct required: false,
             min_length: nil,
             max_length: nil,
             min: nil,
             max: nil,
             step: nil,
-            multiple: false
+            multiple: false,
+            min_items: nil,
+            max_items: nil
 
   @type t :: %__MODULE__{
           required: boolean(),
@@ -63,9 +135,27 @@ defmodule FeaturevisorSchemas.Constraints do
           max_length: non_neg_integer() | nil,
           min: number() | nil,
           max: number() | nil,
-          step: pos_integer() | nil,
-          multiple: boolean()
+          step: number() | nil,
+          multiple: boolean(),
+          min_items: non_neg_integer() | nil,
+          max_items: non_neg_integer() | nil
         }
+
+  @doc false
+  def members(%__MODULE__{} = constraints) do
+    [
+      required: constraints.required || nil,
+      minLength: constraints.min_length,
+      maxLength: constraints.max_length,
+      min: constraints.min,
+      max: constraints.max,
+      step: constraints.step,
+      multiple: constraints.multiple || nil,
+      minItems: constraints.min_items,
+      maxItems: constraints.max_items
+    ]
+    |> Enum.reject(fn {_name, value} -> is_nil(value) end)
+  end
 
   @doc "The constraints as HTML attributes, only those set, such as `required` and `maxlength`."
   @spec attributes(t()) :: map()
@@ -81,6 +171,21 @@ defmodule FeaturevisorSchemas.Constraints do
     }
     |> Map.reject(fn {_name, value} -> is_nil(value) end)
   end
+end
+
+defimpl Jason.Encoder, for: FeaturevisorSchemas.FieldConstraints do
+  def encode(constraints, options),
+    do: Jason.Encode.keyword(FeaturevisorSchemas.FieldConstraints.members(constraints), options)
+end
+
+defmodule FeaturevisorSchemas.Progress do
+  @moduledoc """
+  What a form has yet to fill: every field required now, by dots with each row's index, such as
+  `guests.1.email`, and those of them without a value.
+  """
+  @derive Jason.Encoder
+  defstruct required: [], missing: []
+  @type t :: %__MODULE__{required: [String.t()], missing: [String.t()]}
 end
 
 defmodule FeaturevisorSchemas.Option do
