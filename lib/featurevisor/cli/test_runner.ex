@@ -37,7 +37,7 @@ defmodule Featurevisor.CLI.TestRunner do
   @lists_schema_specs {__MODULE__, :lists_schema_specs}
   # The schemas package, which the featurevisor app does not depend on: its own CLI
   # bundles it, so it is looked for at run time.
-  @compile {:no_warn_undefined, FeaturevisorSchemas}
+  @compile {:no_warn_undefined, [FeaturevisorSchemas, FeaturevisorSchemas.Handle]}
 
   defp validate_patterns(options) do
     Enum.reduce_while(
@@ -1431,27 +1431,33 @@ defmodule Featurevisor.CLI.TestRunner do
   end
 
   defp schema_assertion(schema, assertion, datafile) do
+    {errors, found} = schema_errors(schema, assertion, datafile)
+    errors ++ constraint_errors(assertion["expectedConstraints"], found)
+  end
+
+  # The errors of validating, and the constraints a form reads at each field the assertion expects.
+  defp schema_errors(schema, assertion, datafile) do
     cond do
       not Map.has_key?(datafile["schemas"] || %{}, schema) ->
-        [
-          schema_error(
-            ~s(Target "#{assertion["target"] || "undefined"}" does not deliver schema "#{schema}". Tag the schema for it, or list it in its includeSchemas.),
-            schema,
-            nil
-          )
-        ]
+        {[
+           schema_error(
+             ~s(Target "#{assertion["target"] || "undefined"}" does not deliver schema "#{schema}". Tag the schema for it, or list it in its includeSchemas.),
+             schema,
+             nil
+           )
+         ], []}
 
       not Code.ensure_loaded?(FeaturevisorSchemas) ->
-        [
-          schema_error(
-            "Schema specs need featurevisor_schemas. Build the CLI from its project, with mix escript.build there.",
-            "featurevisor_schemas",
-            nil
-          )
-        ]
+        {[
+           schema_error(
+             "Schema specs need featurevisor_schemas. Build the CLI from its project, with mix escript.build there.",
+             "featurevisor_schemas",
+             nil
+           )
+         ], []}
 
       true ->
-        issues = validate_schema(schema, assertion, datafile)
+        {issues, found} = validate_schema(schema, assertion, datafile)
         valid = issues == []
 
         validity_errors =
@@ -1472,9 +1478,50 @@ defmodule Featurevisor.CLI.TestRunner do
               []
           end
 
-        validity_errors ++ expected_issue_errors(assertion["expectedIssues"], issues)
+        {validity_errors ++ expected_issue_errors(assertion["expectedIssues"], issues), found}
     end
   end
+
+  # The constraints that differ from what an assertion expects at its fields, as one error.
+  defp constraint_errors(expected, found) when is_list(expected) do
+    lines =
+      expected
+      |> Enum.with_index()
+      |> Enum.flat_map(fn {each, index} ->
+        actual = Enum.at(found, index) || %{}
+
+        each
+        |> Map.delete("path")
+        |> Enum.sort()
+        |> Enum.flat_map(fn {member, wanted} ->
+          got = Map.get(actual, member, if(member == "required", do: false, else: :undefined))
+
+          if same_constraint?(got, wanted),
+            do: [],
+            else: [
+              "       #{Jason.encode!(each["path"])} #{member}: expected #{Jason.encode!(wanted)}, found #{encode_found(got)}"
+            ]
+        end)
+      end)
+
+    if lines == [],
+      do: [],
+      else: [
+        schema_error(
+          "The constraints differ from expectedConstraints:\n" <> Enum.join(lines, "\n"),
+          expected,
+          found
+        )
+      ]
+  end
+
+  defp constraint_errors(_expected, _found), do: []
+
+  defp same_constraint?(got, wanted) when is_number(got) and is_number(wanted), do: got == wanted
+  defp same_constraint?(got, wanted), do: got === wanted
+
+  defp encode_found(:undefined), do: "undefined"
+  defp encode_found(value), do: Jason.encode!(value)
 
   defp expected_issue_errors(expected_issues, issues) when is_list(expected_issues) do
     # Each expected issue pairs with one issue found, and every issue found must be expected.
@@ -1507,25 +1554,91 @@ defmodule Featurevisor.CLI.TestRunner do
 
   # The issues a value has, as a test result shows them, without the schema key every issue repeats.
   # FeaturevisorSchemas is optional, so dialyzer cannot see it.
-  @dialyzer {:nowarn_function, validate_schema: 3}
+  @dialyzer {:nowarn_function, validate_schema: 3, constraints_found: 3, constraints_at: 2}
   defp validate_schema(schema, assertion, datafile) do
     f =
       Featurevisor.create_featurevisor(%{
         datafile: datafile,
         context: assertion["context"] || %{},
+        sticky_features: assertion["stickyFeatures"],
+        sticky_variables: assertion["stickyVariables"],
         log_level: :fatal
       })
 
     try do
       schemas = FeaturevisorSchemas.create(f)
 
-      case FeaturevisorSchemas.validate(schemas, schema, assertion["value"]) do
-        {:ok, _value} -> []
-        {:error, issues} -> Enum.map(issues, &describe_issue/1)
-      end
+      issues =
+        case FeaturevisorSchemas.validate(schemas, schema, assertion["value"]) do
+          {:ok, _value} -> []
+          {:error, issues} -> Enum.map(issues, &describe_issue/1)
+        end
+
+      {issues, constraints_found(schemas, schema, assertion)}
     after
       Featurevisor.close(f)
     end
+  end
+
+  # What a form reads at each expected field, through a view of the value.
+  defp constraints_found(schemas, schema, %{"expectedConstraints" => expected} = assertion)
+       when is_list(expected) do
+    view =
+      schemas
+      |> FeaturevisorSchemas.get(schema)
+      |> FeaturevisorSchemas.Handle.with_input(assertion["value"])
+
+    Enum.map(expected, &constraints_at(view, &1["path"]))
+  end
+
+  defp constraints_found(_schemas, _schema, _assertion), do: []
+
+  # A field's constraints as a form reads them from a view: the object holding it lists them
+  # by key, so a row's field reads its row's, and the value itself has its own.
+  defp constraints_at(view, []) do
+    if FeaturevisorSchemas.Handle.render_as(view) == "object",
+      do: %{},
+      else: constraints_map(FeaturevisorSchemas.Handle.constraints(view))
+  end
+
+  defp constraints_at(view, path) when is_list(path) do
+    last = List.last(path)
+
+    if is_integer(last) do
+      %{}
+    else
+      parent =
+        if length(path) > 1,
+          do:
+            FeaturevisorSchemas.Handle.field(
+              view,
+              path |> Enum.drop(-1) |> Enum.map_join(".", &to_string/1)
+            ),
+          else: view
+
+      with "object" <- FeaturevisorSchemas.Handle.render_as(parent),
+           {:ok, found} <-
+             Map.fetch(FeaturevisorSchemas.Handle.field_constraints(parent), to_string(last)) do
+        constraints_map(found)
+      else
+        _ -> %{}
+      end
+    end
+  end
+
+  defp constraints_at(_view, _path), do: %{}
+
+  defp constraints_map(constraints) do
+    %{
+      "required" => constraints.required || nil,
+      "minLength" => constraints.min_length,
+      "maxLength" => constraints.max_length,
+      "min" => constraints.min,
+      "max" => constraints.max,
+      "step" => constraints.step,
+      "multiple" => constraints.multiple || nil
+    }
+    |> Map.reject(fn {_name, value} -> is_nil(value) end)
   end
 
   defp describe_issue(issue) do
