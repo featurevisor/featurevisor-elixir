@@ -1164,21 +1164,21 @@ result = Handle.validate(sign_up, value)
 
 Each reading finds a name's field as validating walks to it in the reading before: each row and each open value under the mutations its own value brings, so a gift line's message is read, rows posted under far indexes or out of order by their places, and a field several variants share by the variant the value chooses, so `0042` stays text for a bank and is 42 for a card. It starts from no input at its own place, and readings that go round end at the first one seen again. Only a box reads a missing answer as `false`: an `enum: [true, false]` question stays missing, an optional object nothing was posted for is absent, and a key an object that allows any value has is read as text. Pass `context: context` for the mutations that match in it. Where the schema has mutations, the data is read again under a view of what it read, up to ten times, so the fields a mutation brings, such as a variant it appends, are read too. The body is read as `URLSearchParams` reads it: a plus is a space, a bad escape stays as written, bytes that are not UTF-8 read as U+FFFD, and an empty piece such as the one in `a=1&&b` names no field. Anything else, such as a map, raises an `ArgumentError` that says what it takes. Plug's `params` already parse brackets into nested maps, and a map has lost the order of its names, so read the body again, or build the list yourself. The last of a name given twice wins for a field that is no list, which is why the order matters.
 
-| Form data                                      | Value                                    |
-| ---------------------------------------------- | ---------------------------------------- |
-| Names such as `address.city` or `items.0.name` | Nested maps and lists                    |
-| A name given several times, or `tags[]`        | A list, for a list field                 |
-| An empty string                                | Missing, or `nil` for a nullable field, and `""` for a list item named by its index |
-| An `integer` field                             | The number, for a sign and digits, or the text, such as `55.000` or `1e3` |
-| A `number` field                               | The number, for a decimal with a point and an exponent, or the text |
-| A number too large to hold, such as an ID      | The text, which the field's type refuses |
-| `on` or `true` in a `boolean` field            | `true`                                   |
-| `false`, or a box left unchecked               | `false`, as a checkbox sends nothing     |
-| A name the schema does not describe            | Left out, such as a submit button's      |
-| A required list with nothing chosen            | `[]`, as a multiple select sends nothing |
-| A row of maps with every input empty           | `%{}`, so every row posted stays         |
-| A name with a `__proto__`, `prototype` or `constructor` step | Left out                   |
-| A key quoted in brackets, `labels["member.joined"]` | One key, as `field` takes it       |
+| Form data                                                    | Value                                                                                               |
+| ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| Names such as `address.city` or `items.0.name`               | Nested maps and lists                                                                               |
+| A name given several times, or `tags[]`                      | A list, for a list field                                                                            |
+| An empty string                                              | Missing, or `nil` for a nullable field that is no list, and `""` for a list item named by its index |
+| An `integer` field                                           | The number, for a sign and digits, or the text, such as `55.000` or `1e3`                           |
+| A `number` field                                             | The number, for a decimal with a point and an exponent, or the text                                 |
+| A number too large to hold, such as an ID                    | The text, which the field's type refuses                                                            |
+| `on` or `true` in a `boolean` field                          | `true`                                                                                              |
+| `false`, or a box left unchecked                             | `false`, as a checkbox sends nothing                                                                |
+| A name the schema does not describe                          | Left out, such as a submit button's                                                                 |
+| A required list with nothing chosen                          | `[]`, as a multiple select sends nothing                                                            |
+| A row of maps with every input empty                         | `%{}`, so every row posted stays                                                                    |
+| A name with a `__proto__`, `prototype` or `constructor` step | Left out                                                                                            |
+| A key quoted in brackets, `labels["member.joined"]`          | One key, as `field` takes it                                                                        |
 
 Unchecked boxes and empty required lists read this way at every depth, inside a required object no input names too. An optional object no input names stays absent, whatever it requires, as a form that never opened it leaves it. So a form that sends nothing for the `notifications` of [Rendering forms](https://featurevisor.com/docs/use-cases/rendering-forms/#add-a-group-and-a-list) has no `notifications`, and one that ticks a box in it reads the other as `false`. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. A list's rows come in index order and are numbered from 0, so a form that removed a row reads the rest in order and a far index is one row. Rows that `[]` or a name given again add come after them, in the order posted. Every row posted stays, so rows are never more than the names posted.
 
