@@ -8,7 +8,7 @@ Changes for anyone upgrading, in the SDK and in the schemas package. Update both
 - A value is read once before any rule sees it, so a field that is `excluded` is not there and never required, a field that says `blank: absent` is not there when it is `nil`, empty or all white space, and text that says `trim: true` has none around it. White space is the set JavaScript trims, which differs from `String.trim/1` at U+0085 and U+FEFF. Rules, conditions, lookups, checks in code and option sources all see what was read, and a check's `input` is read the same way.
 - A schema node with a keyword or a `format` this release does not read now fails every value closed with a `refineError` issue and one `schema_keyword_unsupported` diagnostic, where it was ignored before. `format` reads `date`, `date-time` and `semver`, and any other name, such as `email`, is a project's own `pattern`.
 - A `title` that is empty or all white space is no title. An issue about a field with a real `title` is worded in the form's words, such as `Display name must be at least 2 characters long.`, where it named the path and what it found. An untitled field keeps its message. A message function that answers no text passes to the next message.
-- `Constraints` of an `integer` has `step` of its `multipleOf`, or 1, and `min` and `max` follow exclusive limits and the multiple, where `step` was always 1. A `number` has no `step`.
+- `FieldConstraints` of an `integer` has `step` of its `multipleOf`, or 1, and `min` and `max` follow exclusive limits and the multiple, where `step` was always 1. A `number` has no `step`.
 - `before` and `after` read a date alone, such as `2026-12-24`, on either side, as midnight UTC. A date alone did not match before, so a condition that relied on that now matches.
 - `Featurevisor.portable_timestamp/1` answers `nil` for a time on a day that does not exist, such as February 30, where it raised.
 - `Handle.subscribe/2` also calls back when the context or the sticky values change what the schema's rules say, where it called back for a new datafile alone.
@@ -24,14 +24,18 @@ Changes for anyone upgrading, in the SDK and in the schemas package. Update both
 
 API changes of the schemas package, new in this release:
 
-- `FeaturevisorSchemas.flatten/1` returns a `FeaturevisorSchemas.FlattenedIssues` struct, which still matches `%{form_errors: _, field_errors: _}`, and Jason encodes it as `formErrors` and `fieldErrors`, as JavaScript does. A comparison with a plain map is no longer equal.
-- `Issue`, `Constraints` and `Progress` encode with Jason in JavaScript's shape: an issue leaves out `mutation` when no mutation set the rule, and constraints use `minLength`, `maxLength` and the other JavaScript names and leave out what is unset.
+- `FeaturevisorSchemas.flatten_issues/1` returns a `FeaturevisorSchemas.FlattenedIssues` struct, which still matches `%{form_errors: _, field_errors: _}`, and Jason encodes it as `formErrors` and `fieldErrors`, as JavaScript does. A comparison with a plain map is no longer equal.
+- `Issue`, `FieldConstraints` and `Progress` encode with Jason in JavaScript's shape: an issue leaves out `mutation` when no mutation set the rule, and constraints use `minLength`, `maxLength` and the other JavaScript names and leave out what is unset.
 - `FeaturevisorSchemas.Issue.new/3` builds an issue from a path, a code and a message, with an empty schema and no params, to flatten or order beside the schema's own.
 - `FeaturevisorSchemas.IssueCode` and `FeaturevisorSchemas.RenderAs` hold every issue code and render name as macros, which match in patterns and fail to compile when mistyped.
-- `Handle.searchable?/1` is `Handle.can_search?/1`, with no alias, and `Constraints.step` is typed as a number like `min` and `max`.
+- `Handle.searchable?/1` is `Handle.can_search?/1`, with no alias, and `FieldConstraints.step` is typed as a number like `min` and `max`.
 - A schema key the datafile does not have leaves nothing behind per key beyond the bounded record of diagnostics already told.
 
-Aligned with JavaScript's package, new in this release:
+Aligned with JavaScript's package, new in this release. The schemas package is experimental, so these breaking changes of its names take JavaScript's, and the SDK itself does not change:
+
+- `FeaturevisorSchemas.ValidationError` is `FeaturevisorSchemas.Error`, and it has `flattened`, the issues by field, filled when it is raised, beside `schema` and `issues`.
+- `FeaturevisorSchemas.Constraints` is `FeaturevisorSchemas.FieldConstraints`.
+- `FeaturevisorSchemas.flatten/1` is `FeaturevisorSchemas.flatten_issues/1`, beside `order_issues/2`.
 
 - A form's `:messages` take the shape of a schema's `messages`: a key holding text or a function is an issue code, and a key holding a map is a field, written out, such as `"address.city"` or `"items[]"`, or nested, `%{address: %{city: ...}}`, and an item is `[]` at any index. Both word the same field.
 - `IssueCode` no longer lists `dependentRequired`, which JavaScript reports as `required`, so `IssueCode` and `RenderAs` name exactly the codes and kinds of the shared fixture. The fixture's issues JSON, raw form bodies, merged issues, far indexes, translations, same revision updates and codes run in the conformance test.
@@ -61,7 +65,7 @@ New:
 - Limits, lengths, counts and an `enum` can be read from an attribute, a variable or a table, with `ifMissing` saying what to do without a value, and so can a field's `default` and an issues entry's `params`.
 - New rules `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` and `dependentRequired`, with issue codes of the same names, and `"date"` from `Handle.render_as/1` for `format: date`.
 - An issue names the mutation that asked for its rule, and a mutation that adds one key to `required` is never named for the others.
-- A handle has `excluded?/1`, `payload/1`, `progress/1`, `dependents/2`, `version/1`, `hash/1`, `starting_values/3` and `from_form_data/2`, to render a form, show what is left, validate again at the right time, start a form from a saved record and read what a browser posts. `from_form_data/2` takes the `{name, text}` tuples `URI.query_decoder/1` gives, which keep the order a browser posted. `FeaturevisorSchemas.order_issues/2` puts issues in the order of the form, and it and `flatten/1` take any map with a `path`, so a finding your server makes under a code of its own goes beside its field like the rest.
+- A handle has `excluded?/1`, `payload/1`, `progress/1`, `dependents/2`, `version/1`, `hash/1`, `starting_values/3` and `from_form_data/2`, to render a form, show what is left, validate again at the right time, start a form from a saved record and read what a browser posts. `from_form_data/2` takes the `{name, text}` tuples `URI.query_decoder/1` gives, which keep the order a browser posted. `FeaturevisorSchemas.order_issues/2` puts issues in the order of the form, and it and `flatten_issues/1` take any map with a `path`, so a finding your server makes under a code of its own goes beside its field like the rest.
 - A field's handle given `:undefined` reads the field as absent.
 - Schema specs of the CLI take `stickyFeatures`, `stickyVariables` and `expectedConstraints`.
 - `progress` lists an object's fields in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold by name, and a `required` issue brought by several keys names the first by name, in order of code points, as in every SDK.

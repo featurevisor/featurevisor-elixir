@@ -24,7 +24,7 @@ schemas = FeaturevisorSchemas.create(f)
 
 case FeaturevisorSchemas.validate(schemas, "signUp", params) do
   {:ok, params} -> create_account(params)
-  {:error, issues} -> render_errors(FeaturevisorSchemas.flatten(issues))
+  {:error, issues} -> render_errors(FeaturevisorSchemas.flatten_issues(issues))
 end
 ```
 

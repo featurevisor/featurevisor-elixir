@@ -705,14 +705,14 @@ end
 - `FeaturevisorSchemas.validate(s, key, value)` returns `{:ok, value}` with what was checked, or `{:error, issues}`. It never coerces, fills defaults or strips keys the schema allows.
 - `value` is [what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked), the value as the rules [read it](https://featurevisor.com/docs/schemas/#read-what-people-enter): without what is empty or left out, and with text trimmed. A value they read as it is comes back as you gave it, a struct included. One they change comes back as the maps and lists the package works with. The value you gave never changes.
 - `FeaturevisorSchemas.valid?(s, key, value)` returns a boolean, where you need no value back.
-- `FeaturevisorSchemas.validate!(s, key, value)` returns that same `value`, or raises `FeaturevisorSchemas.ValidationError`, for a script that wants a value or a stop.
+- `FeaturevisorSchemas.validate!(s, key, value)` returns that same `value`, or raises `FeaturevisorSchemas.Error`, for a script that wants a value or a stop.
 - All three take `context: context` as a last argument, merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/mutations/#read-the-context) a schema's rules read.
 - A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `type` `"schema"` and the schema's `key`. Context a module adds reaches every condition, as it does for flags. Its `reason` is `"valid"`, `"invalid"` or `"schema_not_found"`, and its `details` hold `valid`, the schema's `hash` and each issue by its `path`, `code` and `mutation`, never a value or a message. The validation follows what `after_evaluation` returns: `"valid"` passes the value, and `:error`, or `"invalid"` with no issues, fails it closed with one `refineError`. Describing a field, its constraints and choices, is a read that nothing observes.
 - `FeaturevisorSchemas.keys(s)` lists the schemas the datafile has, in name order by code point, and `FeaturevisorSchemas.has?(s, key)` says whether it has one.
 
 A key the datafile does not have [fails closed](https://featurevisor.com/docs/schemas/#when-validation-fails-closed): every value fails, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `:warn`, once per key. A target that forgot to deliver a schema is noticed rather than letting everything through.
 
-A `FeaturevisorSchemas.ValidationError` has the schema's key in `schema` and its `issues`, which `FeaturevisorSchemas.flatten/1` groups by field, so one handler answers every bad request:
+A `FeaturevisorSchemas.Error` has the schema's key in `schema`, its `issues`, and `flattened`, the issues by field, so one handler answers every bad request:
 
 ```elixir
 def create(conn, params) do
@@ -720,8 +720,8 @@ def create(conn, params) do
 
   json(conn, create_account(value))
 rescue
-  error in FeaturevisorSchemas.ValidationError ->
-    conn |> put_status(400) |> json(FeaturevisorSchemas.flatten(error.issues))
+  error in FeaturevisorSchemas.Error ->
+    conn |> put_status(400) |> json(error.flattened)
 end
 ```
 
@@ -762,10 +762,10 @@ A `required` issue's path is the missing key's, and an `additionalProperties` is
 
 The codes are macros of `FeaturevisorSchemas.IssueCode`, so a typo fails to compile and a code matches in a pattern: `require FeaturevisorSchemas.IssueCode, as: Code`, then `Code.required()` or `Code.min_length()`. `FeaturevisorSchemas.RenderAs` does the same for the names [`render_as`](#read-constraints-and-choices) answers. They stay strings on the wire.
 
-`FeaturevisorSchemas.flatten/1` groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library:
+`FeaturevisorSchemas.flatten_issues/1` groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library:
 
 ```elixir
-FeaturevisorSchemas.flatten(issues)
+FeaturevisorSchemas.flatten_issues(issues)
 # %FeaturevisorSchemas.FlattenedIssues{
 #   form_errors: [],
 #   field_errors: %{"displayName" => ["Use at least 2 characters"]}
@@ -831,31 +831,31 @@ Form libraries validate an empty field by passing nothing, and a field's handle 
 
 Before the datafile has arrived, or when its target does not deliver the schema, `Handle.hash/1` is `nil`, so a form can wait for it.
 
-`Handle.field_constraints/1`, `Handle.fields/1`, `Handle.name/1` and `FeaturevisorSchemas.Constraints.attributes/1` are this SDK's conveniences, on top of what JavaScript has.
+`Handle.field_constraints/1`, `Handle.fields/1`, `Handle.name/1` and `FeaturevisorSchemas.FieldConstraints.attributes/1` are this SDK's conveniences, on top of what JavaScript has.
 
 ### Read constraints and choices
 
-`Handle.field_constraints/1` gives each field's `FeaturevisorSchemas.Constraints` by path, named after HTML attributes, so they spread onto an input. Only what a field sets is shown here, and the rest is `nil` or `false`:
+`Handle.field_constraints/1` gives each field's `FeaturevisorSchemas.FieldConstraints` by path, named after HTML attributes, so they spread onto an input. Only what a field sets is shown here, and the rest is `nil` or `false`:
 
 ```elixir
 Handle.field_constraints(sign_up)
 # %{
-#   "email" => %Constraints{required: true},
-#   "confirmEmail" => %Constraints{required: true},
-#   "displayName" => %Constraints{required: true, min_length: 2, max_length: 40},
-#   "password" => %Constraints{min_length: 8},
-#   "country" => %Constraints{required: true},
-#   "accountType" => %Constraints{required: true},
-#   "taxId" => %Constraints{},
-#   "referredBy" => %Constraints{min_length: 2},
-#   "invites" => %Constraints{multiple: true},
+#   "email" => %FieldConstraints{required: true},
+#   "confirmEmail" => %FieldConstraints{required: true},
+#   "displayName" => %FieldConstraints{required: true, min_length: 2, max_length: 40},
+#   "password" => %FieldConstraints{min_length: 8},
+#   "country" => %FieldConstraints{required: true},
+#   "accountType" => %FieldConstraints{required: true},
+#   "taxId" => %FieldConstraints{},
+#   "referredBy" => %FieldConstraints{min_length: 2},
+#   "invites" => %FieldConstraints{multiple: true},
 #   ...
 # }
 
 constraints = sign_up |> Handle.field("displayName") |> Handle.constraints()
-# %FeaturevisorSchemas.Constraints{required: true, min_length: 2, max_length: 40}
+# %FeaturevisorSchemas.FieldConstraints{required: true, min_length: 2, max_length: 40}
 
-FeaturevisorSchemas.Constraints.attributes(constraints)
+FeaturevisorSchemas.FieldConstraints.attributes(constraints)
 # %{required: true, minlength: 2, maxlength: 40}, for a template
 ```
 
@@ -1182,7 +1182,7 @@ def create(conn, params) do
       json(conn, Accounts.create!(params))
 
     {:error, issues} ->
-      conn |> put_status(422) |> json(FeaturevisorSchemas.flatten(issues))
+      conn |> put_status(422) |> json(FeaturevisorSchemas.flatten_issues(issues))
   end
 end
 ```
