@@ -86,8 +86,6 @@ defmodule FeaturevisorSchemas.FormData do
   # A name's steps with each index as the place its row has in the last reading, whose rows are
   # numbered from 0, so the row's value is found. A row the last reading did not keep has no
   # value, and reads as any row does.
-  defp placed_steps(steps, nil), do: Enum.map(steps, &unplaced/1)
-
   defp placed_steps(steps, places) do
     {placed, _at} =
       Enum.map_reduce(steps, places, fn
@@ -114,9 +112,6 @@ defmodule FeaturevisorSchemas.FormData do
 
     placed
   end
-
-  # With no last reading no row has a place, so a row is any row.
-  defp unplaced(step), do: step
 
   defp unsafe?(steps), do: Enum.any?(steps, &match?({:key, key} when key in @unsafe_keys, &1))
 

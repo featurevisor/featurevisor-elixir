@@ -116,7 +116,7 @@ defmodule FeaturevisorSchemas.Paths do
   # would read the key otherwise, such as `labels["member.joined"]`.
   def join_key(at, key) do
     cond do
-      not reads_as_key?(key) -> at <> "[" <> Jason.encode!(key) <> "]"
+      not reads_as_key?(key) -> at <> "[" <> FeaturevisorSchemas.Values.quote_text(key) <> "]"
       at == "" -> key
       true -> at <> "." <> key
     end

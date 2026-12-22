@@ -593,6 +593,13 @@ defmodule FeaturevisorSchemas.Views do
   defp join_read("", path), do: path
   defp join_read(at, path), do: at <> "." <> path
 
+  # A dot path, as conditions and entries write the fields they read, from a node's path, written
+  # as `field` takes paths, a key quoted where a path would read it otherwise.
+  defp join_dots(at, ""), do: at
+
+  defp join_dots(at, path),
+    do: path |> String.split(".") |> Enum.reduce(at, &Paths.join_key(&2, &1))
+
   # A path relative to a node, which may be the node's own or start at its items, joined to the node's.
   defp placed(at, ""), do: at
   defp placed(at, "[" <> _ = path), do: at <> path
@@ -629,7 +636,7 @@ defmodule FeaturevisorSchemas.Views do
           %{
             state
             | owner: state.at,
-              at: placed(state.at, next),
+              at: Paths.join_key(state.at, next),
               before: before,
               index: index + 2
           },
@@ -704,7 +711,7 @@ defmodule FeaturevisorSchemas.Views do
   defp add_read(reads, read), do: if(read in reads, do: reads, else: [read | reads])
 
   defp visit_reads(current, at, seen, owner, store, reads) when is_map(current) do
-    join = &join_read(at, &1)
+    join = &join_dots(at, &1)
 
     # A lookup's key is a field beside this one, which nothing names from the field itself.
     reads =
@@ -715,7 +722,7 @@ defmodule FeaturevisorSchemas.Views do
             keyword <- Keywords.read_keywords(current),
             path <- Keywords.inputs_of_source(current[keyword]),
             reduce: reads,
-            do: (reads -> add_read(reads, join_read(owner, path)))
+            do: (reads -> add_read(reads, join_dots(owner, path)))
           )
 
     reads =
@@ -836,7 +843,7 @@ defmodule FeaturevisorSchemas.Views do
           names
         end
 
-      Enum.map(names, &placed(written.at, &1))
+      Enum.map(names, &Paths.join_key(written.at, &1))
     else
       if written.at == "", do: [], else: [written.at]
     end
@@ -1005,7 +1012,7 @@ defmodule FeaturevisorSchemas.Views do
   end
 
   defp visit_dependents(current, at, seen, owner, store, state) when is_map(current) do
-    join = &join_read(at, &1)
+    join = &join_dots(at, &1)
 
     state =
       if owner == nil,
@@ -1015,7 +1022,7 @@ defmodule FeaturevisorSchemas.Views do
             keyword <- Keywords.read_keywords(current),
             path <- Keywords.inputs_of_source(current[keyword]),
             reduce: state,
-            do: (state -> add(state, join_read(owner, path), at))
+            do: (state -> add(state, join_dots(owner, path), at))
           )
 
     writes = writes_of(current, store)
