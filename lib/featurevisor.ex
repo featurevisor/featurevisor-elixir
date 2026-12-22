@@ -1688,6 +1688,12 @@ defmodule Featurevisor do
       match_conditions: fn conditions, context, options ->
         match_package_conditions(instance, conditions, context, options, module)
       end,
+      # The first construct in conditions this SDK does not know, such as an operator from a newer
+      # release, in words, or nil, with the leaves the readers name known too. Asking reports nothing.
+      find_unsupported_condition: fn conditions, options ->
+        options = normalize_options(options || %{})
+        Featurevisor.PackageConditions.find_unsupported(conditions, options[:readers])
+      end,
       # Answers for a package's own entry as a getter evaluates a feature, through every
       # phase: before_evaluation with type and key naming the entry, the callback in one
       # dependency session answering %{reason: reason, details: details}, the evaluation
