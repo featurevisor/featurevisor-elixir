@@ -530,4 +530,40 @@ defmodule FeaturevisorSchemas.FormsTest do
     assert Handle.fields(loop) == []
     assert Handle.reads(loop) == []
   end
+
+  test "choices written as constants and nullable lists are read by their kind" do
+    definitions = %{
+      "form" => %{
+        "hash" => "f",
+        "type" => "object",
+        "properties" => %{
+          "level" => %{"oneOf" => [%{"const" => 1}, %{"const" => 2}]},
+          "extras" => %{
+            "oneOf" => [
+              %{"type" => "array", "items" => %{"type" => "string"}},
+              %{"const" => nil}
+            ]
+          },
+          "loop" => %{"schema" => "loop"}
+        }
+      },
+      "loop" => %{"hash" => "l", "oneOf" => [%{"schema" => "loop"}, %{"const" => nil}]}
+    }
+
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: Jason.encode!(datafile(definitions)),
+        log_level: :fatal
+      )
+
+    form = f |> FeaturevisorSchemas.create() |> FeaturevisorSchemas.get("form")
+
+    # Numbers as constants are numbers, a nullable list by its name twice fills both, and a schema
+    # that comes back to itself ends.
+    assert Handle.from_form_data(form, "level=2&extras=a&extras=b&loop=1") == %{
+             "level" => 2,
+             "extras" => ["a", "b"],
+             "loop" => "1"
+           }
+  end
 end

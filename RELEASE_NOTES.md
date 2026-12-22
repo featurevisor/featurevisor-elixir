@@ -95,6 +95,7 @@ New:
 - A field's handle given `:undefined` reads the field as absent.
 - Schema specs of the CLI take `stickyFeatures`, `stickyVariables` and `expectedConstraints`.
 - `progress` lists an object's fields in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold by name, and a `required` issue brought by several keys names the first by name, in order of code points, as in every SDK.
+- `from_form_data` reads choices written as constants, such as `oneOf: [{const: 1}, {const: 2}]`, as the numbers or booleans they are, nullable or not, and a list that can be `null` by its name given several times. Both were read as text before, which the field's rules refused.
 
 ## 2.3.0
 

@@ -141,19 +141,20 @@ defmodule FeaturevisorSchemas.FormData do
   end
 
   defp located(find, steps, raw, field, store, result) do
-    resolved = Engine.resolve_node(field.node, store)
+    type = field_type(field.node, store)
 
     # A name given several times, or written tags[], fills an array field.
-    {steps, field} =
-      if (resolved && resolved["type"] == "array") and List.last(steps) != :items do
+    {steps, field, type} =
+      if type == "array" and List.last(steps) != :items do
         steps = steps ++ [:items]
-        {steps, find.(steps)}
+        field = find.(steps)
+        {steps, field, field && field_type(field.node, store)}
       else
-        {steps, field}
+        {steps, field, type}
       end
 
     if field,
-      do: set_at(result, steps, read_text(raw, field_type(field.node, store)), false),
+      do: set_at(result, steps, read_text(raw, type), false),
       else: result
   end
 
@@ -195,31 +196,59 @@ defmodule FeaturevisorSchemas.FormData do
   defp js_type(value) when is_binary(value), do: "string"
   defp js_type(_value), do: "object"
 
-  # The rules a field's text is read by: a nullable field's are its other branch's.
-  defp field_type(node, store) do
-    case Engine.resolve_node(node, store) do
-      nil ->
-        nil
-
-      %{"type" => type} when is_binary(type) ->
-        type
-
-      %{"enum" => values} when is_list(values) ->
-        listed_type(values)
-
-      %{"const" => const} ->
-        listed_type([const])
-
-      %{"oneOf" => branches} = resolved when is_list(branches) ->
-        case Derived.non_null_branch(resolved, store) do
-          %{"type" => type} when is_binary(type) -> type
-          _ -> nil
-        end
-
-      _ ->
-        nil
+  # The kind several branches' texts are read as: the one kind they all have, or nil where they differ.
+  defp agreed_kind([first | _] = kinds) do
+    cond do
+      Enum.all?(kinds, &(&1 == first)) -> if first in ["object", "array"], do: nil, else: first
+      Enum.all?(kinds, &(&1 in ["integer", "number"])) -> "number"
+      true -> nil
     end
   end
+
+  # The kind of value a field's text fills. A nullable field's is its other branch's, and that of a
+  # oneOf of several, such as choices written as constants, is the kind they all have. Values have
+  # no identity here, so `seen` holds the schemas on the way, and one that comes back to itself stops.
+  defp field_type(node, store, seen \\ []) do
+    key = is_map(node) && Values.string(node, "schema")
+
+    if key && key in seen do
+      nil
+    else
+      field_type_of(
+        Engine.resolve_node(node, store),
+        store,
+        if(key, do: [key | seen], else: seen)
+      )
+    end
+  end
+
+  defp field_type_of(nil, _store, _seen), do: nil
+  defp field_type_of(%{"type" => type}, _store, _seen) when is_binary(type), do: type
+
+  defp field_type_of(%{"enum" => values}, _store, _seen) when is_list(values),
+    do: listed_type(values)
+
+  defp field_type_of(%{"const" => const}, _store, _seen), do: listed_type([const])
+
+  defp field_type_of(%{"oneOf" => branches}, store, seen) when is_list(branches) do
+    kinds =
+      branches
+      |> Enum.filter(fn branch ->
+        case Engine.resolve_node(branch, store) do
+          nil -> false
+          each -> Map.get(each, "const", :none) != nil
+        end
+      end)
+      |> Enum.map(&field_type(&1, store, seen))
+
+    case kinds do
+      [] -> nil
+      [kind] -> kind
+      _ -> agreed_kind(kinds)
+    end
+  end
+
+  defp field_type_of(_resolved, _store, _seen), do: nil
 
   # Text from a form, read by the type it fills.
   defp read_text(raw, "integer") do
