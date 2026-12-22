@@ -68,6 +68,20 @@ defmodule FeaturevisorSchemas.FormsTest do
       "uniqueItems" => true,
       "items" => %{"type" => "array"}
     },
+    "limited" => %{
+      "hash" => "lim1",
+      "type" => "object",
+      "properties" => %{"name" => %{"type" => "string", "maxLength" => 5}},
+      "mutations" => [
+        %{
+          "key" => "paid",
+          "conditions" => [%{"attribute" => "plan", "operator" => "equals", "value" => "paid"}],
+          "operations" => [
+            %{"op" => "set", "path" => ["properties", "name", "maxLength"], "value" => 10}
+          ]
+        }
+      ]
+    },
     "loop" => %{"hash" => "o1", "oneOf" => [%{"schema" => "loop"}, %{"const" => nil}]},
     "mirror" => %{
       "hash" => "m1",
@@ -222,6 +236,27 @@ defmodule FeaturevisorSchemas.FormsTest do
     assert Handle.from_form_data(account, [{"age", "1"}, {"age", "2"}])["age"] == 2
   end
 
+  test "form data of many names is read in one pass" do
+    account = handle("account")
+    count = 30_000
+    pushed = for i <- 1..count, do: {"tags[]", "t#{i}"}
+    indexed = for i <- 0..(count - 1), do: {"tags.#{count - 1 - i}", "t#{i}"}
+
+    {time, value} = :timer.tc(fn -> Handle.from_form_data(account, pushed) end)
+    assert length(value["tags"]) == count
+    assert time < 5_000_000
+
+    # Names with an index no smaller than the number of names are left out, so a few names
+    # never fill a list of millions.
+    assert Handle.from_form_data(account, [{"tags.5000000", "x"}, {"kind", "personal"}])["tags"] ==
+             nil
+
+    {time, value} = :timer.tc(fn -> Handle.from_form_data(account, indexed) end)
+    assert length(value["tags"]) == count
+    assert hd(value["tags"]) == "t#{count - 1}"
+    assert time < 5_000_000
+  end
+
   test "issues come in the order of the form" do
     account = handle("account")
     value = %{"age" => 3, "kind" => "gold", "extra" => 1}
@@ -239,11 +274,31 @@ defmodule FeaturevisorSchemas.FormsTest do
   test "a version changes with the schema and with what its rules read" do
     {f, schemas} = schemas()
     account = FeaturevisorSchemas.get(schemas, "account")
-    version = Handle.version(account)
-    assert version == "a1"
+    limited = FeaturevisorSchemas.get(schemas, "limited")
+    parent = self()
 
-    view = Handle.with_input(account, %{}, context: %{"country" => "nl"})
-    assert Handle.version(view) == "a1"
+    assert Handle.version(account) == "a1"
+    before = Handle.version(limited)
+    stop = Handle.subscribe(limited, fn -> send(parent, :changed) end)
+    stay = Handle.subscribe(account, fn -> send(parent, :account_changed) end)
+
+    # The rules of one schema read the context, and the other's do not.
+    Featurevisor.set_context(f, %{"plan" => "paid"})
+    refute Handle.version(limited) == before
+    assert Handle.version(account) == "a1"
+    assert_received :changed
+    refute_received :account_changed
+
+    # A view's own context is part of what its rules say.
+    view = Handle.with_input(limited, %{}, context: %{"plan" => "free"})
+    assert Handle.version(view) =~ Handle.version(limited)
+    refute Handle.version(view) == Handle.version(limited)
+    assert Handle.constraints(Handle.field(view, "name")).max_length == 5
+
+    stop.()
+    stay.()
+    Featurevisor.set_context(f, %{"plan" => "free"})
+    refute_received :changed
     Featurevisor.close(f)
   end
 
