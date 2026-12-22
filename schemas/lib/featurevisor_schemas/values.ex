@@ -85,8 +85,29 @@ defmodule FeaturevisorSchemas.Values do
     do: value |> Map.from_struct() |> Map.drop([:__meta__]) |> plain(depth)
 
   # Keys become text. Where two become the same text, such as :a and "a", the text key wins, so
-  # which one is kept never depends on the order of the map.
+  # which one is kept never depends on the order of the map. A map whose keys are all text, as
+  # JSON decodes to, is walked without being rebuilt: what is already plain comes back as the
+  # same term, which a comparison of the read value with the one given settles at once.
   def plain(value, depth) when is_map(value) do
+    case :maps.fold(&plain_entry(&1, &2, &3, depth + 1), value, value) do
+      :other_keys -> plain_other_keys(value, depth)
+      plain -> plain
+    end
+  end
+
+  def plain(value, depth) when is_list(value), do: plain_list(value, depth + 1)
+  def plain(value, _depth), do: value
+
+  defp plain_entry(_key, _item, :other_keys, _depth), do: :other_keys
+
+  defp plain_entry(key, item, acc, depth) when is_binary(key) do
+    plain = plain(item, depth)
+    if plain === item, do: acc, else: :maps.put(key, plain, acc)
+  end
+
+  defp plain_entry(_key, _item, _acc, _depth), do: :other_keys
+
+  defp plain_other_keys(value, depth) do
     {texts, others} = Enum.split_with(value, fn {key, _item} -> is_binary(key) end)
 
     Map.merge(
@@ -95,8 +116,13 @@ defmodule FeaturevisorSchemas.Values do
     )
   end
 
-  def plain(value, depth) when is_list(value), do: Enum.map(value, &plain(&1, depth + 1))
-  def plain(value, _depth), do: value
+  defp plain_list([], _depth), do: []
+
+  defp plain_list([item | rest] = list, depth) do
+    plain = plain(item, depth)
+    tail = plain_list(rest, depth)
+    if plain === item and tail === rest, do: list, else: [plain | tail]
+  end
 
   # The length of a string in code points, as the rules count it. String.length counts graphemes.
   # An invalid byte counts as one character.

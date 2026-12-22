@@ -28,7 +28,7 @@ defmodule FeaturevisorSchemas.Handle do
   # The most schemas a form starts through, one inside another.
   @max_reference_depth 128
 
-  defstruct [:schemas, :key, :path, :view, options: %{}, form: %{}, steps: []]
+  defstruct [:schemas, :key, :view, options: %{}, form: %{}, steps: []]
 
   @typedoc "A handle. Read it through this module's functions, since its fields may change."
   @type t :: %__MODULE__{}
@@ -41,7 +41,6 @@ defmodule FeaturevisorSchemas.Handle do
       options: options,
       form: Messages.form_messages(options[:messages]),
       steps: steps,
-      path: Paths.format(steps),
       view: view
     }
   end
@@ -52,7 +51,7 @@ defmodule FeaturevisorSchemas.Handle do
 
   @doc "The field's path in its schema, such as `address.city` or `items[].name`, or empty for the schema."
   @spec path(t()) :: String.t()
-  def path(%__MODULE__{path: path}), do: path
+  def path(%__MODULE__{steps: steps}), do: Paths.format(steps)
 
   @doc "Its own key in the object it sits in, such as `city`, or empty for the schema itself."
   @spec name(t()) :: String.t()
@@ -382,7 +381,7 @@ defmodule FeaturevisorSchemas.Handle do
       %{}
     else
       saved = if is_nil(saved), do: :undefined, else: plain(saved)
-      above = if handle.path == "", do: [handle.key], else: []
+      above = if path(handle) == "", do: [handle.key], else: []
       start = fn values -> handle |> with_input(values, options) |> start(saved, above) end
 
       values =
@@ -866,7 +865,7 @@ defmodule FeaturevisorSchemas.Handle do
           params =
             if handle.steps == [],
               do: %{"schema" => handle.key},
-              else: %{"schema" => handle.key, "field" => handle.path}
+              else: %{"schema" => handle.key, "field" => path(handle)}
 
           Engine.report(run, Engine.position([], Messages.lookup()), "schemaNotFound", params)
 

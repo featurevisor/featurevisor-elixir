@@ -68,7 +68,8 @@ defmodule FeaturevisorSchemas.Views do
     properties ++ items ++ additional ++ branches
   end
 
-  # A copy of a node with each child mapped.
+  # A node with each child mapped, which is the node itself when every child maps to itself, so a
+  # view copies only what a mutation, a read, a reference or a changed child changes.
   def map_children(node, map) do
     node
     |> map_properties(map)
@@ -83,24 +84,30 @@ defmodule FeaturevisorSchemas.Views do
         node
 
       properties ->
-        Map.put(
-          node,
-          "properties",
-          Map.new(properties, fn {key, child} -> {key, map.(child, key, nil)} end)
-        )
+        mapped = :maps.map(fn key, child -> map.(child, key, nil) end, properties)
+        if mapped === properties, do: node, else: Map.put(node, "properties", mapped)
     end
   end
 
   defp map_one(node, map, keyword, many) do
-    if is_map(node[keyword]),
-      do: Map.put(node, keyword, map.(node[keyword], nil, many)),
-      else: node
+    child = node[keyword]
+
+    if is_map(child) do
+      mapped = map.(child, nil, many)
+      if mapped === child, do: node, else: Map.put(node, keyword, mapped)
+    else
+      node
+    end
   end
 
   defp map_branches(node, map) do
     case Values.list(node, "oneOf") do
-      nil -> node
-      branches -> Map.put(node, "oneOf", Enum.map(branches, &map.(&1, nil, nil)))
+      nil ->
+        node
+
+      branches ->
+        mapped = Enum.map(branches, &map.(&1, nil, nil))
+        if mapped === branches, do: node, else: Map.put(node, "oneOf", mapped)
     end
   end
 

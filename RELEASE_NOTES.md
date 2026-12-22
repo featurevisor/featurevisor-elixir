@@ -31,6 +31,11 @@ API changes of the schemas package, new in this release:
 - `Handle.searchable?/1` is `Handle.can_search?/1`, with no alias, and `Constraints.step` is typed as a number like `min` and `max`.
 - A schema key the datafile does not have leaves nothing behind per key beyond the bounded record of diagnostics already told.
 
+Faster, with the same answers:
+
+- Validation reads a value that is already plain, as JSON decodes to, without rebuilding it, counts text in code points only when its bytes do not settle `minLength` and `maxLength`, finds that an object's required keys are all there without working them out, and walks objects and lists without building lists of pairs.
+- Reading a value for `trim` and `blank`, matching a node's mutations, a view's copy of a schema, a handle's path text and the wording of an issue each do only what the value or the schema needs. A mutation's conditions are matched once for a node and a value in one validation, where reading and judging each matched them.
+
 New:
 
 - A package's evaluation reads values with `Featurevisor.PackageEvaluationScope.read/2`, the attribute, global variable or feature's variable a condition's `valueFrom` reads, in the same session and with the entry as what asked. It answers `{:ok, value}`, with `{:ok, nil}` for a null, or `:error` for none. A read that fails fails the whole of `evaluate` and only itself in `read`.

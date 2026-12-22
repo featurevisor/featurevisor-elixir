@@ -444,15 +444,23 @@ defmodule FeaturevisorSchemas.Engine do
 
     min_length = number_at(node, "minLength")
     max_length = number_at(node, "maxLength")
-    length = if min_length || max_length, do: Values.length_of(value)
+
+    # Code points lie between a quarter of the bytes, rounded up, and all of them, so they are
+    # counted only when that does not settle both limits.
+    bytes = byte_size(value)
+
+    length =
+      if (is_number(min_length) and min_length > div(bytes + 3, 4)) or
+           (is_number(max_length) and max_length < bytes),
+         do: Values.length_of(value)
 
     run =
-      if min_length && length < min_length,
+      if is_integer(length) and is_number(min_length) and length < min_length,
         do: report(run, at, "minLength", %{"minLength" => min_length, "length" => length}),
         else: run
 
     run =
-      if max_length && length > max_length,
+      if is_integer(length) and is_number(max_length) and length > max_length,
         do: report(run, at, "maxLength", %{"maxLength" => max_length, "length" => length}),
         else: run
 
@@ -562,13 +570,15 @@ defmodule FeaturevisorSchemas.Engine do
         run
       end
 
-    items = Map.fetch(node, "items")
+    validate_items(value, :maps.find("items", node), 0, run, at)
+  end
 
-    value
-    |> Enum.with_index()
-    |> Enum.reduce(run, fn {item, index}, run ->
-      position = child_position(at, index, "[]", at.around)
+  defp validate_items([], _items, _index, run, _at), do: run
 
+  defp validate_items([item | rest], items, index, run, at) do
+    position = child_position(at, index, "[]", at.around)
+
+    run =
       case items do
         {:ok, node} ->
           validate_node(node, item, run, position)
@@ -580,7 +590,8 @@ defmodule FeaturevisorSchemas.Engine do
         :error ->
           run
       end
-    end)
+
+    validate_items(rest, items, index + 1, run, at)
   end
 
   # The index of the first item that repeats an earlier one, or nil, in one pass over the list
@@ -659,55 +670,89 @@ defmodule FeaturevisorSchemas.Engine do
     properties = map_at(node, "properties")
     additional = :maps.get("additionalProperties", node, :absent)
 
-    # Each key the object requires must be there, whatever properties holds.
+    # Each key the object requires must be there, whatever properties holds. A list of required
+    # keys that are all there, which is the usual, needs nothing worked out.
     run =
-      node
-      |> required_keys(value)
-      |> Enum.reduce(run, fn {key, dependent_on}, run ->
-        field = Values.child(properties, key)
+      if all_present?(node, value),
+        do: run,
+        else: report_required(node, value, run, at, properties)
 
-        # What does not apply is never asked for.
-        if Map.has_key?(value, key) or Values.child(field, "excluded") == true do
-          run
-        else
-          found = written_lookup(at)
-          found = %{found | mpath: found.mpath ++ [key]}
-          report_missing(run, written(at) ++ [key], key, found, field, dependent_on)
-        end
-      end)
+    :maps.fold(
+      fn key, child, run ->
+        validate_field(key, child, run, at, node, value, properties, additional)
+      end,
+      run,
+      value
+    )
+  end
 
-    Enum.reduce(value, run, fn {key, child}, run ->
-      cond do
-        properties && Map.has_key?(properties, key) ->
-          validate_node(properties[key], child, run, child_position(at, key, key, value))
+  defp all_present?(node, value) do
+    case node do
+      %{"dependentRequired" => _} -> false
+      %{"required" => keys} when is_list(keys) -> all_keys?(keys, value)
+      %{"required" => _} -> false
+      _ -> true
+    end
+  end
 
-        additional == true ->
-          run
+  defp all_keys?([], _value), do: true
 
-        is_map(additional) ->
-          validate_node(additional, child, run, child_position(at, key, "*", value))
+  defp all_keys?([key | rest], value),
+    do: :erlang.is_map_key(key, value) and all_keys?(rest, value)
 
-        # Anything but true or a schema, false included, takes no key beyond properties.
-        properties || additional != :absent ->
-          # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
-          report(
-            run,
-            position(written(at) ++ [key], untitled(at)),
-            "additionalProperties",
-            %{
-              "key" => key
-            }
-          )
+  defp report_required(node, value, run, at, properties) do
+    node
+    |> required_keys(value)
+    |> Enum.reduce(run, fn {key, dependent_on}, run ->
+      field = Values.child(properties, key)
 
-        not Values.primitive?(child) ->
-          # Without properties or additionalProperties, an object is flat.
-          params = %{"type" => "primitive", "received" => Values.kind_of(child)}
-          report(run, position(written(at) ++ [key], untitled(at)), "type", params)
-
-        true ->
-          run
+      # What does not apply is never asked for.
+      if Map.has_key?(value, key) or Values.child(field, "excluded") == true do
+        run
+      else
+        found = written_lookup(at)
+        found = %{found | mpath: found.mpath ++ [key]}
+        report_missing(run, written(at) ++ [key], key, found, field, dependent_on)
       end
     end)
+  end
+
+  defp validate_field(key, child, run, at, _node, value, properties, additional) do
+    case properties && :maps.find(key, properties) do
+      {:ok, field} ->
+        validate_node(field, child, run, child_position(at, key, key, value))
+
+      _ ->
+        validate_extra(key, child, run, at, value, properties, additional)
+    end
+  end
+
+  defp validate_extra(key, child, run, at, value, properties, additional) do
+    cond do
+      additional == true ->
+        run
+
+      is_map(additional) ->
+        validate_node(additional, child, run, child_position(at, key, "*", value))
+
+      # Anything but true or a schema, false included, takes no key beyond properties.
+      properties || additional != :absent ->
+        # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
+        report(
+          run,
+          position(written(at) ++ [key], untitled(at)),
+          "additionalProperties",
+          %{"key" => key}
+        )
+
+      not Values.primitive?(child) ->
+        # Without properties or additionalProperties, an object is flat.
+        params = %{"type" => "primitive", "received" => Values.kind_of(child)}
+        report(run, position(written(at) ++ [key], untitled(at)), "type", params)
+
+      true ->
+        run
+    end
   end
 
   defp type_matches?("string", value), do: is_binary(value)
@@ -990,8 +1035,37 @@ defmodule FeaturevisorSchemas.Engine do
 
   def mutations?(node), do: match?([_ | _], list_at(node, "mutations"))
 
-  # Which of a node's mutations match the value at it, as a list of indexes.
+  @matched_key {__MODULE__, :matched}
+  @max_matched 32
+
+  # Which of a node's mutations match the value at it, as a list of indexes. Reading a value and
+  # judging it ask for the same node and value, so what was answered is kept, a few entries, for
+  # the evaluation in this process that asked, and forgotten with `forget_matched/0`.
   def matching_mutations(node, value, match) do
+    remembered = Process.get(@matched_key, [])
+
+    case Enum.find(remembered, fn {m, n, v, _matched} ->
+           m === match and n === node and v === value
+         end) do
+      {_m, _n, _v, matched} ->
+        matched
+
+      nil ->
+        matched = match_mutations(node, value, match)
+
+        Process.put(
+          @matched_key,
+          Enum.take([{match, node, value, matched} | remembered], @max_matched)
+        )
+
+        matched
+    end
+  end
+
+  @doc false
+  def forget_matched, do: Process.delete(@matched_key)
+
+  defp match_mutations(node, value, match) do
     # input reads the value at this node, so a mutation in address reads the address's own fields.
     reader = input_reader(value)
 

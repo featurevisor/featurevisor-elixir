@@ -285,7 +285,9 @@ defmodule FeaturevisorSchemas.Messages do
       code == "enum" and not Map.has_key?(params, "options") and
         not Map.has_key?(params, "titles")
 
-    form = get_in(sources.form, [Enum.join(lookup.mpath, @separator), code])
+    form =
+      if map_size(sources.form) > 0,
+        do: get_in(sources.form, [Enum.join(lookup.mpath, @separator), code])
 
     ((wording?(form) and fits?(form, listless)) && apply_message(form, params, sources.info)) ||
       ((template = schema_message(code, lookup, listless)) && fill(template, params)) ||
@@ -294,6 +296,8 @@ defmodule FeaturevisorSchemas.Messages do
          apply_message(app, params, sources.info)) ||
       default_message(code, params, path, lookup.mpath)
   end
+
+  defp schema_message(_code, %{scopes: []}, _listless), do: nil
 
   defp schema_message(code, lookup, listless) do
     Enum.find_value(lookup.scopes, fn {messages, base} ->

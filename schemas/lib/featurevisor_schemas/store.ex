@@ -65,7 +65,11 @@ defmodule FeaturevisorSchemas.Store do
   # nothing on its own, such as a field's description.
   def read(store, schema, context, fun) do
     store.api.read.(request(schema, context), fn scope ->
-      fun.(scope.context, matcher(scope), reader(scope))
+      try do
+        fun.(scope.context, matcher(scope), reader(scope))
+      after
+        Engine.forget_matched()
+      end
     end)
   end
 
@@ -85,6 +89,7 @@ defmodule FeaturevisorSchemas.Store do
       evaluate(store, schema, context, fun, outcome)
     after
       Process.delete(outcome)
+      Engine.forget_matched()
     end
   end
 

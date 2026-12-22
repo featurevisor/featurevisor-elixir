@@ -105,6 +105,17 @@ defmodule FeaturevisorSchemas.Reading do
   defp read_at(reading, _node, value, _depth) when value in [:undefined, nil],
     do: {value, reading}
 
+  # Text, a number or a boolean under a node with no reference, no oneOf and no mutations is read
+  # as given, or trimmed where the node says so, with nothing more to walk.
+  defp read_at(reading, node, value, _depth)
+       when is_map(node) and (is_binary(value) or is_number(value) or is_boolean(value)) and
+              not is_map_key(node, "schema") and not is_map_key(node, "oneOf") and
+              not is_map_key(node, "mutations") do
+    if is_binary(value) and :maps.get("trim", node, nil) == true,
+      do: {Values.trim(value), reading},
+      else: {value, reading}
+  end
+
   # It was read before it was judged, so the mutations that match it now are those that did.
   defp read_at(%{settling: true} = reading, node, value, depth),
     do: under(reading, reading.adjust.(node, value), value, depth)
@@ -220,16 +231,24 @@ defmodule FeaturevisorSchemas.Reading do
   defp fields(reading, node, value, depth) do
     properties = Values.map(node, "properties")
 
-    Enum.reduce(value, {value, reading}, fn {key, given}, {copy, reading} ->
-      field =
-        if properties && Map.has_key?(properties, key),
-          do: properties[key],
-          else: Map.get(node, "additionalProperties")
+    :maps.fold(
+      fn key, given, {copy, reading} ->
+        field = field_of(properties, node, key)
 
-      if is_map(field),
-        do: field(reading, field, key, given, copy, depth),
-        else: {copy, reading}
-    end)
+        if is_map(field),
+          do: field(reading, field, key, given, copy, depth),
+          else: {copy, reading}
+      end,
+      {value, reading},
+      value
+    )
+  end
+
+  defp field_of(properties, node, key) do
+    case properties && :maps.find(key, properties) do
+      {:ok, field} -> field
+      _ -> Map.get(node, "additionalProperties")
+    end
   end
 
   defp field(reading, field, key, given, copy, depth) do
