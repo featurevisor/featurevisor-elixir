@@ -87,7 +87,17 @@ defmodule FeaturevisorSchemas.Store do
   # What a Schemas instance reads through its Featurevisor instance: the module
   # API, the datafile's schemas by entry, and the owner's table.
 
-  alias FeaturevisorSchemas.{Derived, Engine, Messages, Paths, Reading, Values, Variants, Views}
+  alias FeaturevisorSchemas.{
+    Dependents,
+    Derived,
+    Engine,
+    Messages,
+    Paths,
+    Reading,
+    Values,
+    Variants,
+    Views
+  }
 
   @section "schemas"
   # How many diagnostics a store remembers having told, before it tells them again.
@@ -535,7 +545,7 @@ defmodule FeaturevisorSchemas.Store do
   # change of a field, and nothing else does, so it is worked out when first asked for.
   def dependents(store, key, root) do
     remembered(store, {:dependents, key}, key, root, fn root ->
-      Views.dependents_of(locate(store, root, []).node, store)
+      Dependents.dependents_of(locate(store, root, []).node, store)
     end)
   end
 

@@ -41,6 +41,19 @@ defmodule FeaturevisorSchemas.ConformanceTest do
   defp issues_of({:ok, _value}), do: []
   defp issues_of({:error, issues}), do: issues
 
+  # The schema diagnostics received since last asked, sorted.
+  defp told(found) do
+    receive do
+      {:told, %{code: "schema_" <> _ = code, level: level, details: details}} ->
+        told([canonical(%{"level" => level, "code" => code, "details" => details}) | found])
+
+      {:told, _other} ->
+        told(found)
+    after
+      0 -> Enum.sort(found)
+    end
+  end
+
   defp received_diagnostics(codes) do
     receive do
       {:diagnostic, code} -> received_diagnostics([code | codes])
@@ -94,10 +107,15 @@ defmodule FeaturevisorSchemas.ConformanceTest do
           path: source["path"],
           reads: Map.get(source, "reads", []),
           message: source["message"],
-          lookup: fn value, _info ->
-            ask.(source["key"], value)
-            if source["finds"], do: {:ok, %{}}, else: :error
-          end
+          # One that says nothing of finding only searches.
+          search: if(source["finds"] == nil, do: fn _query, _info -> {:ok, []} end),
+          lookup:
+            if(source["finds"] != nil,
+              do: fn value, _info ->
+                ask.(source["key"], value)
+                if source["finds"], do: {:ok, %{}}, else: :error
+              end
+            )
         }
       end
 
@@ -146,6 +164,7 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       label = canonical(test_case)
       assert by_open_key(issues) == by_open_key(test_case["issues"]), label
       assert asked([]) == test_case["asked"] |> Enum.map(&canonical/1) |> Enum.sort(), label
+      assert Enum.sort(Handle.reads(form)) == Enum.sort(test_case["reads"]), label
 
       for {path, wanted} <- test_case["dependents"],
           do: assert(Handle.dependents(form, path) == wanted, label)
@@ -784,6 +803,51 @@ defmodule FeaturevisorSchemas.ConformanceTest do
 
       assert {path, Enum.sort(Handle.dependents(handle, path))} ==
                {path, Enum.sort(dependents)}
+    end
+  end
+
+  # Telemetry counts schema failures by code and details, so every SDK words both alike.
+  test "a built datafile tells diagnostics as JavaScript does" do
+    %{"cases" => cases, "context" => context, "first" => first, "second" => second} =
+      @expected["diagnostics"]
+
+    assert cases != []
+
+    for %{"schema" => schema, "value" => value} = test_case <- cases do
+      test_process = self()
+
+      f =
+        Featurevisor.create_featurevisor(
+          datafile: Jason.encode!(first),
+          context: context,
+          log_level: :debug,
+          on_diagnostic: fn diagnostic -> send(test_process, {:told, diagnostic}) end
+        )
+
+      schemas = FeaturevisorSchemas.create(f)
+
+      validate = fn ->
+        told([])
+        result = FeaturevisorSchemas.validate(schemas, schema, value)
+        {result, told([])}
+      end
+
+      sorted = fn items -> items |> Enum.map(&canonical/1) |> Enum.sort() end
+
+      {result, told_first} = validate.()
+      assert {schema, told_first} == {schema, sorted.(test_case["first"])}
+
+      issues = result |> issues_of() |> Enum.map(&portable(&1, true)) |> Enum.sort()
+      assert {schema, issues} == {schema, sorted.(test_case["issues"])}
+
+      {_, told_again} = validate.()
+      assert {schema, told_again} == {schema, sorted.(test_case["again"])}
+
+      Featurevisor.set_datafile(f, Jason.encode!(second))
+      {_, told_renewed} = validate.()
+      assert {schema, told_renewed} == {schema, sorted.(test_case["renewed"])}
+
+      Featurevisor.close(f)
     end
   end
 

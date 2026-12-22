@@ -619,26 +619,54 @@ defmodule FeaturevisorSchemas.Views do
 
   # A dot path, as conditions and entries write the fields they read, from a node's path, written
   # as `field` takes paths, a key quoted where a path would read it otherwise.
-  defp join_dots(at, ""), do: at
+  def join_dots(at, ""), do: at
 
-  defp join_dots(at, path),
+  def join_dots(at, path),
     do: path |> String.split(".") |> Enum.reduce(at, &Paths.join_key(&2, &1))
 
+  def holds_object?(field, store) do
+    target =
+      if is_map(field) and is_binary(field["schema"]),
+        do: Engine.reference_of(field, store),
+        else: field
+
+    is_map(target) and
+      (target["type"] == "object" or is_map(target["properties"]) or is_list(target["oneOf"]))
+  end
+
   # A path relative to a node, which may be the node's own or start at its items, joined to the node's.
-  defp placed(at, ""), do: at
-  defp placed(at, "[" <> _ = path), do: at <> path
-  defp placed(at, path), do: join_read(at, path)
+  def placed(at, ""), do: at
+  def placed(at, "[" <> _ = path), do: at <> path
+  def placed(at, path), do: join_read(at, path)
+
+  # The operations that write one item into a list.
+  @adds_item ["append", "prepend", "appendUnique"]
 
   # The part of a node that a mutation's operation writes, as %{at, owner, before, rest, part,
   # past}: the field it writes into relative to the mutation's node, the object that field
   # sits in, what the field's node holds where nothing matches, the path left inside it, the
   # node as the operation writes it, and the schemas its path goes past, each with the field
-  # that references it.
+  # that references it. in_branch says the field is one branch's of the object's oneOf, so
+  # choosing another takes it away.
   defp written_by(operation, node, store) do
     path = operation["path"]
-    state = walk_written(path, %{at: "", owner: nil, before: node, past: [], index: 0}, store)
+
+    start = %{
+      at: "",
+      owner: nil,
+      before: node,
+      past: [],
+      index: 0,
+      entered: false,
+      in_branch: false
+    }
+
+    state = walk_written(path, start, store)
     rest = Enum.drop(path, state.index)
-    part = Enum.reduce(Enum.reverse(rest), Map.get(operation, "value", :undefined), &wrap_part/2)
+    value = Map.get(operation, "value", :undefined)
+    # These write one item into a list, where the others write what their path names.
+    value = if operation["op"] in @adds_item, do: [value], else: value
+    part = Enum.reduce(Enum.reverse(rest), value, &wrap_part/2)
     %{state | past: Enum.reverse(state.past)} |> Map.merge(%{rest: rest, part: part})
   end
 
@@ -662,7 +690,9 @@ defmodule FeaturevisorSchemas.Views do
             | owner: state.at,
               at: Paths.join_key(state.at, next),
               before: before,
-              index: index + 2
+              index: index + 2,
+              in_branch: state.entered,
+              entered: false
           },
           store
         )
@@ -672,15 +702,22 @@ defmodule FeaturevisorSchemas.Views do
 
         walk_written(
           path,
-          %{state | at: state.at <> "[]", before: before, index: index + 1},
+          %{
+            state
+            | at: state.at <> "[]",
+              before: before,
+              index: index + 1,
+              in_branch: false,
+              entered: false
+          },
           store
         )
 
-      part == "oneOf" and is_integer(next) ->
-        # A branch's fields sit where the node's do.
+      part == "oneOf" and is_integer(next) and index + 2 < length(path) ->
+        # A branch's fields sit where the node's do. A whole branch is a change to the list.
         branches = Values.child(state.before, "oneOf")
         before = if is_list(branches), do: Enum.at(branches, next)
-        walk_written(path, %{state | before: before, index: index + 2}, store)
+        walk_written(path, %{state | before: before, index: index + 2, entered: true}, store)
 
       true ->
         state
@@ -723,8 +760,8 @@ defmodule FeaturevisorSchemas.Views do
   end
 
   # The object around the field an operation writes into, whose fields a lookup there reads.
-  defp owner_of(_at, %{owner: nil}, owner), do: owner
-  defp owner_of(at, %{owner: written}, _owner), do: placed(at, written)
+  def owner_of(_at, %{owner: nil}, owner), do: owner
+  def owner_of(at, %{owner: written}, _owner), do: placed(at, written)
 
   # The fields, relative to a node, that its rules read beside the one they judge: those the
   # conditions of its mutations and issues name, those that bring others through
@@ -820,413 +857,12 @@ defmodule FeaturevisorSchemas.Views do
 
   defp visit_reads(_current, _at, _seen, _owner, _store, reads), do: reads
 
-  defp child_at(at, nil, "[]"), do: at <> "[]"
-  defp child_at(at, nil, "*"), do: join_read(at, "*")
-  defp child_at(at, nil, nil), do: at
-  defp child_at(at, name, _many), do: Paths.join_key(at, name)
-
-  defp child_owner(at, name, many, owner), do: if(name != nil or many == "*", do: at, else: owner)
-
-  # The names a value lists, a string, strings, or the lists of a map, for a change to what is required.
-  defp names_in(value, into) when is_binary(value),
-    do: if(value in into, do: into, else: into ++ [value])
-
-  defp names_in(value, into) when is_list(value), do: Enum.reduce(value, into, &names_in/2)
-
-  defp names_in(value, into) when is_map(value),
-    do: value |> Map.values() |> Enum.reduce(into, &names_in/2)
-
-  defp names_in(_value, into), do: into
-
-  # The keywords that list an object's fields, so a change to one changes those fields rather than the object.
-  @lists_fields ["required", "dependentRequired"]
-
-  # The fields, relative to a node, that one of its mutation's operations changes: the field it
-  # writes into, or for a change to what that object requires, every field it names. One that
-  # sets or removes a whole list changes every field the list can hold too, whether the node,
-  # another mutation or a schema it reaches into put it there.
-  defp changed_fields(operation, written, listed, store) do
-    keyword = List.first(written.rest)
-
-    if keyword in @lists_fields do
-      names = names_in(Map.get(operation, "value"), [])
-
-      names =
-        if operation["op"] in ["set", "remove"] do
-          names = names_in(Values.child(written.before, keyword), names)
-          names = Enum.reduce(listed.(written.at, keyword), names, &names_in/2)
-
-          # A change to one use of a schema comes after the schema's own, so it undoes those too.
-          for %{at: from, node: node} <- written.past,
-              %{operation: other, written: other_written} <- writes_of(node, store),
-              placed(from, other_written.at) == written.at and
-                List.first(other_written.rest) == keyword,
-              reduce: names,
-              do: (names -> names_in(Map.get(other, "value"), names))
-        else
-          names
-        end
-
-      Enum.map(names, &Paths.join_key(written.at, &1))
-    else
-      if written.at == "", do: [], else: [written.at]
-    end
-  end
-
-  # Which fields, relative to a node, to validate again when another changes: for each field
-  # the conditions of a mutation or an issue entry read, at any depth and through references,
-  # the fields that mutation changes and the field that entry reports at, whether its
-  # conditions match now or not, as reads_of writes paths. An entry's params read too, since
-  # its message words what they read. An entry also waits while a field it reads is malformed,
-  # so what can change that field's rules changes the entry's answer, and any rule reads an
-  # excluded field as absent. Answers a map from a read to the fields to validate again, in
-  # the order they were found.
-  def dependents_of(node, store) do
-    state = %{keys: [], index: %{}, entries: [], hides: [], rewritten: []}
-    state = visit_dependents(node, "", [], nil, store, state)
-    state = optionals(state, node, "", [], store)
-    # Entries judge no shape themselves, so one pass over what the rest can change is enough.
-    shaped = Enum.reverse(state.keys)
-    state = Enum.reduce(Enum.reverse(state.entries), state, &settle_entry(&1, &2, shaped))
-    close_hides(state, -1)
-  end
-
-  # An optional object left with no values once read is not there, so each field inside one
-  # decides whether its own fields are asked for, at every depth.
-  defp optionals(state, current, at, seen, store) when is_map(current) do
-    case current["schema"] do
-      key when is_binary(key) ->
-        if key in seen,
-          do: state,
-          else: optionals(state, Engine.reference_of(current, store), at, [key | seen], store)
-
-      _ ->
-        Enum.reduce(children(current), state, fn {child, name, many}, state ->
-          path = child_read(at, name, many)
-
-          # An object the parent always requires is there whatever its fields hold, so they decide
-          # nothing about it, unless a mutation can change what the parent requires.
-          always =
-            is_list(current["required"]) and name in current["required"] and
-              at not in state.rewritten and not Derived.takes_null?(child, store)
-
-          state =
-            if name && not always && holds_object?(child, store) do
-              fields =
-                child
-                |> own_fields(seen, store, ordered())
-                |> listed()
-                |> Enum.map(&Paths.join_key(path, &1))
-
-              reads = child |> inside(path, seen, store, ordered()) |> listed()
-
-              Enum.reduce(for(read <- reads, field <- fields, do: {read, field}), state, fn
-                {read, field}, state -> add(state, read, field)
-              end)
-            else
-              state
-            end
-
-          optionals(state, child, path, seen, store)
-        end)
-    end
-  end
-
-  defp optionals(state, _current, _at, _seen, _store), do: state
-
-  defp child_read(at, name, many) do
-    cond do
-      name -> Paths.join_key(at, name)
-      many == "[]" -> at <> "[]"
-      many -> join_read(at, many)
-      true -> at
-    end
-  end
-
-  defp holds_object?(field, store) do
-    target =
-      if is_map(field) and is_binary(field["schema"]),
-        do: Engine.reference_of(field, store),
-        else: field
-
-    is_map(target) and
-      (target["type"] == "object" or is_map(target["properties"]) or is_list(target["oneOf"]))
-  end
-
-  defp own_fields(current, seen, store, found) when is_map(current) do
-    case current["schema"] do
-      key when is_binary(key) ->
-        if key in seen,
-          do: found,
-          else: own_fields(Engine.reference_of(current, store), [key | seen], store, found)
-
-      _ ->
-        # A key `required` lists alone decides whether the object is there, as a property does.
-        names =
-          Map.keys(Values.map(current, "properties") || %{}) ++
-            if(is_list(current["required"]), do: current["required"], else: [])
-
-        found = names |> Enum.sort() |> Enum.reduce(found, &note(&2, &1))
-
-        if is_list(current["oneOf"]),
-          do: Enum.reduce(current["oneOf"], found, &own_fields(&1, seen, store, &2)),
-          else: found
-    end
-  end
-
-  defp own_fields(_current, _seen, _store, found), do: found
-
-  defp inside(current, at, seen, store, found) when is_map(current) do
-    case current["schema"] do
-      key when is_binary(key) ->
-        if key in seen,
-          do: found,
-          else: inside(Engine.reference_of(current, store), at, [key | seen], store, found)
-
-      _ ->
-        Enum.reduce(children(current), found, fn {child, name, many}, found ->
-          path = child_read(at, name, many)
-          found = if name || many, do: note(found, path), else: found
-          inside(child, path, seen, store, found)
-        end)
-    end
-  end
-
-  defp inside(_current, _at, _seen, _store, found), do: found
-
-  # What is gathered in the order first met, told apart by a set, so a large group costs what it
-  # holds: {newest first, set}.
-  defp ordered, do: {[], MapSet.new()}
-
-  defp note({found, set} = ordered, item),
-    do: if(item in set, do: ordered, else: {[item | found], MapSet.put(set, item)})
-
-  defp listed({found, _set}), do: Enum.reverse(found)
-
-  defp add(state, read, target) when target == "" or read == target, do: state
-
-  defp add(state, read, target) do
-    case state.index do
-      %{^read => targets} ->
-        %{state | index: %{state.index | read => note(targets, target)}}
-
-      _ ->
-        %{
-          state
-          | keys: [read | state.keys],
-            index: Map.put(state.index, read, note(ordered(), target))
-        }
-    end
-  end
-
-  defp settle_entry(%{reads: reads, target: target}, state, shaped) do
-    state = Enum.reduce(reads, state, &add(&2, &1, target))
-
-    Enum.reduce(shaped, state, fn changed, state ->
-      {_, targets} = state.index[changed]
-
-      if Enum.any?(reads, &(&1 in targets)),
-        do: add(state, changed, target),
-        else: state
-    end)
-  end
-
-  # Rules read an excluded field as absent, so what decides that decides what they answer too,
-  # through as many fields as exclude one another in turn.
-  defp close_hides(%{hides: []} = state, _before), do: index_of(state)
-
-  defp close_hides(state, before) do
-    size =
-      state.index |> Map.values() |> Enum.map(fn {_, set} -> MapSet.size(set) end) |> Enum.sum()
-
-    if size == before do
-      index_of(state)
-    else
-      state =
-        Enum.reduce(Enum.reverse(state.hides), state, fn %{by: by, field: field}, state ->
-          Enum.reduce(Enum.reverse(state.keys), state, fn read, state ->
-            if read == field or String.starts_with?(read, field <> ".") or
-                 String.starts_with?(read, field <> "[]"),
-               do: Enum.reduce(listed(state.index[read]), state, &add(&2, by, &1)),
-               else: state
-          end)
-        end)
-
-      close_hides(state, size)
-    end
-  end
-
-  defp index_of(state),
-    do: Map.new(state.index, fn {read, targets} -> {read, listed(targets)} end)
-
-  defp visit_dependents(current, at, seen, owner, store, state) when is_map(current) do
-    join = &join_dots(at, &1)
-
-    state =
-      if owner == nil,
-        do: state,
-        else:
-          for(
-            keyword <- Keywords.read_keywords(current),
-            path <- Keywords.inputs_of_source(current[keyword]),
-            reduce: state,
-            do: (state -> add(state, join_dots(owner, path), at))
-          )
-
-    writes = writes_of(current, store)
-
-    listed = fn field, keyword ->
-      for %{written: written, operation: operation} <- writes,
-          written.at == field and List.first(written.rest) == keyword,
-          do: Map.get(operation, "value")
-    end
-
-    state =
-      Enum.reduce(writes, state, fn %{mutation: mutation, operation: operation, written: written},
-                                    state ->
-        fields = changed_fields(operation, written, listed, store)
-        # A field written whole is excluded, or not, as what is written says.
-        excludes = written.rest == [] or Values.own(written.part, "excluded") != :undefined
-
-        # The places whose `required` a mutation writes, and those it writes whole, which can
-        # change what an object always requires.
-        state =
-          if written.rest == [] or List.first(written.rest) == "required",
-            do: %{state | rewritten: [placed(at, written.at) | state.rewritten]},
-            else: state
-
-        state =
-          for path <- inputs_of(mutation["conditions"]),
-              field <- fields,
-              reduce: state do
-            state ->
-              state = add(state, join.(path), placed(at, field))
-
-              if excludes,
-                do: %{state | hides: [%{by: join.(path), field: placed(at, field)} | state.hides]},
-                else: state
-          end
-
-        # What it writes reads once the mutation matches, as what the node holds does.
-        visit_dependents(
-          written.part,
-          placed(at, written.at),
-          seen,
-          owner_of(at, written, owner),
-          store,
-          state
-        )
-      end)
-
-    state = entries_of(current, join, at, state)
-    state = variant_dependents(current, at, store, state)
-
-    state =
-      case Values.map(current, "dependentRequired") do
-        nil ->
-          state
-
-        dependent ->
-          for {trigger, listed} <- dependent,
-              name <- names_in(listed, []),
-              reduce: state,
-              do: (state -> add(state, Paths.join_key(at, trigger), Paths.join_key(at, name)))
-      end
-
-    state =
-      case current["schema"] do
-        key when is_binary(key) ->
-          if key in seen,
-            do: state,
-            else:
-              visit_dependents(
-                Engine.reference_of(current, store),
-                at,
-                [key | seen],
-                owner,
-                store,
-                state
-              )
-
-        _ ->
-          state
-      end
-
-    Enum.reduce(children(current), state, fn {child, name, many}, state ->
-      visit_dependents(
-        child,
-        child_at(at, name, many),
-        seen,
-        child_owner(at, name, many, owner),
-        store,
-        state
-      )
-    end)
-  end
-
-  defp visit_dependents(_current, _at, _seen, _owner, _store, state), do: state
-
-  defp entries_of(current, join, at, state) do
-    for entry <- Values.list(current, "issues") || [], is_map(entry), reduce: state do
-      state ->
-        target = if is_binary(entry["path"]), do: join.(entry["path"]), else: at
-        reads = Enum.map(inputs_of(entry["conditions"]), join)
-
-        reads =
-          reads ++
-            for(
-              {_name, param} <- Values.map(entry, "params") || %{},
-              path <- Keywords.inputs_of_source(param),
-              do: join.(path)
-            )
-
-        %{state | entries: [%{reads: reads, target: target} | state.entries]}
-    end
-  end
-
-  # Choosing another variant takes away the fields of the one before.
-  defp variant_dependents(current, at, store, state) do
-    case Variants.variants_of(current, store) do
-      nil ->
-        state
-
-      variants ->
-        by = Paths.join_key(at, variants.key)
-
-        for branch <- variants.branches,
-            name <- Map.keys(branch.node["properties"]),
-            reduce: state do
-          state ->
-            state = add(state, by, Paths.join_key(at, name))
-
-            if name == variants.key,
-              do: state,
-              else: %{state | hides: [%{by: by, field: Paths.join_key(at, name)} | state.hides]}
-        end
-    end
-  end
-
-  # A path as reads_of writes it, with [] for every index.
-  def canonical_read(steps) do
-    steps
-    |> Enum.map(fn
-      {:index, _index} -> :items
-      step -> step
-    end)
-    |> Paths.format()
-  end
-
-  # A dependent's path for a form library, by the row and the key of the field that changed where
-  # the two share a list or an open object, so a row's dependents are that row's: items[].price
-  # for items.2.room is items.2.price, and labels.*.note for labels.nl.text is labels.nl.note.
-  # What they do not share keeps [] and *. `read` is what the change was found by.
-  def place_dependent(dependent, read, changed),
-    do: dependent |> Paths.parse() |> placed(Paths.parse(read), changed) |> Paths.format()
-
-  defp placed([step | rest], [step | read], [given | changed]),
-    do: [given | placed(rest, read, changed)]
-
-  defp placed(rest, _read, _changed), do: rest
+  def child_at(at, nil, "[]"), do: at <> "[]"
+  def child_at(at, nil, "*"), do: join_read(at, "*")
+  def child_at(at, nil, nil), do: at
+  def child_at(at, name, _many), do: Paths.join_key(at, name)
+
+  def child_owner(at, name, many, owner), do: if(name != nil or many == "*", do: at, else: owner)
 
   # The fields required now in a value, by dots with each row's index, with each node's
   # matching mutations applied for the value at it, inside the objects, open keys and rows the

@@ -7,6 +7,7 @@ defmodule FeaturevisorSchemas.Handle do
 
   alias FeaturevisorSchemas.{
     CheckInfo,
+    Dependents,
     Derived,
     Engine,
     Error,
@@ -33,8 +34,13 @@ defmodule FeaturevisorSchemas.Handle do
   @typedoc "A handle. Read it through this module's functions, since its fields may change."
   @type t :: %__MODULE__{}
 
+  # A schema's own handle. Its checks in code have their paths read here, once for it and for every
+  # view and field's handle it gives.
   @doc false
-  def new(schemas, key, options, steps \\ [], view \\ nil) do
+  def new(schemas, key, options),
+    do: new(schemas, key, Map.put(options, :checks, checks_in(options)), [], nil)
+
+  defp new(schemas, key, options, steps, view) do
     %__MODULE__{
       schemas: schemas,
       key: key,
@@ -198,32 +204,27 @@ defmodule FeaturevisorSchemas.Handle do
 
     extra =
       handle
-      |> check_reads()
-      |> Enum.map(&elem(&1, 0))
+      |> check_paths()
+      |> Enum.flat_map(& &1.reads)
+      |> Enum.map(&Dependents.canonical_read/1)
       |> Enum.uniq()
       |> Enum.reject(&(&1 in own))
 
     own ++ extra
   end
 
-  # What the checks of the schema's handle read, each beside the field it checks, as canonical paths.
-  defp check_reads(%__MODULE__{steps: [_ | _]}), do: []
-
-  defp check_reads(handle) do
-    owners = (handle.options[:option_sources] || []) ++ (handle.options[:refine] || [])
-
-    for owner <- owners,
-        target = owner.path |> Paths.parse() |> Views.canonical_read(),
-        read <- owner.reads || [] do
-      {read |> Paths.parse() |> Views.canonical_read(), target}
-    end
-  end
+  # The checks of the schema's handle, for the field each is on and what it says it reads. An
+  # option source that only searches reads fields too.
+  defp check_paths(%__MODULE__{steps: []} = handle), do: handle.options.checks
+  defp check_paths(_handle), do: []
 
   @doc """
   The fields, relative to this handle, whose rules read the field at `path`, so a form
   validates them again when it changes: where a mutation's or an issue entry's conditions
   read it, the fields that mutation changes and the field that entry reports at, matching now
-  or not. A row's path, such as `items.2.room`, gives that row's fields, `items.2.price`.
+  or not. A field told of what is inside it, such as a list whose items may not repeat, is
+  one of what is inside. A row's path, such as `items.2.room`, gives that row's fields,
+  `items.2.price`.
   """
   @spec dependents(t(), String.t()) :: [String.t()]
   def dependents(handle, path) do
@@ -234,34 +235,46 @@ defmodule FeaturevisorSchemas.Handle do
   end
 
   defp dependents_at(handle, steps) do
-    index = derive(handle, %{}, fn _described -> dependents_index(handle) end, false)
+    known =
+      derive(
+        handle,
+        %{index: %{}, keys: [], reaching: %{}},
+        fn _described -> dependents_index(handle) end,
+        false
+      )
+
     general = Store.with_open_keys(store(handle), written(handle), steps)
-    read = Views.canonical_read(general)
-    placed = Enum.map(Map.get(index, read, []), &Views.place_dependent(&1, read, steps))
+    read = Dependents.canonical_read(general)
+    changed = named(known.index, known.keys, read, general, steps)
+    list = Enum.map(changed, &Paths.format/1)
 
-    # What a check in code or an option source reads makes its field one to validate again. A check
-    # reads every row its reads name, so its field stays every row's, and one that reads its own
-    # field across rows, such as a unique email, makes the other rows' fields dependents.
-    checks = check_reads(handle)
+    case check_paths(handle) do
+      [] ->
+        list
 
-    checked =
-      for {^read, target} <- checks,
-          target != read or String.contains?(target, "[]"),
-          do: target
+      checks ->
+        reaching = named(known.reaching, Map.keys(known.reaching), read, general, steps)
+        checked(list, checks, changed, reaching, read, steps)
+    end
+  end
+
+  # The steps of the fields an index names for a change at `steps`: those of what reads this
+  # field, what reads around it and what reads inside it, the field itself left out.
+  defp named(index, keys, read, general, steps) do
+    read_steps = Paths.parse(read)
+
+    at = fn key, key_steps ->
+      Enum.map(Map.get(index, key, []), &Dependents.place_dependent(&1, key_steps, steps))
+    end
 
     # A change inside what a rule reads changes what it reads, so what reads around this field
     # is a dependent too, the nearest first and never the whole value. Only the prefixes are
     # looked up, not the whole index.
     around =
       for n <- (length(steps) - 1)..1//-1,
-          key = general |> Enum.take(n) |> Views.canonical_read(),
-          dependent <-
-            Enum.map(Map.get(index, key, []), &Views.place_dependent(&1, key, steps)) ++
-              for(
-                {^key, target} <- checks,
-                target != key or String.contains?(target, "[]"),
-                do: target
-              ),
+          key = general |> Enum.take(n) |> Dependents.canonical_read(),
+          is_map_key(index, key),
+          dependent <- at.(key, Paths.parse(key)),
           do: dependent
 
     # A change here changes everything inside it, so what reads a field inside is a dependent
@@ -269,35 +282,72 @@ defmodule FeaturevisorSchemas.Handle do
     within = fn inner ->
       byte_size(inner) > byte_size(read) and String.starts_with?(inner, read) and
         binary_part(inner, byte_size(read), 1) in [".", "["] and
-        Paths.at_or_inside?(Paths.parse(inner), Paths.parse(read))
+        Paths.at_or_inside?(Paths.parse(inner), read_steps)
     end
 
-    inner =
-      for key <- Map.keys(index) |> Enum.sort(),
-          within.(key),
-          dependent <- index[key],
-          do: Views.place_dependent(dependent, key, steps)
+    inner = for key <- keys, within.(key), dependent <- at.(key, Paths.parse(key)), do: dependent
 
-    inner =
-      inner ++
-        for(
-          {key, target} <- checks,
-          within.(key),
-          target != key or String.contains?(target, "[]"),
-          do: target
-        )
-
-    outside = &(not Paths.at_or_inside?(Paths.parse(&1), steps))
-
-    Enum.uniq(placed ++ checked ++ Enum.filter(around, outside) ++ Enum.filter(inner, outside))
+    Enum.uniq(
+      Enum.reject(at.(read, read_steps), &(&1 == steps)) ++
+        Enum.reject(around ++ inner, &Paths.at_or_inside?(&1, steps))
+    )
   end
+
+  # What a check in code or an option source reads makes its field one to validate again,
+  # named as the check names it. One that reads its own field across rows or keys, such as a
+  # unique email, makes the fields of the others dependents. A check can name any one row or
+  # key, which a schema's rules cannot, so its paths are compared by step.
+  defp checked(list, checks, changed, reached, read, steps) do
+    # A check also waits while a field it reads, or its own, is malformed, so what changes the
+    # rules there changes its answer.
+    waits_for = fn waited ->
+      length = length(waited)
+
+      Enum.any?(changed, &(length(&1) >= length and meets?(waited, &1))) or
+        Enum.any?(reached, &meets?(waited, &1))
+    end
+
+    # Asked for every row or key at once, the field of the others is the field itself.
+    others = if Enum.any?(steps, &(&1 in [:items, :values])), do: read
+
+    heads = heads_of([steps | changed ++ reached])
+
+    Enum.reduce(checks, list, fn check, list ->
+      %{steps: owner, reads: reads, target: target} = check
+
+      asked? =
+        may_meet?(heads, check.heads) and target not in list and
+          (not Paths.at_or_inside?(owner, steps) or target == others) and
+          (Enum.any?(reads, &(meets?(&1, steps) or waits_for.(&1))) or
+             (length(owner) < length(steps) and meets?(owner, steps)) or
+             waits_for.(owner))
+
+      if asked?, do: list ++ [target], else: list
+    end)
+  end
+
+  # The keys paths start with, or nil where one is empty or starts with anything else.
+  defp heads_of(paths) do
+    heads = Enum.map(paths, &List.first/1)
+    if Enum.all?(heads, &match?({:key, _key}, &1)), do: Enum.uniq(heads)
+  end
+
+  # Paths that start with other keys never meet, so most checks of a large form are passed over.
+  defp may_meet?(heads, others),
+    do: heads == nil or others == nil or Enum.any?(others, &(&1 in heads))
+
+  # Whether steps lead to, around or inside what others do, where [] is every index and * every key.
+  defp meets?([step | steps], [other | others]),
+    do: (reaches?(step, other) or reaches?(other, step)) and meets?(steps, others)
+
+  defp meets?(_steps, _others), do: true
 
   defp dependents_index(%__MODULE__{steps: []} = handle) do
     store = store(handle)
     Store.dependents(store, handle.key, Store.entry(store, handle.key))
   end
 
-  defp dependents_index(handle), do: Views.dependents_of(written(handle), store(handle))
+  defp dependents_index(handle), do: Dependents.dependents_of(written(handle), store(handle))
 
   # The node as the datafile holds it, whose every mutation and issue says what its rules read.
   defp written(handle) do
@@ -1341,33 +1391,35 @@ defmodule FeaturevisorSchemas.Handle do
   defp reaches?(:values, own), do: own == :values or match?({:key, _}, own)
   defp reaches?(step, own), do: step == own
 
-  # The checks in code this handle runs, its sources' lookups first, then its refinements, its own or a field's share.
-  defp checks(handle) do
-    lookups =
-      for source <- handle.options[:option_sources] || [],
-          source.lookup,
-          do: {source.key, source.message, :lookup, source.path, source.reads, source.lookup}
+  # The checks in code a handle's options hold, its sources' lookups first, then its refinements,
+  # with their paths as steps. A source that only searches has nothing to call.
+  defp checks_in(options) do
+    lookups = for source <- options[:option_sources] || [], do: {source, :lookup, source.lookup}
+    refinements = for each <- options[:refine] || [], do: {each, :refine, each.check}
 
-    refinements =
-      for refinement <- handle.options[:refine] || [],
-          do:
-            {refinement.key, refinement.message, :refine, refinement.path, refinement.reads,
-             refinement.check}
+    for {given, kind, callable} <- lookups ++ refinements do
+      steps = Paths.parse(given.path)
+      reads = Enum.map(given.reads || [], &Paths.parse/1)
 
-    Enum.flat_map(lookups ++ refinements, fn {key, message, kind, path, reads, callable} ->
-      owner = Paths.parse(path)
-      reads = Enum.map(reads || [], &Paths.parse/1)
-
-      check = %{
-        key: key,
-        message: message,
+      %{
+        key: given.key,
+        message: given.message,
         kind: kind,
-        path: path,
-        steps: owner,
+        path: given.path,
+        steps: steps,
         reads: reads,
-        callable: callable
+        callable: callable,
+        target: Paths.format(steps),
+        heads: heads_of([steps | reads])
       }
+    end
+  end
 
+  # The checks in code this handle runs, its own or a field's share.
+  defp checks(handle) do
+    handle.options.checks
+    |> Enum.filter(& &1.callable)
+    |> Enum.flat_map(fn %{steps: owner, reads: reads} = check ->
       cond do
         handle.steps == [] ->
           [check]
