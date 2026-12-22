@@ -744,9 +744,13 @@ A `required` issue's path is the missing key's, and an `additionalProperties` is
 
 ```elixir
 {:error, issues} ->
-  # %{form_errors: [], field_errors: %{"displayName" => ["..."]}}
+  # %FeaturevisorSchemas.FlattenedIssues{form_errors: [], field_errors: %{"displayName" => ["..."]}}
   conn |> put_status(422) |> json(FeaturevisorSchemas.flatten(issues))
 ```
+
+The result is a struct that matches `%{form_errors: _, field_errors: _}`, and Jason writes it as JavaScript's `{"formErrors": [...], "fieldErrors": {...}}`, so a front end that expects Zod's shape reads it as it is. Issues, constraints and progress encode in JavaScript's shape too: an issue as `message`, `path`, `code`, `params`, `schema` and `mutation` when a mutation set the rule, and constraints as `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, leaving out what is unset. Build an issue of your own, such as one from a unique index, with `FeaturevisorSchemas.Issue.new(["email"], "taken", "That email is registered")`, put it in the list and flatten or order the whole of it.
+
+Issue codes and render names are macros, so a typo fails to compile and a name matches in a pattern: `require FeaturevisorSchemas.IssueCode, as: Code`, then `Code.required()` or `Code.min_length()`, and `FeaturevisorSchemas.RenderAs.select()`. They stay strings on the wire.
 
 Validation promises no order. `FeaturevisorSchemas.order_issues/2` sorts issues as people read the form, by a handle's fields in their [order](#read-annotations), for a summary at the top or for focusing the first field with one. Give it the handle `Handle.with_input/3` makes for the value, when a choice or a mutation brings some of the fields:
 
@@ -1008,7 +1012,7 @@ city =
 # Amsterdam and Amersfoort
 ```
 
-- `search` returns `{:ok, choices}`, each a value or a map with a `"value"`. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `Handle.searchable?/1` says whether a field has one.
+- `search` returns `{:ok, choices}`, each a value or a map with a `"value"`. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `Handle.can_search?/1` says whether a field has one.
 - `lookup` returns what the source says about a value, `{:ok, fields}` when found, or `:error` when there is none. A handle's `lookup` returns the schema's own choice first, then the source's.
 - Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message. A lookup that returns `{:error, reason}`, raises or exits gives `refineError` and `schema_check_error`, as a check does.
 

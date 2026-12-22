@@ -141,31 +141,30 @@ defmodule FeaturevisorSchemas do
   end
 
   @doc """
-  Issues' messages grouped by field, in the shape of Zod's flattenError:
-  `%{form_errors: [...], field_errors: %{"items.0.name" => [...]}}`. It takes any map with a
-  `path` and a `message`, so a finding your server makes, under a code of its own, goes
-  beside its field like the rest.
+  Issues' messages grouped by field, in the shape of Zod's flattenError, as a
+  `FeaturevisorSchemas.FlattenedIssues` (`%{form_errors: [...], field_errors: %{"items.0.name" => [...]}}`)
+  that Jason writes as `formErrors` and `fieldErrors`. It takes any map with a
+  `path` and a `message`, so a finding your server makes, such as `FeaturevisorSchemas.Issue.new/3`,
+  goes beside its field like the rest.
   """
   @spec flatten([
           %{required(:path) => [String.t() | integer()], required(:message) => String.t()}
-        ]) :: %{
-          form_errors: [String.t()],
-          field_errors: %{String.t() => [String.t()]}
-        }
+        ]) :: FeaturevisorSchemas.FlattenedIssues.t()
   def flatten(issues) do
-    Enum.reduce(issues, %{form_errors: [], field_errors: %{}}, fn
-      %{path: []} = issue, flattened ->
-        %{flattened | form_errors: flattened.form_errors ++ [issue.message]}
+    {form, fields} =
+      Enum.reduce(issues, {[], %{}}, fn
+        %{path: [], message: message}, {form, fields} ->
+          {[message | form], fields}
 
-      issue, flattened ->
-        field = Enum.map_join(issue.path, ".", &to_string/1)
+        %{path: path, message: message}, {form, fields} ->
+          field = Enum.map_join(path, ".", &to_string/1)
+          {form, Map.update(fields, field, [message], &[message | &1])}
+      end)
 
-        %{
-          flattened
-          | field_errors:
-              Map.update(flattened.field_errors, field, [issue.message], &(&1 ++ [issue.message]))
-        }
-    end)
+    %FeaturevisorSchemas.FlattenedIssues{
+      form_errors: Enum.reverse(form),
+      field_errors: Map.new(fields, fn {field, messages} -> {field, Enum.reverse(messages)} end)
+    }
   end
 
   @doc """

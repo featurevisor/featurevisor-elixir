@@ -510,8 +510,8 @@ defmodule FeaturevisorSchemas.Handle do
   end
 
   @doc "Whether an option source suggests choices for this field."
-  @spec searchable?(t()) :: boolean()
-  def searchable?(handle), do: source(handle, :search) != nil
+  @spec can_search?(t()) :: boolean()
+  def can_search?(handle), do: source(handle, :search) != nil
 
   @doc """
   Suggestions from the field's option source for a query: `{:ok, options}`,

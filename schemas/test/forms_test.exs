@@ -294,10 +294,10 @@ defmodule FeaturevisorSchemas.FormsTest do
 
     assert FeaturevisorSchemas.order_issues([row, taken, closed], view) == [closed, taken, row]
 
-    assert FeaturevisorSchemas.flatten([taken, closed, row]) == %{
+    assert %{
              form_errors: ["Sign ups are closed"],
              field_errors: %{"name" => ["That name is taken"], "tags.1" => ["Not a tag"]}
-           }
+           } = FeaturevisorSchemas.flatten([taken, closed, row])
   end
 
   test "a version changes with the schema and with what its rules read" do

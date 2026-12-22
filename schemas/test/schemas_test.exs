@@ -210,11 +210,62 @@ defmodule FeaturevisorSchemas.SchemasTest do
              "path" => ["username"],
              "code" => "required",
              "params" => %{"key" => "username", "title" => "Username"},
-             "schema" => "signUp",
-             "mutation" => nil
+             "schema" => "signUp"
            }
 
     assert to_string(issue) == ~s|username: Username is required. (required)|
+  end
+
+  test "writes JSON in the shape JavaScript's results have" do
+    schemas = FeaturevisorSchemas.create(instance())
+    {:error, issues} = FeaturevisorSchemas.validate(schemas, "signUp", %{"password" => "x"})
+    taken = FeaturevisorSchemas.Issue.new(["email"], "taken", "That email is registered")
+    assert taken.schema == "" and taken.params == %{}
+
+    assert %{
+             "formErrors" => [],
+             "fieldErrors" => %{
+               "username" => ["Username is required."],
+               "password" => [_],
+               "email" => ["That email is registered"]
+             }
+           } =
+             [taken | issues]
+             |> FeaturevisorSchemas.flatten()
+             |> Jason.encode!()
+             |> Jason.decode!()
+
+    assert [%{"code" => "required"} = first | _] =
+             Enum.map(issues, &(&1 |> Jason.encode!() |> Jason.decode!()))
+
+    refute Map.has_key?(first, "mutation")
+
+    password = schemas |> FeaturevisorSchemas.get("signUp") |> Handle.field("password")
+
+    assert password |> Handle.constraints() |> Jason.encode!() |> Jason.decode!() ==
+             %{"required" => true, "minLength" => 8}
+
+    assert %{"required" => ["username", "password"], "missing" => _} =
+             schemas
+             |> FeaturevisorSchemas.get("signUp")
+             |> Handle.with_input(%{})
+             |> Handle.progress()
+             |> Jason.encode!()
+             |> Jason.decode!()
+  end
+
+  test "keys the datafile does not have leave nothing behind beyond a bounded record" do
+    schemas = FeaturevisorSchemas.create(instance())
+    table = FeaturevisorSchemas.store(schemas).table
+
+    for n <- 1..3000 do
+      assert {:error, [%{code: "schemaNotFound"}]} =
+               FeaturevisorSchemas.validate(schemas, "missing-#{n}", %{})
+
+      refute Handle.can_search?(FeaturevisorSchemas.get(schemas, "missing-#{n}"))
+    end
+
+    assert :ets.info(table, :size) <= 1024 + 8
   end
 
   test "words issues from the form, the application and the translator" do
@@ -389,8 +440,8 @@ defmodule FeaturevisorSchemas.SchemasTest do
       )
 
     city = Handle.field(sign_up, "city")
-    assert Handle.searchable?(city)
-    refute Handle.searchable?(Handle.field(sign_up, "username"))
+    assert Handle.can_search?(city)
+    refute Handle.can_search?(Handle.field(sign_up, "username"))
     assert {:ok, [%Option{value: "utrecht", title: "Utrecht"}]} = Handle.search(city, "ut")
     assert {:ok, %Option{title: "Rotterdam"}} = Handle.lookup(city, "rotterdam")
     assert Handle.lookup(city, "amstelveen") == :error

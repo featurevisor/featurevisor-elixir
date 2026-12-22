@@ -22,6 +22,15 @@ Changes for anyone upgrading, in the SDK and in the schemas package. Update both
 - A schema without a `hash` has what its rules say of it worked out once per datafile revision, where it was worked out on every validation.
 - Schema specs list differing constraints in a fixed order, and tell a target of schema "2" and a datafile without a target from one that does not deliver the schema.
 
+API changes of the schemas package, new in this release:
+
+- `FeaturevisorSchemas.flatten/1` returns a `FeaturevisorSchemas.FlattenedIssues` struct, which still matches `%{form_errors: _, field_errors: _}`, and Jason encodes it as `formErrors` and `fieldErrors`, as JavaScript does. A comparison with a plain map is no longer equal.
+- `Issue`, `Constraints` and `Progress` encode with Jason in JavaScript's shape: an issue leaves out `mutation` when no mutation set the rule, and constraints use `minLength`, `maxLength` and the other JavaScript names and leave out what is unset.
+- `FeaturevisorSchemas.Issue.new/3` builds an issue from a path, a code and a message, with an empty schema and no params, to flatten or order beside the schema's own.
+- `FeaturevisorSchemas.IssueCode` and `FeaturevisorSchemas.RenderAs` hold every issue code and render name as macros, which match in patterns and fail to compile when mistyped.
+- `Handle.searchable?/1` is `Handle.can_search?/1`, with no alias, and `Constraints.step` is typed as a number like `min` and `max`.
+- A schema key the datafile does not have leaves nothing behind per key beyond the bounded record of diagnostics already told.
+
 New:
 
 - A package's evaluation reads values with `Featurevisor.PackageEvaluationScope.read/2`, the attribute, global variable or feature's variable a condition's `valueFrom` reads, in the same session and with the entry as what asked. It answers `{:ok, value}`, with `{:ok, nil}` for a null, or `:error` for none. A read that fails fails the whole of `evaluate` and only itself in `read`.
