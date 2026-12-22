@@ -205,6 +205,13 @@ defmodule FeaturevisorSchemas.Keywords do
       value = read_source(source, read, around)
 
       cond do
+        # A form not filled in yet has no value for a field a lookup is keyed by, which is no
+        # fault of the schema's, so the limit waits for it, as an entry waits, and says nothing.
+        # A value `ifMissing` gives is what the author said to use without one.
+        value in [:undefined, nil] and not is_map(source["ifMissing"]) and
+            waits_for_key?(source, around) ->
+          {:cont, %{resolved | rules: Map.delete(resolved.rules, keyword)}}
+
         value in [:undefined, nil] ->
           missing(keyword, source, resolved)
 
@@ -215,6 +222,12 @@ defmodule FeaturevisorSchemas.Keywords do
           {:halt, %{resolved | problem: problem("schema_read_invalid", keyword, source)}}
       end
     end)
+  end
+
+  # Whether a source is a lookup keyed by a field of the object around, which has no value yet.
+  defp waits_for_key?(source, around) do
+    is_map(source["lookup"]) and is_map(source["key"]) and is_binary(source["key"]["input"]) and
+      read_input(around, source["key"]["input"]) in [:undefined, nil]
   end
 
   defp missing(keyword, %{"ifMissing" => "skip"} = source, resolved) do

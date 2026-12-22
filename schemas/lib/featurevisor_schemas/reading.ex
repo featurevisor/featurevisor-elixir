@@ -25,8 +25,18 @@ defmodule FeaturevisorSchemas.Reading do
 
   @max_reference_depth 128
 
-  def new(adjust, store),
-    do: %{adjust: adjust, store: store, known: %{}, taken: %{}, differs: false, settling: false}
+  # With keep_excluded, an excluded field's value is read as any other, for judging whether a
+  # value holds anything before what does not apply is left out.
+  def new(adjust, store, keep_excluded \\ false),
+    do: %{
+      adjust: adjust,
+      store: store,
+      known: %{},
+      taken: %{},
+      differs: false,
+      settling: false,
+      keep_excluded: keep_excluded
+    }
 
   # The value as a node's rules see it, sharing what it leaves unchanged, with the reading.
   def read(reading, node, value), do: read_at(reading, node, value, 0)
@@ -253,7 +263,7 @@ defmodule FeaturevisorSchemas.Reading do
 
   defp field(reading, {node, value}, {field, own}, key, given, copy, depth) do
     absent =
-      excluded?(field) or
+      (excluded?(field) and not reading.keep_excluded) or
         (blank?(given) and
            Values.child(Engine.resolve_node(field, reading.store), "blank") == "absent")
 

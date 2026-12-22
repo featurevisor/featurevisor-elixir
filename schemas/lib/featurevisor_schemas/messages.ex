@@ -94,7 +94,7 @@ defmodule FeaturevisorSchemas.Messages do
     do: if(Map.has_key?(params, name), do: format_param(params[name]), else: "undefined")
 
   defp subject([]), do: "Value"
-  defp subject(path), do: "Value at " <> Values.quote_text(Enum.map_join(path, ".", &to_string/1))
+  defp subject(path), do: "Value at " <> Values.quote_text(Paths.format_path(path))
 
   defp items(params, name), do: if(params[name] == 1, do: "item", else: "items")
 

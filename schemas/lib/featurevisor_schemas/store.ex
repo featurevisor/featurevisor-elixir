@@ -482,7 +482,17 @@ defmodule FeaturevisorSchemas.Store do
   # What a schema's rules say of it, worked out once per datafile for a schema that has a hash,
   # by what it is and the schema's key, since a validation asks on every call. The hash covers
   # the schemas a schema references. One without a hash is worked out each time.
-  @facts [:input, :values, :always, :context, :clean, :mutations, :context_mutates, :entries]
+  @facts [
+    :input,
+    :values,
+    :always,
+    :context,
+    :clean,
+    :mutations,
+    :context_mutates,
+    :entries,
+    :form_again
+  ]
 
   def fact(store, key, root, name) do
     case facts(store, key, root) do
@@ -528,6 +538,13 @@ defmodule FeaturevisorSchemas.Store do
   # Whether a schema has `issues` entries at any depth, or a mutation that writes them, through
   # references too, which a view's field judges on the whole input.
   defp work(:entries, root, store), do: Views.holds_entries?(root, store)
+
+  # Whether a schema has mutations or variants, so its form data is read again under what it read.
+  defp work(:form_again, root, store) do
+    Views.some_node?(root, store, fn each ->
+      match?([_ | _], Values.list(each, "mutations")) or Variants.variants_of(each, store) != nil
+    end)
+  end
 
   defp work(:always, root, store), do: Views.always_changes?(root, store)
   # Whether what a schema says or accepts follows the context, through what its rules read.
@@ -653,6 +670,15 @@ defmodule FeaturevisorSchemas.Store do
       location = %{location | required: false, dependent_on: nil}
       resolved = if adjust, do: adjust.(location.node, location.value), else: location.node
 
+      # An object that is read only makes every field inside it read only, as `excluded` reaches them.
+      location = %{
+        location
+        | read_only:
+            location.read_only or
+              Values.child(Engine.annotations_of(location.node, store), "readOnly") == true or
+              Values.child(Values.child(resolved, "annotations"), "readOnly") == true
+      }
+
       # Nothing says what is around a field a view starts at, so nothing around it excludes it.
       counts = walk == nil or index >= walk.from
 
@@ -679,6 +705,7 @@ defmodule FeaturevisorSchemas.Store do
       dependent_on: nil,
       around: :undefined,
       excluded: false,
+      read_only: false,
       list_title: Map.get(start, :list_title),
       open: walk == nil or Map.get(walk, :open, false) == true
     }
@@ -767,6 +794,16 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
+  # The node of an open object's values: its `additionalProperties` schema, or any value where it
+  # is true, though not in variants no value has chosen.
+  defp values_node(resolved) do
+    case resolved["additionalProperties"] do
+      node when is_map(node) -> node
+      true -> if Variants.unchosen?(resolved), do: nil, else: Engine.any_value()
+      _ -> nil
+    end
+  end
+
   defp descend(_store, {:key, key}, resolved, location, in_view) do
     properties = Values.map(resolved, "properties")
     # A key `required` lists is required whatever `properties` holds.
@@ -785,10 +822,10 @@ defmodule FeaturevisorSchemas.Store do
               excluded: location.excluded or Values.child(node, "excluded") == true
           }
 
-        is_map(Values.map(resolved, "additionalProperties")) ->
+        values_node(resolved) != nil ->
           %{
             location
-            | node: resolved["additionalProperties"],
+            | node: values_node(resolved),
               mpath: location.mpath ++ ["*"],
               list_title: nil
           }
@@ -813,7 +850,7 @@ defmodule FeaturevisorSchemas.Store do
   end
 
   defp descend(_store, :values, resolved, location, in_view) do
-    case Values.map(resolved, "additionalProperties") do
+    case values_node(resolved) do
       nil ->
         {:halt, nil}
 
@@ -846,7 +883,7 @@ defmodule FeaturevisorSchemas.Store do
 
       value =
         case {step, location.value} do
-          {{:index, index}, list} when is_list(list) -> Enum.at(list, index, :undefined)
+          {{:index, index}, list} when is_list(list) -> item_at(list, index)
           _ -> :undefined
         end
 
@@ -854,6 +891,13 @@ defmodule FeaturevisorSchemas.Store do
     else
       {:halt, nil}
     end
+  end
+
+  # The item of a list at an index, :undefined past its end, by the list function that walks it fastest.
+  defp item_at(list, index) do
+    :lists.nth(index + 1, list)
+  rescue
+    FunctionClauseError -> :undefined
   end
 
   defp required_by(resolved, key, value) do

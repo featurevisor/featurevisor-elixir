@@ -31,7 +31,7 @@ defmodule FeaturevisorSchemas.Issue do
 
   @doc "The path as a field name with dots, such as `items.0.name`."
   @spec field(t()) :: String.t()
-  def field(%__MODULE__{path: path}), do: Enum.map_join(path, ".", &to_string/1)
+  def field(%__MODULE__{path: path}), do: FeaturevisorSchemas.Paths.format_path(path)
 end
 
 # The members JavaScript's issues have, with `mutation` left out when no mutation set the rule.

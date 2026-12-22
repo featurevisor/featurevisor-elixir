@@ -526,6 +526,97 @@ defmodule FeaturevisorSchemas.SchemasTest do
       assert Handle.reads(plain) == []
     end
 
+    test "a check runs only for a field the value's rules have now" do
+      parent = self()
+
+      schema = %{
+        "hash" => "v1",
+        "type" => "object",
+        "properties" => %{
+          "kind" => %{"type" => "string"},
+          "vat" => %{"type" => "string"}
+        },
+        "mutations" => [
+          %{
+            "key" => "business",
+            "conditions" => [%{"input" => "kind", "operator" => "equals", "value" => "business"}],
+            "operations" => [
+              %{"op" => "set", "path" => ["properties", "vat", "excluded"], "value" => false}
+            ]
+          }
+        ]
+      }
+
+      schema = put_in(schema, ["properties", "vat", "excluded"], true)
+
+      handle =
+        FeaturevisorSchemas.get(
+          FeaturevisorSchemas.create(instance(%{"invoice" => schema})),
+          "invoice",
+          refine: [
+            %Refinement{
+              key: "registered",
+              path: "vat",
+              check: fn _vat, _info ->
+                send(parent, :asked)
+                true
+              end
+            }
+          ]
+        )
+
+      assert {:ok, _} = Handle.validate(handle, %{"kind" => "guest", "vat" => "NL1"})
+      refute_received :asked
+      assert {:ok, _} = Handle.validate(handle, %{"kind" => "business", "vat" => "NL1"})
+      assert_received :asked
+    end
+
+    test "a field a check reads across rows has the other rows among its dependents" do
+      handle =
+        FeaturevisorSchemas.get(returns_schemas(), "returns",
+          refine: [
+            %Refinement{
+              key: "unique",
+              path: "items[].sku",
+              reads: ["items[].sku"],
+              check: fn _sku, _info -> true end
+            }
+          ]
+        )
+
+      assert Handle.dependents(handle, "items.1.sku") == ["items[].sku"]
+      assert Handle.dependents(handle, "orderId") == []
+    end
+
+    test "params a check gives hold JSON values, or the check fails closed" do
+      refine = fn params ->
+        %Refinement{key: "bad", path: "slug", check: fn _slug, _info -> {:invalid, params} end}
+      end
+
+      s = returns_schemas()
+
+      {:error, [fine]} =
+        Handle.validate(
+          FeaturevisorSchemas.get(s, "returns", refine: [refine.(%{taken: ["a", 1]})]),
+          %{"slug" => "x"}
+        )
+
+      assert fine.code == "refine"
+
+      {:error, [broken]} =
+        Handle.validate(
+          FeaturevisorSchemas.get(s, "returns", refine: [refine.(%{at: {1, 2}})]),
+          %{"slug" => "x"}
+        )
+
+      assert broken.code == "refineError"
+    end
+
+    test "field takes a whole number as a row's index" do
+      handle = FeaturevisorSchemas.get(returns_schemas(), "returns")
+      assert handle |> Handle.field("items") |> Handle.field(2) |> Handle.path() == "items.2"
+    end
+
     test "options a call does not take are refused, naming the shape" do
       s = returns_schemas()
 

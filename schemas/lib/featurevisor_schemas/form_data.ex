@@ -12,7 +12,7 @@ defmodule FeaturevisorSchemas.FormData do
   # While a value is built, an object is a map and a list a {:rows, by_index, added}, with the
   # rows `[]` or a repeated name add, newest first, and `finish` numbers them.
 
-  alias FeaturevisorSchemas.{Derived, Engine, Paths, Store, Values}
+  alias FeaturevisorSchemas.{Derived, Engine, Keywords, Paths, Store, Values, Variants}
 
   @integer ~r/\A[+-]?\d+\z/
   @number ~r/\A[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\z/
@@ -22,30 +22,112 @@ defmodule FeaturevisorSchemas.FormData do
   # Keys that lead to an object's prototype, which no name a form posts may reach.
   @unsafe_keys ["__proto__", "prototype", "constructor"]
 
-  # data is a list of {name, text}, in the order a browser posted them.
-  def read(node, data, store) do
+  # data is a list of {name, text}, in the order a browser posted them. Each name is found as
+  # validating walks to it, in the reading before: every row and open value under the mutations
+  # its own value brings, and a variant's field by the variant the value chooses. A walk is
+  # %{value, adjust, rows, read}: the last reading as the rules read it, or :undefined for the
+  # first, what adjusts a node by a value, where the last reading's rows sit, and what keywords
+  # read. Answers {value, rows}, the rows for reading again.
+  def read(node, data, store, walk) do
+    find = fn steps ->
+      case Store.locate(
+             store,
+             node,
+             placed_steps(steps, walk.rows),
+             %{mpath: [], scopes: []},
+             %{value: walk.value, from: 0, adjust: walk.adjust}
+           ) do
+        nil -> nil
+        found -> %{found | node: described(found.node, walk.read, found.around)}
+      end
+    end
+
     result =
       Enum.reduce(data, %{}, fn {name, raw}, result ->
         steps = Paths.parse(name)
 
         if steps == [] or length(steps) > @max_steps or unsafe?(steps),
           do: result,
-          else: entry(node, steps, raw, store, result)
+          else: entry(find, steps, raw, store, result)
       end)
 
-    settle(node, finish(result), store, [], false)
+    {settle(node, finish(result), store, walk.adjust, [], false), places_of(result)}
   end
+
+  # A node as a form reads its text: with what its keywords read answered, such as a list of choices.
+  defp described(node, read, around) do
+    if read != nil and is_map(node) and Keywords.read_keywords(node) != [],
+      do: Keywords.describe_keywords(node, read, around),
+      else: node
+  end
+
+  # Where each row a reading kept sits once its list is numbered from 0, by the index it was
+  # posted under, so the next reading finds each row's value.
+  defp places_of({:rows, by_index, _added}) do
+    order = by_index |> Map.keys() |> Enum.sort()
+
+    at =
+      for index <- order, inner = places_of(by_index[index]), inner != nil, into: %{} do
+        {index, inner}
+      end
+
+    %{rows: %{positions: order |> Enum.with_index() |> Map.new(), at: at}}
+  end
+
+  defp places_of(map) when is_map(map) do
+    keys =
+      for {key, item} <- map, inner = places_of(item), inner != nil, into: %{}, do: {key, inner}
+
+    if keys == %{}, do: nil, else: %{keys: keys}
+  end
+
+  defp places_of(_value), do: nil
+
+  # A name's steps with each index as the place its row has in the last reading, whose rows are
+  # numbered from 0, so the row's value is found. A row the last reading did not keep has no
+  # value, and reads as any row does.
+  defp placed_steps(steps, nil), do: Enum.map(steps, &unplaced/1)
+
+  defp placed_steps(steps, places) do
+    {placed, _at} =
+      Enum.map_reduce(steps, places, fn
+        {:key, key} = step, at ->
+          {step, at && at[:keys] && Map.get(at.keys, key)}
+
+        {:index, index}, at ->
+          rows = at && at[:rows]
+          position = rows && Map.get(rows.positions, index)
+          inner = rows && Map.get(rows.at, index)
+
+          step =
+            cond do
+              position == nil -> :items
+              position == index -> {:index, index}
+              true -> {:index, position}
+            end
+
+          {step, inner}
+
+        step, _at ->
+          {step, nil}
+      end)
+
+    placed
+  end
+
+  # With no last reading no row has a place, so a row is any row.
+  defp unplaced(step), do: step
 
   defp unsafe?(steps), do: Enum.any?(steps, &match?({:key, key} when key in @unsafe_keys, &1))
 
-  defp entry(node, steps, raw, store, result) do
-    case Store.locate(store, node, steps) do
+  defp entry(find, steps, raw, store, result) do
+    case find.(steps) do
       nil -> result
-      field -> located(node, steps, raw, field, store, result)
+      field -> located(find, steps, raw, field, store, result)
     end
   end
 
-  defp located(node, steps, "", field, store, result) do
+  defp located(find, steps, "", field, store, result) do
     cond do
       # Clearing a nullable field is how a form sets it to null.
       Derived.takes_null?(field.node, store) and field_type(field.node, store) != "array" ->
@@ -57,18 +139,18 @@ defmodule FeaturevisorSchemas.FormData do
         set_at(result, steps, "", false)
 
       true ->
-        keep_row(node, steps, store, result)
+        keep_row(find, steps, store, result)
     end
   end
 
-  defp located(node, steps, raw, field, store, result) do
+  defp located(find, steps, raw, field, store, result) do
     resolved = Engine.resolve_node(field.node, store)
 
     # A name given several times, or written tags[], fills an array field.
     {steps, field} =
       if (resolved && resolved["type"] == "array") and List.last(steps) != :items do
         steps = steps ++ [:items]
-        {steps, Store.locate(store, node, steps)}
+        {steps, find.(steps)}
       else
         {steps, field}
       end
@@ -79,7 +161,7 @@ defmodule FeaturevisorSchemas.FormData do
   end
 
   # Keeps the row an empty input sits in, so a row whose inputs were all empty is still posted.
-  defp keep_row(node, steps, store, result) do
+  defp keep_row(find, steps, store, result) do
     steps
     |> Enum.with_index()
     |> Enum.reverse()
@@ -87,8 +169,10 @@ defmodule FeaturevisorSchemas.FormData do
       {{:index, _}, index} ->
         row = Enum.take(steps, index + 1)
 
-        with field when field != nil <- Store.locate(store, node, row),
-             true <- Derived.object_node?(Engine.resolve_node(field.node, store)) do
+        with field when field != nil <- find.(row),
+             rules when rules != nil <- Engine.resolve_node(field.node, store),
+             # A row that can be null is the object of its other branch.
+             true <- Derived.object_node?(Derived.non_null_branch(rules, store)) do
           set_at(result, row, %{}, true)
         else
           _ -> nil
@@ -252,24 +336,41 @@ defmodule FeaturevisorSchemas.FormData do
   defp finish(map) when is_map(map), do: Map.new(map, fn {key, item} -> {key, finish(item)} end)
   defp finish(value), do: value
 
-  # Settles a value read from a form by its schema. An
-  # unchecked box reads as false, and a required list with nothing chosen as [], since neither
-  # sends anything. That holds at every depth, so an object nothing was sent for holds them
-  # too, unless it is one of the objects around it, as in a schema that references itself. An
-  # optional one is filled only when that is all it requires, so one that needs a text field
-  # stays absent. above names those objects: a schema by its hash, which a view's copies keep,
-  # and any other object by itself.
-  defp settle(node, list, store, above, _absent) when is_list(list) do
-    resolved = Engine.resolve_node(node, store, list)
-    rules = resolved && Derived.non_null_branch(resolved, store)
-    list_node = if rules && rules["type"] == "array", do: rules["items"]
+  # The rules a node has for a value: with the mutations that match it applied, through
+  # references, the variant the value chooses and a nullable one's other branch, as validating
+  # walks them.
+  defp rules_for(node, value, store, adjust, depth \\ 0)
 
-    Enum.map(list, &settle(list_node, &1, store, above, false))
+  defp rules_for(node, value, store, adjust, depth) do
+    current = adjust.(node, value)
+
+    if is_map(current) and depth <= 128 do
+      next =
+        if is_binary(current["schema"]),
+          do: Engine.reference_of(current, store),
+          else:
+            Variants.variant_for(current, value, store) ||
+              Derived.nullable_of(current, store, value)
+
+      if next == nil, do: current, else: rules_for(next, value, store, adjust, depth + 1)
+    end
   end
 
-  defp settle(node, value, store, above, absent) when is_map(value) do
-    resolved = Engine.resolve_node(node, store, value)
-    rules = resolved && Derived.non_null_branch(resolved, store, value)
+  # Settles a value read from a form by its schema. An unchecked box reads as false, and a
+  # required list with nothing chosen as [], since neither sends anything. That holds at every
+  # depth, so a required object nothing was sent for holds them too, unless it is one of the
+  # objects around it, as in a schema that references itself. An optional object nothing was
+  # sent for stays absent, whatever it requires, as a form that never touched it leaves it.
+  # above names those objects: a schema by its hash, which a view's copies keep, and any other
+  # object by itself.
+  defp settle(node, list, store, adjust, above, _absent) when is_list(list) do
+    rules = rules_for(node, list, store, adjust)
+    items = if rules && rules["type"] == "array", do: rules["items"]
+    Enum.map(list, &settle(items, &1, store, adjust, above, false))
+  end
+
+  defp settle(node, value, store, adjust, above, absent) when is_map(value) do
+    rules = rules_for(node, value, store, adjust)
     self = rules && (rules["hash"] || rules)
 
     if not is_map(rules) or (absent and self in above) do
@@ -286,44 +387,35 @@ defmodule FeaturevisorSchemas.FormData do
               do: properties[key],
               else: rules["additionalProperties"]
 
-          {key, settle(child, item, store, inside, false)}
+          {key, settle(child, item, store, adjust, inside, false)}
         end)
 
       Enum.reduce(Map.keys(properties), value, fn key, value ->
         if Map.has_key?(value, key),
           do: value,
-          else: fill(properties[key], key, value, required, store, inside)
+          else: fill(properties[key], key, value, required, store, adjust, inside)
       end)
     end
   end
 
-  defp settle(node, value, store, above, _absent) do
-    _ = {node, store, above}
-    value
-  end
+  defp settle(_node, value, _store, _adjust, _above, _absent), do: value
 
-  defp fill(property, key, value, required, store, inside) do
-    case field_type(property, store) do
-      "boolean" ->
+  defp fill(property, key, value, required, store, adjust, inside) do
+    type = field_type(property, store)
+
+    cond do
+      # Only a box reads unticked as false. A yes or no question nobody answered is missing.
+      Derived.render_as(property, store) == "boolean" ->
         Map.put(value, key, false)
 
-      "array" ->
-        if key in required, do: Map.put(value, key, []), else: value
+      type == "array" and key in required ->
+        Map.put(value, key, [])
 
-      "object" ->
-        filled = settle(property, %{}, store, inside, true)
-        # An optional object is filled only when what it fills in is all it needs, so one with a
-        # required text field nobody sent stays absent rather than failing.
-        node = Engine.resolve_node(property, store)
-        needs = node && Values.child(Derived.non_null_branch(node, store), "required")
+      type == "object" and key in required ->
+        filled = settle(property, %{}, store, adjust, inside, true)
+        if map_size(filled) > 0, do: Map.put(value, key, filled), else: value
 
-        if map_size(filled) > 0 and
-             (key in required or not is_list(needs) or
-                Enum.all?(needs, &Map.has_key?(filled, to_string(&1)))),
-           do: Map.put(value, key, filled),
-           else: value
-
-      _ ->
+      true ->
         value
     end
   end

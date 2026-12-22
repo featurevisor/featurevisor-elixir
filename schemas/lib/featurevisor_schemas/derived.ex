@@ -3,7 +3,7 @@ defmodule FeaturevisorSchemas.Derived do
 
   # What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations.
 
-  alias FeaturevisorSchemas.{Engine, FieldConstraints, Option, Values}
+  alias FeaturevisorSchemas.{Engine, FieldConstraints, Option, Paths, Values}
 
   @max_depth 64
 
@@ -63,20 +63,22 @@ defmodule FeaturevisorSchemas.Derived do
 
   defp boolean_choice?(nil), do: false
 
-  defp boolean_choice?(values),
-    do: Enum.any?(values, &is_boolean/1) and Enum.all?(values, &(is_boolean(&1) or is_nil(&1)))
+  # Whether choices are a box to tick: booleans, null aside, with one answer, such as `const: true`
+  # for accepting terms. Two answers, true and false, are a yes or no question, which no unticked
+  # box can answer.
+  defp boolean_choice?(values) do
+    Enum.any?(values, &is_boolean/1) and Enum.all?(values, &(is_boolean(&1) or is_nil(&1))) and
+      not (true in values and false in values)
+  end
 
   defp empty_fails?(rules, store) do
-    case rules["type"] do
-      "boolean" ->
-        false
-
-      "array" ->
-        is_number(rules["minItems"]) and rules["minItems"] > 0
-
-      _ ->
-        values = values_of(rules, store)
-        not boolean_choice?(values) or false not in values
+    if rules["type"] == "array" do
+      is_number(rules["minItems"]) and rules["minItems"] > 0
+    else
+      case values_of(rules, store) do
+        nil -> rules["type"] != "boolean"
+        values -> not boolean_choice?(values) or false not in values
+      end
     end
   end
 
@@ -183,13 +185,13 @@ defmodule FeaturevisorSchemas.Derived do
         required = Values.list(current, "required") || []
 
         Enum.reduce(properties, result, fn {key, child}, result ->
-          path = prefix <> key
+          path = Paths.join_key(prefix, key)
           result = visit.(result, path, child, key in required)
           resolved = rules_of(child, store)
 
           if object_node?(resolved),
             do:
-              collect_object(resolved, path <> ".", depth + 1, store, visit, result, [
+              collect_object(resolved, path, depth + 1, store, visit, result, [
                 current | chain
               ]),
             else: result

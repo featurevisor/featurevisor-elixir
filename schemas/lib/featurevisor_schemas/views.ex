@@ -3,7 +3,7 @@ defmodule FeaturevisorSchemas.Views do
 
   # What a handle's members describe with an input: rules with every matching mutation applied, at every depth.
 
-  alias FeaturevisorSchemas.{Derived, Engine, Keywords, Reading, Values, Variants}
+  alias FeaturevisorSchemas.{Derived, Engine, Keywords, Paths, Reading, Values, Variants}
 
   # The schemas a node of a view came through, whose references resolve_tree put it in place of.
   @inlined "\u0000inlined"
@@ -743,14 +743,17 @@ defmodule FeaturevisorSchemas.Views do
     reads =
       case Variants.variants_of(current, store) do
         nil -> reads
-        variants -> add_read(reads, join.(variants.key))
+        variants -> add_read(reads, Paths.join_key(at, variants.key))
       end
 
     # A key that brings others is read, to know whether they are required.
     reads =
       case Values.map(current, "dependentRequired") do
-        nil -> reads
-        dependent -> dependent |> Map.keys() |> Enum.reduce(reads, &add_read(&2, join.(&1)))
+        nil ->
+          reads
+
+        dependent ->
+          dependent |> Map.keys() |> Enum.reduce(reads, &add_read(&2, Paths.join_key(at, &1)))
       end
 
     reads =
@@ -789,7 +792,7 @@ defmodule FeaturevisorSchemas.Views do
   defp child_at(at, nil, "[]"), do: at <> "[]"
   defp child_at(at, nil, "*"), do: join_read(at, "*")
   defp child_at(at, nil, nil), do: at
-  defp child_at(at, name, _many), do: join_read(at, name)
+  defp child_at(at, name, _many), do: Paths.join_key(at, name)
 
   defp child_owner(at, name, many, owner), do: if(name != nil or many == "*", do: at, else: owner)
 
@@ -872,7 +875,7 @@ defmodule FeaturevisorSchemas.Views do
 
           state =
             if name && holds_object?(child, store) do
-              fields = child |> own_fields(seen, store, []) |> Enum.map(&join_read(path, &1))
+              fields = child |> own_fields(seen, store, []) |> Enum.map(&Paths.join_key(path, &1))
               reads = inside(child, path, seen, store, [])
 
               Enum.reduce(for(read <- reads, field <- fields, do: {read, field}), state, fn
@@ -891,7 +894,7 @@ defmodule FeaturevisorSchemas.Views do
 
   defp child_read(at, name, many) do
     cond do
-      name -> join_read(at, name)
+      name -> Paths.join_key(at, name)
       many == "[]" -> at <> "[]"
       many -> join_read(at, many)
       true -> at
@@ -1054,7 +1057,7 @@ defmodule FeaturevisorSchemas.Views do
       end)
 
     state = entries_of(current, join, at, state)
-    state = variant_dependents(current, join, store, state)
+    state = variant_dependents(current, at, store, state)
 
     state =
       case Values.map(current, "dependentRequired") do
@@ -1065,7 +1068,7 @@ defmodule FeaturevisorSchemas.Views do
           for {trigger, listed} <- dependent,
               name <- names_in(listed, []),
               reduce: state,
-              do: (state -> add(state, join.(trigger), join.(name)))
+              do: (state -> add(state, Paths.join_key(at, trigger), Paths.join_key(at, name)))
       end
 
     state =
@@ -1120,23 +1123,23 @@ defmodule FeaturevisorSchemas.Views do
   end
 
   # Choosing another variant takes away the fields of the one before.
-  defp variant_dependents(current, join, store, state) do
+  defp variant_dependents(current, at, store, state) do
     case Variants.variants_of(current, store) do
       nil ->
         state
 
       variants ->
-        by = join.(variants.key)
+        by = Paths.join_key(at, variants.key)
 
         for branch <- variants.branches,
             name <- Map.keys(branch.node["properties"]),
             reduce: state do
           state ->
-            state = add(state, by, join.(name))
+            state = add(state, by, Paths.join_key(at, name))
 
             if name == variants.key,
               do: state,
-              else: %{state | hides: [%{by: by, field: join.(name)} | state.hides]}
+              else: %{state | hides: [%{by: by, field: Paths.join_key(at, name)} | state.hides]}
         end
     end
   end
@@ -1145,7 +1148,7 @@ defmodule FeaturevisorSchemas.Views do
   def canonical_read(steps) do
     {path, indexes} =
       Enum.reduce(steps, {"", []}, fn
-        {:key, key}, {path, indexes} -> {join_read(path, key), indexes}
+        {:key, key}, {path, indexes} -> {Paths.join_key(path, key), indexes}
         :values, {path, indexes} -> {join_read(path, "*"), indexes}
         :items, {path, indexes} -> {path <> "[]", indexes}
         {:index, index}, {path, indexes} -> {path <> "[]", indexes ++ [index]}
@@ -1188,9 +1191,15 @@ defmodule FeaturevisorSchemas.Views do
   # The fields required now in a value, by dots with each row's index, with each node's
   # matching mutations applied for the value at it, inside the objects and rows the value
   # holds, and those of them without a value: %{required, missing}.
-  def progress_of(node, value, adjust, store) do
-    {required, missing} = progress(node, "", value, [], adjust, store, {[], []})
-    %{required: Enum.reverse(required), missing: Enum.reverse(missing)}
+  def progress_of(node, value, adjust, store, read \\ nil) do
+    Process.put({__MODULE__, :progress_read}, read)
+
+    try do
+      {required, missing} = progress(node, "", value, [], adjust, store, {[], []})
+      %{required: Enum.reverse(required), missing: Enum.reverse(missing)}
+    after
+      Process.delete({__MODULE__, :progress_read})
+    end
   end
 
   defp progress(current, at, value, seen, adjust, store, found) do
@@ -1210,6 +1219,15 @@ defmodule FeaturevisorSchemas.Views do
 
   # Whether a value is one of a field's choices now, or the field has none. A list of choices
   # is, while one of its items still is.
+  # The choices it has now, such as those a lookup by another field gives.
+  defp choices_now(field, around) do
+    read = Process.get({__MODULE__, :progress_read})
+
+    if read != nil and is_map(field) and Keywords.read_keywords(field) != [],
+      do: Keywords.describe_keywords(field, read, around),
+      else: field
+  end
+
   defp choice?(field, value, store) do
     case Derived.options(field, store) do
       [] ->
@@ -1295,11 +1313,13 @@ defmodule FeaturevisorSchemas.Views do
             if Values.child(field, "excluded") == true or Reading.holds_object?(field, store) do
               found
             else
-              path = join_read(at, name)
+              path = Paths.join_key(at, name)
               given = Map.get(value, name, :undefined)
 
               {[path | required],
-               if(given == :undefined or given == [] or not choice?(field, given, store),
+               if(
+                 given == :undefined or given == [] or
+                   not choice?(choices_now(field, value), given, store),
                  do: [path | missing],
                  else: missing
                )}
@@ -1316,12 +1336,13 @@ defmodule FeaturevisorSchemas.Views do
 
           case Map.fetch(value, name) do
             {:ok, child} ->
-              progress(field, join_read(at, name), child, followed, adjust, store, found)
+              progress(field, Paths.join_key(at, name), child, followed, adjust, store, found)
 
             :error ->
               if List.keymember?(keys, name, 0) and Values.child(field, "excluded") != true and
                    Reading.holds_object?(field, store),
-                 do: progress(field, join_read(at, name), %{}, followed, adjust, store, found),
+                 do:
+                   progress(field, Paths.join_key(at, name), %{}, followed, adjust, store, found),
                  else: found
           end
         end)

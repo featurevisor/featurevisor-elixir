@@ -29,6 +29,51 @@ defmodule FeaturevisorSchemas.Paths do
   defp parse("[" <> rest, key, steps) do
     steps = push(steps, key)
 
+    case quoted(rest) do
+      {quoted_key, after_quoted} -> parse(after_quoted, "", [{:key, quoted_key} | steps])
+      nil -> parse_bracket(rest, steps)
+    end
+  end
+
+  defp parse(<<character::utf8, rest::binary>>, key, steps),
+    do: parse(rest, key <> <<character::utf8>>, steps)
+
+  # A byte that is not UTF-8 is part of the key as it is.
+  defp parse(<<byte, rest::binary>>, key, steps), do: parse(rest, key <> <<byte>>, steps)
+
+  # A key in quotes in brackets, from just after the bracket: the key whatever it holds, a bracket
+  # or an escaped quote included, and what follows the bracket after it. Nil where no bracket
+  # follows the closing quote, which reads as the older bracket does.
+  defp quoted(<<quote, rest::binary>>) when quote in [?", ?'], do: quoted(rest, quote, [])
+  defp quoted(_rest), do: nil
+
+  defp quoted(<<?\\, character::utf8, rest::binary>>, quote, inside),
+    do: quoted(rest, quote, [<<character::utf8>>, "\\" | inside])
+
+  defp quoted(<<quote, ?], rest::binary>>, quote, inside) do
+    text = inside |> Enum.reverse() |> IO.iodata_to_binary()
+    {unescape(text, quote), rest}
+  end
+
+  defp quoted(<<character::utf8, rest::binary>>, quote, inside),
+    do: quoted(rest, quote, [<<character::utf8>> | inside])
+
+  defp quoted(_rest, _quote, _inside), do: nil
+
+  # Double quotes read as JSON reads them, and an escape JSON does not know stands for the
+  # character after it.
+  defp unescape(text, ?") do
+    case Jason.decode("\"" <> text <> "\"") do
+      {:ok, key} -> key
+      {:error, _} -> drop_escapes(text)
+    end
+  end
+
+  defp unescape(text, _quote), do: drop_escapes(text)
+
+  defp drop_escapes(text), do: Regex.replace(~r/\\(.)/su, text, "\\1")
+
+  defp parse_bracket(rest, steps) do
     {inside, after_bracket} =
       case :binary.split(rest, "]") do
         [inside, after_bracket] -> {inside, after_bracket}
@@ -40,12 +85,6 @@ defmodule FeaturevisorSchemas.Paths do
 
     parse(after_bracket, "", [bracket | steps])
   end
-
-  defp parse(<<character::utf8, rest::binary>>, key, steps),
-    do: parse(rest, key <> <<character::utf8>>, steps)
-
-  # A byte that is not UTF-8 is part of the key as it is.
-  defp parse(<<byte, rest::binary>>, key, steps), do: parse(rest, key <> <<byte>>, steps)
 
   defp push(steps, ""), do: steps
   defp push(steps, key), do: [step(key, key) | steps]
@@ -68,7 +107,48 @@ defmodule FeaturevisorSchemas.Paths do
   def part_value({:key, key}), do: key
   def part_value({:index, index}), do: index
 
-  def format(steps), do: steps |> Enum.map_join(".", &part/1) |> String.replace(".[]", "[]")
+  # Whether `parse` reads a key as that one key, so `2fa` does and `2`, `*` and `a.b` do not.
+  def reads_as_key?(key),
+    do:
+      key != "" and key != "*" and not index?(key) and not String.contains?(key, [".", "[", "]"])
+
+  # A path with a key after it: by a dot, or quoted in brackets as a JSON string where a path
+  # would read the key otherwise, such as `labels["member.joined"]`.
+  def join_key(at, key) do
+    cond do
+      not reads_as_key?(key) -> at <> "[" <> Jason.encode!(key) <> "]"
+      at == "" -> key
+      true -> at <> "." <> key
+    end
+  end
+
+  # A path with an index after it.
+  def join_index(at, index), do: if(at == "", do: to_string(index), else: "#{at}.#{index}")
+
+  # A path as a handle writes it, the one writer of paths: keys by dots, each quoted in brackets
+  # where a path would read it otherwise, indexes by dots, `[]` for every item and `*` for
+  # every value.
+  def format(steps) do
+    Enum.reduce(steps, "", fn
+      {:key, key}, text -> join_key(text, key)
+      {:index, index}, text -> join_index(text, index)
+      :items, text -> text <> "[]"
+      :values, text -> if(text == "", do: "*", else: text <> ".*")
+    end)
+  end
+
+  # The path of an issue, as the inputs of a form give theirs: indexes by dots, and keys as
+  # `format` writes them.
+  def format_path([key]) when is_binary(key) do
+    if reads_as_key?(key), do: key, else: join_key("", key)
+  end
+
+  def format_path(path) do
+    Enum.reduce(path, "", fn
+      part, text when is_integer(part) -> join_index(text, part)
+      part, text -> join_key(text, to_string(part))
+    end)
+  end
 
   # A field's message path: keys, [] for items and * for an open object's values.
   def message_path(field), do: message_steps(parse(field))

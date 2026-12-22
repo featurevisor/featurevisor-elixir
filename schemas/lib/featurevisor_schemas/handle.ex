@@ -110,7 +110,17 @@ defmodule FeaturevisorSchemas.Handle do
   def valid?(handle, value, options \\ []), do: match?({:ok, _}, validate(handle, value, options))
 
   @doc "The handle for a field at a path, such as `address.city`, `items[].name` or `labels.*`."
-  @spec field(t(), String.t()) :: t()
+  @spec field(t(), String.t() | non_neg_integer()) :: t()
+  def field(%__MODULE__{} = handle, index) when is_integer(index) and index >= 0,
+    do:
+      new(
+        handle.schemas,
+        handle.key,
+        handle.options,
+        handle.steps ++ [{:index, index}],
+        handle.view
+      )
+
   def field(%__MODULE__{} = handle, path),
     do:
       new(
@@ -126,17 +136,16 @@ defmodule FeaturevisorSchemas.Handle do
   # gives when the key reads as itself, and its own for a key such as `a.b`,
   # `*` or `2024`, which a path would read otherwise.
   def child(handle, key) do
-    if key != "" and key != "*" and not Paths.index?(key) and
-         not String.contains?(key, [".", "[", "]"]),
-       do: field(handle, key),
-       else:
-         new(
-           handle.schemas,
-           handle.key,
-           handle.options,
-           handle.steps ++ [{:key, key}],
-           handle.view
-         )
+    if Paths.reads_as_key?(key),
+      do: field(handle, key),
+      else:
+        new(
+          handle.schemas,
+          handle.key,
+          handle.options,
+          handle.steps ++ [{:key, key}],
+          handle.view
+        )
   end
 
   @doc """
@@ -230,13 +239,17 @@ defmodule FeaturevisorSchemas.Handle do
 
     found = Map.get(index, read, [])
 
-    # What a check in code or an option source reads makes its field one to validate again.
-    checked =
-      for {^read, target} <- check_reads(handle), target != read, target not in found, do: target
+    placed = Enum.map(found, &Views.place_indexes(&1, read, indexes))
 
-    (found ++ checked)
-    |> Enum.uniq()
-    |> Enum.map(&Views.place_indexes(&1, read, indexes))
+    # What a check in code or an option source reads makes its field one to validate again. A check
+    # reads every row its reads name, so its field stays every row's, and one that reads its own
+    # field across rows, such as a unique email, makes the other rows' fields dependents.
+    checked =
+      for {^read, target} <- check_reads(handle),
+          target != read or String.contains?(target, "[]"),
+          do: target
+
+    Enum.uniq(placed ++ checked)
   end
 
   # The node as the datafile holds it, whose every mutation and issue says what its rules read.
@@ -267,7 +280,7 @@ defmodule FeaturevisorSchemas.Handle do
     root = Store.entry(store, handle.key)
     view = handle.view
 
-    Store.read(store, handle.key, view && view.context, fn _context, match, _read ->
+    Store.read(store, handle.key, view && view.context, fn _context, match, read ->
       adjust = Views.adjuster(match)
 
       walk =
@@ -284,7 +297,13 @@ defmodule FeaturevisorSchemas.Handle do
 
         field ->
           result =
-            Views.progress_of(field.node, if(view, do: field.value, else: %{}), adjust, store)
+            Views.progress_of(
+              field.node,
+              if(view, do: field.value, else: %{}),
+              adjust,
+              store,
+              read
+            )
 
           struct(Progress, result)
       end
@@ -344,7 +363,12 @@ defmodule FeaturevisorSchemas.Handle do
   def annotations(handle),
     do:
       derive(handle, %{}, fn described ->
-        Derived.annotations(node_of(described), store(handle))
+        own = Derived.annotations(node_of(described), store(handle))
+
+        # With readOnly where an object it sits in is read only.
+        if described != nil and described[:read_only] == true and own["readOnly"] != true,
+          do: Map.put(own, "readOnly", true),
+          else: own
       end)
 
   # The keys of an object's fields: those its `order` annotation lists, then the rest in name order.
@@ -516,10 +540,39 @@ defmodule FeaturevisorSchemas.Handle do
         :undefined
       else
         field = child(handle, key)
-        start(field, value, above, written, not constraints(field).required)
+        optional = not constraints(field).required
+
+        # An optional object saved with no value, as a form keeps an untouched group, starts as
+        # one nothing was saved for, as validating reads it as absent.
+        saved = if optional and reads_as_nothing?(field, value), do: :undefined, else: value
+        start(field, saved, above, written, optional)
       end
 
     if found == :undefined, do: values, else: Map.put(values, key, found)
+  end
+
+  # Whether a saved value is an object that holds no value, as an untouched group does: empty, or
+  # with every value blank as reading reads it. An excluded field's value is a value, since it
+  # starts with it for when it applies.
+  defp reads_as_nothing?(handle, saved) do
+    store = store(handle)
+
+    cond do
+      not is_map(saved) ->
+        false
+
+      map_size(saved) == 0 ->
+        true
+
+      not Store.fact(store, handle.key, Store.entry(store, handle.key), :input) ->
+        false
+
+      true ->
+        node = handle |> derive(nil, & &1) |> node_of()
+        reading = Reading.new(fn node, _value -> node end, store, true)
+        {read, _reading} = Reading.read(reading, node, saved)
+        read == %{}
+    end
   end
 
   @doc """
@@ -566,50 +619,78 @@ defmodule FeaturevisorSchemas.Handle do
       Enum.map(data, fn {name, text} -> {Values.valid_text(name), Values.valid_text(text)} end)
 
     context = context_option(options)
-    first = read_form(in_context(handle, context), data)
 
-    # Mutations can bring fields a form posts, such as a variant for business accounts, so it is
-    # read again under a view of what it read, until two readings agree.
-    if holds_mutations?(handle), do: reread_form(handle, data, context, first, 1), else: first
+    # It starts from no input at its own place, whatever a view holds there, so a body reads the
+    # same however it is reached. Around a field of a view, the view's input stays.
+    {first, rows} = read_form(with_input(handle, :undefined, context: context), data, nil)
+
+    # Mutations can bring fields a form posts, such as a variant for business accounts, and the
+    # variant a value chooses says how a field several share reads, so it is read again under a
+    # view of what it read, until a reading comes back. Readings that go round stop at the
+    # first one seen again.
+    if reads_form_again?(handle),
+      do: reread_form(handle, data, context, first, rows, [Values.text_of(first)], 1),
+      else: first
   end
 
-  defp reread_form(_handle, _data, _context, value, round) when round >= @max_starting_rounds,
-    do: value
+  defp reread_form(_handle, _data, _context, value, _rows, _seen, round)
+       when round >= @max_starting_rounds,
+       do: value
 
-  defp reread_form(handle, data, context, value, round) do
-    next = read_form(with_input(handle, value, context: context), data)
+  defp reread_form(handle, data, context, value, rows, seen, round) do
+    {next, next_rows} = read_form(with_input(handle, value, context: context), data, rows)
+    text = Values.text_of(next)
 
-    if Values.same?(next, value),
-      do: value,
-      else: reread_form(handle, data, context, next, round + 1)
+    if text in seen,
+      do: next,
+      else: reread_form(handle, data, context, next, next_rows, [text | seen], round + 1)
   end
 
-  defp holds_mutations?(handle) do
+  defp reads_form_again?(handle) do
     store = store(handle)
 
     case Store.entry(store, handle.key) do
       nil -> false
-      root -> Store.fact(store, handle.key, root, :mutations)
+      root -> Store.fact(store, handle.key, root, :form_again)
     end
   end
 
-  # What a form posted, read by this handle's node, with every variant's fields. The data says
-  # which variant it is, whatever a view's values do.
-  defp read_form(handle, data) do
+  # What a form posted, read in this handle's view, whose input is the last reading: each name
+  # is found as validating walks to it, under the mutations that match the last reading and the
+  # context, in the variant it chooses. rows says where the last reading's rows sit.
+  defp read_form(handle, data, rows) do
     store = store(handle)
-    node = derive(handle, nil, fn described -> node_of(described) end, true, true)
+    root = Store.entry(store, handle.key)
+    view = handle.view
 
-    if node == nil, do: %{}, else: FormData.read(node, data, store)
+    if root == nil do
+      {%{}, nil}
+    else
+      Store.read(store, handle.key, view.context, fn _context, match, read ->
+        adjust = Views.adjuster(match)
+        values = values_of(handle, view, root, adjust)
+
+        case Store.locate(store, root, handle.steps, %{mpath: [], scopes: []}, %{
+               value: values,
+               from: view.start,
+               adjust: adjust
+             }) do
+          nil ->
+            {%{}, nil}
+
+          field ->
+            reads = Store.fact(store, handle.key, root, :values)
+
+            FormData.read(field.node, data, store, %{
+              value: field.value,
+              adjust: adjust,
+              rows: rows,
+              read: if(reads, do: read)
+            })
+        end
+      end)
+    end
   end
-
-  # The same handle under a context: a view of its own values, or of nothing outside one.
-  defp in_context(handle, nil), do: handle
-
-  defp in_context(%__MODULE__{view: nil} = handle, context),
-    do: %{handle | view: %{values: :undefined, context: context, start: length(handle.steps)}}
-
-  defp in_context(%__MODULE__{view: view} = handle, context),
-    do: %{handle | view: %{view | context: Map.merge(view.context || %{}, context)}}
 
   @doc "Whether an option source suggests choices for this field."
   @spec can_search?(t()) :: boolean()
@@ -1092,6 +1173,19 @@ defmodule FeaturevisorSchemas.Handle do
 
         true ->
           at = Engine.position([], located.lookup, located.around)
+
+          # A value of an open object carries its key in its issues, as validating the whole value does.
+          at =
+            case List.last(handle.steps) do
+              {:key, key} when is_binary(key) ->
+                if List.last(located.lookup.mpath) == "*",
+                  do: Map.put(at, :value_key, key),
+                  else: at
+
+              _ ->
+                at
+            end
+
           Engine.validate_node(located.node, located.value, run, at)
       end
 
@@ -1199,6 +1293,11 @@ defmodule FeaturevisorSchemas.Handle do
               MapSet.member?(failed, target_path) ->
                 {issues, failed}
 
+              # A check runs only for a field the value's rules have now, so none runs in a
+              # variant the context does not offer, as none runs behind a rule issue.
+              not applies?(run, located, target_path) ->
+                {issues, failed}
+
               true ->
                 case check_code(check, target, info, handle) do
                   nil ->
@@ -1216,23 +1315,86 @@ defmodule FeaturevisorSchemas.Handle do
     issues
   end
 
+  defp applies?(_run, _located, []), do: true
+
+  defp applies?(run, located, path) do
+    start = Map.put(located.lookup, :list_title, located.list_title)
+    walk = %{value: located.value, from: 0, adjust: Views.adjuster(run.match)}
+
+    case Store.locate(run.store, located.node, Paths.steps_of(path), start, walk) do
+      nil -> false
+      field -> not field.excluded
+    end
+  end
+
   # What a check answers: nil for a pass, or the code of its issue with the params it gave. A
   # refinement passes with true, and fails with false or {:invalid, params}, whose params join
   # its issue's and fill its message.
   defp check_code(check, target, info, handle) do
     case {check.kind, check.callable.(target, info)} do
-      {_, {:error, reason}} -> {broke(handle, check, reason), %{}}
-      {:refine, true} -> nil
-      {:refine, {:invalid, params}} when is_map(params) -> {"refine", params}
-      {:refine, _} -> {"refine", %{}}
-      {:lookup, {:ok, _}} -> nil
-      {:lookup, _} -> {"enum", %{}}
+      {_, {:error, reason}} ->
+        {broke(handle, check, reason), %{}}
+
+      {:refine, true} ->
+        nil
+
+      {:refine, {:invalid, params}} when is_map(params) ->
+        # An issue's params hold JSON values only, so every SDK and a server's response can carry them.
+        case not_json(params) do
+          nil ->
+            {"refine", params}
+
+          stray ->
+            {broke(
+               handle,
+               check,
+               %ArgumentError{
+                 message:
+                   "Check #{inspect(check.key)} gave params that hold more than JSON values, at #{stray}."
+               }
+             ), %{}}
+        end
+
+      {:refine, _} ->
+        {"refine", %{}}
+
+      {:lookup, {:ok, _}} ->
+        nil
+
+      {:lookup, _} ->
+        {"enum", %{}}
     end
   rescue
     error -> {broke(handle, check, error), %{}}
   catch
     _kind, value -> {broke(handle, check, value), %{}}
   end
+
+  # Where a check's params hold more than JSON values, such as a tuple, a function or an atom, as
+  # the name of the param, or nil where they hold JSON values only.
+  defp not_json(params) do
+    Enum.find_value(params, fn {name, value} ->
+      if json_value?(value, 0), do: nil, else: to_string(name)
+    end)
+  end
+
+  defp json_value?(value, _depth)
+       when is_binary(value) or is_boolean(value) or is_nil(value) or is_integer(value),
+       do: true
+
+  defp json_value?(value, _depth) when is_float(value), do: true
+  defp json_value?(_value, depth) when depth > 64, do: false
+
+  defp json_value?(value, depth) when is_list(value),
+    do: Enum.all?(value, &json_value?(&1, depth + 1))
+
+  defp json_value?(value, depth) when is_map(value) and not is_struct(value),
+    do:
+      Enum.all?(value, fn {key, item} ->
+        (is_binary(key) or is_atom(key)) and json_value?(item, depth + 1)
+      end)
+
+  defp json_value?(_value, _depth), do: false
 
   # A check that raises, throws, exits or answers an error fails closed, and says why once.
   defp broke(handle, check, error) do
@@ -1357,6 +1519,7 @@ defmodule FeaturevisorSchemas.Handle do
           node: Views.resolve_tree(field.node, :undefined, adjust, store, read, :undefined, true),
           required: field.required,
           excluded: field.excluded,
+          read_only: field.read_only,
           value: :undefined
         }
     end
@@ -1405,6 +1568,7 @@ defmodule FeaturevisorSchemas.Handle do
                 ),
               required: field.required,
               excluded: field.excluded,
+              read_only: field.read_only,
               value: field.value
             }
         end

@@ -38,6 +38,10 @@ defmodule FeaturevisorSchemas.Engine do
 
   def overrides, do: @overrides
 
+  # The value of an open object that allows any value, `additionalProperties: true`, which no rule judges.
+  @any_value %{"\u0000any" => true}
+  def any_value, do: @any_value
+
   # What a node holds, which is a map, read without the wrappers Map and Access put around the
   # call, since validating asks for a handful of keys of every node.
   @compile {:inline, get: 2, number_at: 2, text_at: 2, map_at: 2, list_at: 2}
@@ -116,6 +120,8 @@ defmodule FeaturevisorSchemas.Engine do
     do: %{
       path: [part | at.path],
       depth: at.depth + 1,
+      # A value of an open object has its key, which every issue about it carries in its params.
+      value_key: if(mpath_part == "*", do: part),
       lookup: %{at.lookup | mpath: [mpath_part | at.lookup.mpath], title: nil, own: nil},
       around: around
     }
@@ -129,7 +135,7 @@ defmodule FeaturevisorSchemas.Engine do
   # title of its own.
   defp untitled(at), do: %{written_lookup(at) | title: nil, own: nil}
 
-  def report(run, %{path: reversed, lookup: found}, code, params, own \\ nil) do
+  def report(run, %{path: reversed, lookup: found} = at, code, params, own \\ nil) do
     run = %{
       run
       | failed: true,
@@ -143,6 +149,14 @@ defmodule FeaturevisorSchemas.Engine do
       found = %{found | mpath: Enum.reverse(found.mpath)}
       # The field's title, so a message can say {title} is required.
       params = if found.title, do: Map.put(params, "title", found.title), else: params
+
+      # An open object's value's key, so a message can name which, never over a key of the issue's own.
+      params =
+        case at do
+          %{value_key: key} when is_binary(key) -> Map.put_new(params, "key", key)
+          _ -> params
+        end
+
       message = Messages.choose(code, params, path, found, run.sources, own)
 
       issue = %Issue{message: message, path: path, code: code, params: params, schema: run.schema}
@@ -993,10 +1007,16 @@ defmodule FeaturevisorSchemas.Engine do
       end)
 
     case walked do
-      {:unreached, at} -> {at, false}
+      {:unreached, at} ->
+        {at, false}
+
       # A reference's rules are the schema's it leads to, where a change to this use names itself.
-      {at, %{"schema" => schema}} when is_binary(schema) -> {at, false}
-      {at, current} -> {rule_at(at, current, path, code, params, store), true}
+      {at, %{"schema" => schema}} when is_binary(schema) ->
+        {at, false}
+
+      {at, current} ->
+        rule = rule_at(at, current, path, code, params, store)
+        {rule, not (code == "required" and List.last(rule) == @any_branch)}
     end
   end
 
@@ -1018,7 +1038,8 @@ defmodule FeaturevisorSchemas.Engine do
 
     cond do
       # Which variant it is, is always asked for, and a variant can ask for its own fields.
-      match?(%{key: ^key}, Variants.variants_of(node, store)) -> at ++ ["oneOf"]
+      # so only a change to which branches there are is about it, never one inside a branch.
+      match?(%{key: ^key}, Variants.variants_of(node, store)) -> at ++ ["oneOf", @any_branch]
       not asks.(node) and branch_with(node, asks) != nil -> at ++ ["oneOf", @any_branch | list]
       true -> at ++ list
     end
@@ -1038,16 +1059,23 @@ defmodule FeaturevisorSchemas.Engine do
   # Whether an operation that reaches what an object requires has to do with the key an issue
   # is about: one that adds a key to the list, or takes one out, is about that key alone, while
   # one that sets the list is about all of it.
-  defp asks_for?(%{"own" => own}, _rule, %{code: "required", params: params}),
+  # A change to which branches there are is about the field that tells them apart, whatever it does.
+  defp asks_for?(operation, rule, %{code: "required"} = issue) when is_list(rule) do
+    if List.last(rule) == @any_branch, do: true, else: asks_for_own?(operation, rule, issue)
+  end
+
+  defp asks_for?(operation, rule, issue), do: asks_for_own?(operation, rule, issue)
+
+  defp asks_for_own?(%{"own" => own}, _rule, %{code: "required", params: params}),
     do: Map.get(params, "dependentOn", params["key"]) in own
 
-  defp asks_for?(%{"op" => op, "path" => path} = operation, rule, %{
+  defp asks_for_own?(%{"op" => op, "path" => path} = operation, rule, %{
          code: "required",
          params: params
        }),
        do: length(path) < length(rule) or op == "set" or operation["value"] == params["key"]
 
-  defp asks_for?(_operation, _rule, _issue), do: true
+  defp asks_for_own?(_operation, _rule, _issue), do: true
 
   # Whether an operation's path reaches a rule, as a prefix of it or, when the rule was reached, beyond it.
   defp reaches?(operation, rule, whole) do
@@ -1448,7 +1476,7 @@ defmodule FeaturevisorSchemas.Engine do
   # node or text and say nothing more.
   for key <-
         ~w(schema const items properties additionalProperties messages annotations hash) ++
-          [@overrides] do
+          [@overrides, "\u0000unchosen"] do
     defp inspect_key(unquote(key), _value, found), do: found
   end
 
@@ -1498,6 +1526,8 @@ defmodule FeaturevisorSchemas.Engine do
   end
 
   # Validates a value against a node, with its messages and title in scope.
+  def validate_node(@any_value, _value, run, _at), do: run
+
   def validate_node(node, value, run, at) when is_map(node) do
     # A keyword from a newer release fails the node closed, rather than letting through what its rule would refuse.
     case if(run.clean, do: {:ok, []}, else: inspect_node(node)) do

@@ -176,7 +176,7 @@ defmodule FeaturevisorSchemas do
           {[message | form], fields}
 
         %{path: path, message: message}, {form, fields} ->
-          field = Enum.map_join(path, ".", &to_string/1)
+          field = FeaturevisorSchemas.Paths.format_path(path)
           {form, Map.update(fields, field, [message], &[message | &1])}
       end)
 

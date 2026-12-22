@@ -122,6 +122,14 @@ defmodule FeaturevisorSchemas.Variants do
   defp maps(node, branch, keyword),
     do: Map.merge(Values.map(node, keyword) || %{}, Values.map(branch, keyword) || %{})
 
+  @unchosen "\u0000unchosen"
+
+  # Whether a node is a variant no value has chosen, whose `additionalProperties` says only that
+  # nobody can tell an extra key yet, not that any key is a field.
+  def unchosen?(node), do: is_map(node) and Map.get(node, @unchosen) == true
+
+  def unchosen_key, do: @unchosen
+
   # A node with one of its branches, or none, as one object: the shared fields, then the branch's own.
   defp settle(node, %{key: key, branches: branches} = variants, index, store) do
     branch = if index == -1, do: %{}, else: Enum.at(branches, index).node
@@ -152,6 +160,9 @@ defmodule FeaturevisorSchemas.Variants do
         {:ok, value} -> Map.put(settled, "additionalProperties", value)
         :error -> settled
       end
+
+    # A variant no value has chosen allows any key only because nobody can tell an extra one yet.
+    settled = if index == -1, do: Map.put(settled, @unchosen, true), else: settled
 
     settled =
       if node["dependentRequired"] || branch["dependentRequired"],
