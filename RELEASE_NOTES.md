@@ -1,5 +1,32 @@
 # Release notes
 
+## 2.4.0
+
+Changes for anyone upgrading, in the SDK and in the schemas package. Update both together.
+
+- A validation's value, `{:ok, value}` and what `Handle.validate!/3` returns, is now the value as the rules read it, where it was always the value you gave. A value they read as it is comes back as it was given, a struct included. One they change, by leaving out an excluded or blank field, trimming text or dropping the fields of a variant that was not chosen, comes back as the maps and lists the package works with. A value you gave never changes.
+- A value is read once before any rule sees it, so a field that is `excluded` is not there and never required, a field that says `blank: absent` is not there when it is `nil`, empty or all white space, and text that says `trim: true` has none around it. White space is the set JavaScript trims, which differs from `String.trim/1` at U+0085 and U+FEFF. Rules, conditions, lookups, checks in code and option sources all see what was read, and a check's `input` is read the same way.
+- A schema node with a keyword or a `format` this release does not read now fails every value closed with a `refineError` issue and one `schema_keyword_unsupported` diagnostic, where it was ignored before. `format` reads `date`, `date-time` and `semver`, and any other name, such as `email`, is a project's own `pattern`.
+- A `title` that is empty or all white space is no title. An issue about a field with a real `title` is worded in the form's words, such as `Display name must be at least 2 characters long.`, where it named the path and what it found. An untitled field keeps its message. A message function that answers no text passes to the next message.
+- `Constraints` of an `integer` has `step` of its `multipleOf`, or 1, and `min` and `max` follow exclusive limits and the multiple, where `step` was always 1. A `number` has no `step`.
+- `before` and `after` read a date alone, such as `2026-12-24`, on either side, as midnight UTC. A date alone did not match before, so a condition that relied on that now matches.
+- `Featurevisor.portable_timestamp/1` answers `nil` for a time on a day that does not exist, such as February 30, where it raised.
+- `Handle.subscribe/2` also calls back when the context or the sticky values change what the schema's rules say, where it called back for a new datafile alone.
+- `uniqueItems` finds a repeat in one pass over the list, where it compared every pair.
+
+New:
+
+- A package's evaluation reads values with `Featurevisor.PackageEvaluationScope.read/2`, the attribute, global variable or feature's variable a condition's `valueFrom` reads, in the same session and with the entry as what asked. It answers `{:ok, value}`, with `{:ok, nil}` for a null, or `:error` for none. A read that fails fails the whole of `evaluate` and only itself in `read`.
+- Schemas judge `oneOf` variants, objects told apart by one field, as one object for a value. The field is required, an unknown choice is an `enum` issue, and the fields of other variants are left out.
+- A mutation's path can go on past a `schema` reference and changes that use of the schema alone.
+- Limits, lengths, counts and an `enum` can be read from an attribute, a variable or a table, with `ifMissing` saying what to do without a value, and so can a field's `default` and an issues entry's `params`.
+- New rules `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` and `dependentRequired`, with issue codes of the same names, and `"date"` from `Handle.render_as/1` for `format: date`.
+- An issue names the mutation that asked for its rule, and a mutation that adds one key to `required` is never named for the others.
+- A handle has `excluded?/1`, `payload/1`, `progress/1`, `dependents/2`, `version/1`, `hash/1`, `starting_values/3` and `from_form_data/2`, to render a form, show what is left, validate again at the right time, start a form from a saved record and read what a browser posts. `from_form_data/2` takes the `{name, text}` tuples `URI.query_decoder/1` gives, which keep the order a browser posted. `FeaturevisorSchemas.order_issues/2` puts issues in the order of the form.
+- A field's handle given `:undefined` reads the field as absent.
+- Schema specs of the CLI take `stickyFeatures`, `stickyVariables` and `expectedConstraints`.
+- `progress` lists an object's fields in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold by name, and a `required` issue brought by several keys names the first by name, in order of code points, as in every SDK.
+
 ## 2.3.0
 
 - Every evaluation runs four phases once each: `before_evaluation`, the evaluation, `after_evaluation` and the new `observe_evaluation`, which sees what the caller gets with where it came from, `:application`, `:dependency` or `:bulk`. One that raises, throws or exits reports `module_observer_error` once per module and datafile revision.
