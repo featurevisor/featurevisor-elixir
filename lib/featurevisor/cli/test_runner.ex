@@ -1435,13 +1435,33 @@ defmodule Featurevisor.CLI.TestRunner do
     errors ++ constraint_errors(assertion["expectedConstraints"], found)
   end
 
+  # Why an assertion's datafile lacks the schema it tests, for each way it can.
+  defp undelivered_message(schema, assertion, datafile) do
+    environment = assertion["environment"]
+    target = assertion["target"]
+
+    cond do
+      is_binary(target) and datafile["schemaVersion"] == "2" ->
+        ~s(Target "#{target}" builds datafiles with schema "2", which carry no schemas. Test schema "#{schema}" without a target, or with one that builds schema "4".)
+
+      is_binary(target) ->
+        ~s(Target "#{target}" does not deliver schema "#{schema}". Tag the schema for it, or list it in its includeSchemas.)
+
+      true ->
+        for_environment =
+          if is_binary(environment), do: ~s( for environment "#{environment}"), else: ""
+
+        ~s(The datafile#{for_environment} lacks schema "#{schema}", since its file could not be read. Run lint to see why.)
+    end
+  end
+
   # The errors of validating, and the constraints a form reads at each field the assertion expects.
   defp schema_errors(schema, assertion, datafile) do
     cond do
       not Map.has_key?(datafile["schemas"] || %{}, schema) ->
         {[
            schema_error(
-             ~s(Target "#{assertion["target"] || "undefined"}" does not deliver schema "#{schema}". Tag the schema for it, or list it in its includeSchemas.),
+             undelivered_message(schema, assertion, datafile),
              schema,
              nil
            )
@@ -1482,6 +1502,9 @@ defmodule Featurevisor.CLI.TestRunner do
     end
   end
 
+  # The order a spec's expected constraints are compared in, whatever order it lists them in.
+  @constraint_members ~w(required minLength maxLength min max step multiple)
+
   # The constraints that differ from what an assertion expects at its fields, as one error.
   defp constraint_errors(expected, found) when is_list(expected) do
     lines =
@@ -1490,10 +1513,10 @@ defmodule Featurevisor.CLI.TestRunner do
       |> Enum.flat_map(fn {each, index} ->
         actual = Enum.at(found, index) || %{}
 
-        each
-        |> Map.delete("path")
-        |> Enum.sort()
-        |> Enum.flat_map(fn {member, wanted} ->
+        @constraint_members
+        |> Enum.filter(&Map.has_key?(each, &1))
+        |> Enum.flat_map(fn member ->
+          wanted = each[member]
           got = Map.get(actual, member, if(member == "required", do: false, else: :undefined))
 
           if same_constraint?(got, wanted),
