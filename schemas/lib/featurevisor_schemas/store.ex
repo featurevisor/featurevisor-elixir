@@ -398,18 +398,12 @@ defmodule FeaturevisorSchemas.Store do
   # mutations applied for the value there. A walk is %{value, from, adjust, open}, with value
   # :undefined for none. Answers %{node, mpath, scopes, value, required, dependent_on, around,
   # excluded, open}.
-  def locate(store, root, steps, start \\ %{mpath: [], scopes: []}, walk \\ nil) do
-    initial = %{
-      node: root,
-      value: if(walk, do: walk.value, else: :undefined),
-      mpath: start.mpath,
-      scopes: start.scopes,
-      required: false,
-      dependent_on: nil,
-      around: :undefined,
-      excluded: false,
-      open: walk == nil or Map.get(walk, :open, false) == true
-    }
+  def locate(store, root, steps, start \\ %{mpath: [], scopes: []}, walk \\ nil)
+
+  def locate(_store, root, [], start, walk), do: location(root, start, walk)
+
+  def locate(store, root, steps, start, walk) do
+    initial = location(root, start, walk)
 
     steps
     |> Enum.with_index()
@@ -425,6 +419,20 @@ defmodule FeaturevisorSchemas.Store do
         {resolved, location} -> descend(step, resolved, location, in_view)
       end
     end)
+  end
+
+  defp location(root, start, walk) do
+    %{
+      node: root,
+      value: if(walk, do: walk.value, else: :undefined),
+      mpath: start.mpath,
+      scopes: start.scopes,
+      required: false,
+      dependent_on: nil,
+      around: :undefined,
+      excluded: false,
+      open: walk == nil or Map.get(walk, :open, false) == true
+    }
   end
 
   defp has_field?(node, key),

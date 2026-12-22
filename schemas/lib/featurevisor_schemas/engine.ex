@@ -38,6 +38,39 @@ defmodule FeaturevisorSchemas.Engine do
 
   def overrides, do: @overrides
 
+  # What a node holds, which is a map, read without the wrappers Map and Access put around the
+  # call, since validating asks for a handful of keys of every node.
+  @compile {:inline, get: 2, number_at: 2, text_at: 2, map_at: 2, list_at: 2}
+  defp get(node, key), do: :maps.get(key, node, nil)
+
+  defp number_at(node, key) do
+    case get(node, key) do
+      value when is_number(value) -> value
+      _ -> nil
+    end
+  end
+
+  defp text_at(node, key) do
+    case get(node, key) do
+      value when is_binary(value) -> value
+      _ -> nil
+    end
+  end
+
+  defp map_at(node, key) do
+    case get(node, key) do
+      value when is_map(value) -> value
+      _ -> nil
+    end
+  end
+
+  defp list_at(node, key) do
+    case get(node, key) do
+      value when is_list(value) -> value
+      _ -> nil
+    end
+  end
+
   # match answers conditions in the schema's package evaluation, with the context its
   # modules leave: fn conditions, input_reader -> boolean. The options are read, which answers
   # what a keyword reads outside the schema, fn source -> {:ok, value} | :error, reading, for a
@@ -381,15 +414,15 @@ defmodule FeaturevisorSchemas.Engine do
     do: Reading.read(reading, branch, value)
 
   defp validate_string(node, value, run, at) do
-    format = Map.get(node, "format", :undefined)
+    format = :maps.get("format", node, :undefined)
 
     run =
       if format != :undefined and not matches_format?(format, value),
         do: report(run, at, "format", %{"format" => format}),
         else: run
 
-    min_length = Values.number(node, "minLength")
-    max_length = Values.number(node, "maxLength")
+    min_length = number_at(node, "minLength")
+    max_length = number_at(node, "maxLength")
     length = if min_length || max_length, do: Values.length_of(value)
 
     run =
@@ -402,7 +435,7 @@ defmodule FeaturevisorSchemas.Engine do
         do: report(run, at, "maxLength", %{"maxLength" => max_length, "length" => length}),
         else: run
 
-    case Values.string(node, "pattern") do
+    case text_at(node, "pattern") do
       nil ->
         run
 
@@ -445,7 +478,7 @@ defmodule FeaturevisorSchemas.Engine do
   end
 
   defp limit(run, node, keyword, number, value, at) do
-    case Map.get(node, keyword) do
+    case :maps.get(keyword, node, nil) do
       bound when is_number(bound) ->
         if beyond?(keyword, number, Values.binary64(bound)),
           do: report(run, at, keyword, %{keyword => bound, "value" => value}),
@@ -462,7 +495,7 @@ defmodule FeaturevisorSchemas.Engine do
   defp beyond?("exclusiveMaximum", number, bound), do: number >= bound
 
   defp multiple_of(run, node, number, value, at) do
-    case Map.get(node, "multipleOf") do
+    case get(node, "multipleOf") do
       step when is_number(step) ->
         if multiple?(number, Values.binary64(step)),
           do: run,
@@ -485,8 +518,8 @@ defmodule FeaturevisorSchemas.Engine do
 
   defp validate_array(node, value, run, at) do
     count = length(value)
-    min_items = Values.number(node, "minItems")
-    max_items = Values.number(node, "maxItems")
+    min_items = number_at(node, "minItems")
+    max_items = number_at(node, "maxItems")
 
     run =
       if min_items && count < min_items,
@@ -499,7 +532,7 @@ defmodule FeaturevisorSchemas.Engine do
         else: run
 
     run =
-      if node["uniqueItems"] == true do
+      if get(node, "uniqueItems") == true do
         case repeated_at(value) do
           nil -> run
           index -> report(run, at, "uniqueItems", %{"index" => index})
@@ -563,11 +596,14 @@ defmodule FeaturevisorSchemas.Engine do
   def required_keys(node, value) do
     listed =
       case Map.get(node, "required") do
-        [key] when is_binary(key) ->
-          [{key, nil}]
-
-        keys when is_list(keys) and keys != [] ->
-          keys |> Enum.filter(&is_binary/1) |> Enum.uniq() |> Enum.map(&{&1, nil})
+        keys when is_list(keys) ->
+          keys
+          |> Enum.reduce([], fn key, listed ->
+            if is_binary(key) and not List.keymember?(listed, key, 0),
+              do: [{key, nil} | listed],
+              else: listed
+          end)
+          |> Enum.reverse()
 
         _ ->
           []
@@ -599,8 +635,8 @@ defmodule FeaturevisorSchemas.Engine do
   end
 
   defp validate_object(node, value, run, at) do
-    properties = Values.map(node, "properties")
-    additional = Map.get(node, "additionalProperties", :absent)
+    properties = map_at(node, "properties")
+    additional = :maps.get("additionalProperties", node, :absent)
 
     # Each key the object requires must be there, whatever properties holds.
     run =
@@ -658,19 +694,19 @@ defmodule FeaturevisorSchemas.Engine do
 
   defp validate_rules(node, value, run, at, reads) do
     cond do
-      is_binary(reference = node["schema"]) ->
+      is_binary(reference = get(node, "schema")) ->
         validate_reference(node, reference, value, run, at)
 
-      is_list(node["oneOf"]) ->
+      is_list(get(node, "oneOf")) ->
         validate_one_of(node, value, run, at)
 
-      Map.has_key?(node, "const") ->
+      :erlang.is_map_key("const", node) ->
         # A listed timestamp must still be one, so its typed rules run after the value matches.
         cond do
-          not Values.same?(value, node["const"]) ->
-            report(run, at, "const", %{"const" => node["const"]})
+          not Values.same?(value, get(node, "const")) ->
+            report(run, at, "const", %{"const" => get(node, "const")})
 
-          node["format"] == "date-time" ->
+          get(node, "format") == "date-time" ->
             validate_typed(node, value, run, at)
 
           true ->
@@ -680,7 +716,7 @@ defmodule FeaturevisorSchemas.Engine do
       reads != [] ->
         validate_read(node, reads, value, run, at)
 
-      is_list(options = node["enum"]) ->
+      is_list(options = get(node, "enum")) ->
         validate_listed(node, options, value, run, at)
 
       true ->
@@ -694,7 +730,7 @@ defmodule FeaturevisorSchemas.Engine do
         params = put_titles(%{"options" => options}, Enum.map(options, &option_entry(node, &1)))
         report(run, at, "enum", params)
 
-      node["format"] == "date-time" ->
+      get(node, "format") == "date-time" ->
         validate_typed(node, value, run, at)
 
       true ->
@@ -783,10 +819,10 @@ defmodule FeaturevisorSchemas.Engine do
 
   # A node's rules by its type: the type itself, then the keywords that type takes.
   defp validate_typed(node, value, run, at) do
-    type = node["type"]
+    type = get(node, "type")
 
     cond do
-      Map.has_key?(node, "type") and not type_matches?(type, value) ->
+      :erlang.is_map_key("type", node) and not type_matches?(type, value) ->
         report(run, at, "type", %{"type" => type, "received" => Values.kind_of(value)})
 
       # With a type, only its own keywords can apply.
@@ -923,7 +959,7 @@ defmodule FeaturevisorSchemas.Engine do
       (length(operation) <= length(rule) or whole)
   end
 
-  def mutations?(node), do: match?([_ | _], Values.list(node, "mutations"))
+  def mutations?(node), do: match?([_ | _], list_at(node, "mutations"))
 
   # Which of a node's mutations match the value at it, as a list of indexes.
   def matching_mutations(node, value, match) do
@@ -1290,8 +1326,8 @@ defmodule FeaturevisorSchemas.Engine do
   def validate_node(_node, _value, run, _at), do: run
 
   defp validate_scoped(node, value, run, at, reads) do
-    messages = Values.map(node, "messages")
-    title = Values.title(Values.map(node, "annotations"))
+    messages = map_at(node, "messages")
+    title = if annotations = map_at(node, "annotations"), do: Values.title(annotations)
 
     at =
       if messages || title do
@@ -1306,7 +1342,7 @@ defmodule FeaturevisorSchemas.Engine do
         at
       end
 
-    if match?([_ | _], Values.list(node, "issues")),
+    if match?([_ | _], list_at(node, "issues")),
       do: validate_issues(node, value, run, at, reads),
       else: validate_rules(node, value, run, at, reads)
   end

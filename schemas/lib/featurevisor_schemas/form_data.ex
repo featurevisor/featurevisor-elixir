@@ -8,7 +8,7 @@ defmodule FeaturevisorSchemas.FormData do
   # the number of entries, and one that would leave the lists more gaps than that number, since
   # no form sends either.
   #
-  # While a value is built, an object is a map and a list a {:list, map} from index to item, so
+  # While a value is built, an object is a map and a list a {:list, length, map} from index to item, so
   # a list with gaps can be built, and settle closes them.
 
   alias FeaturevisorSchemas.{Derived, Engine, Paths, Store, Values}
@@ -178,7 +178,7 @@ defmodule FeaturevisorSchemas.FormData do
   defp gaps_of(root, steps) do
     {gaps, _at} =
       Enum.reduce(steps, {0, root}, fn step, {gaps, at} ->
-        length = if match?({:list, _}, at), do: list_length(at), else: 0
+        length = if match?({:list, _, _}, at), do: list_length(at), else: 0
 
         gaps =
           case step do
@@ -192,12 +192,11 @@ defmodule FeaturevisorSchemas.FormData do
     gaps
   end
 
-  defp list_length({:list, items}),
-    do: if(map_size(items) == 0, do: 0, else: Enum.max(Map.keys(items)) + 1)
+  defp list_length({:list, length, _items}), do: length
 
   defp own(_at, :items), do: :undefined
-  defp own({:list, items}, {:index, index}), do: Map.get(items, index, :undefined)
-  defp own({:list, _items}, _step), do: :undefined
+  defp own({:list, _length, items}, {:index, index}), do: Map.get(items, index, :undefined)
+  defp own({:list, _length, _items}, _step), do: :undefined
   defp own(at, step) when is_map(at), do: Map.get(at, key_of(step), :undefined)
   defp own(_at, _step), do: :undefined
 
@@ -217,27 +216,21 @@ defmodule FeaturevisorSchemas.FormData do
   end
 
   defp make_child([next | _]) when next == :items or (is_tuple(next) and elem(next, 0) == :index),
-    do: {:list, %{}}
+    do: {:list, 0, %{}}
 
   defp make_child(_rest), do: %{}
 
   defp put_steps(container, [step | rest], value, keep) do
     case {container, step} do
-      {{:list, items}, :items} ->
-        index = list_length(container)
+      {{:list, length, items}, :items} ->
+        item = if rest == [], do: value, else: put_steps(make_child(rest), rest, value, keep)
+        {:list, length + 1, Map.put(items, length, item)}
 
-        {:list,
-         Map.put(
-           items,
-           index,
-           if(rest == [], do: value, else: put_steps(make_child(rest), rest, value, keep))
-         )}
+      {{:list, length, items}, {:index, index}} ->
+        item = put_child(Map.get(items, index, :undefined), rest, value, keep)
+        {:list, max(length, index + 1), Map.put(items, index, item)}
 
-      {{:list, items}, {:index, index}} ->
-        {:list,
-         Map.put(items, index, put_child(Map.get(items, index, :undefined), rest, value, keep))}
-
-      {{:list, _items}, _step} ->
+      {{:list, _length, _items}, _step} ->
         container
 
       {map, :items} when is_map(map) ->
@@ -254,7 +247,7 @@ defmodule FeaturevisorSchemas.FormData do
 
   defp put_child(existing, rest, value, keep) do
     child =
-      if is_map(existing) or match?({:list, _}, existing), do: existing, else: make_child(rest)
+      if is_map(existing) or match?({:list, _, _}, existing), do: existing, else: make_child(rest)
 
     put_steps(child, rest, value, keep)
   end
@@ -267,12 +260,11 @@ defmodule FeaturevisorSchemas.FormData do
   # optional one is filled only when that is all it requires, so one that needs a text field
   # stays absent. above names those objects: a schema by its hash, which a view's copies keep,
   # and any other object by itself.
-  defp settle(node, {:list, items}, store, above, _absent) do
-    resolved = Engine.resolve_node(node, store, {:list, items})
+  defp settle(node, {:list, length, items} = list, store, above, _absent) do
+    resolved = Engine.resolve_node(node, store, list)
     rules = resolved && Derived.non_null_branch(resolved, store)
     list_node = if rules && rules["type"] == "array", do: rules["items"]
     rows = Derived.object_node?(Engine.resolve_node(list_node, store))
-    length = list_length({:list, items})
 
     for index <- 0..(length - 1)//1,
         item = Map.get(items, index, :undefined),
