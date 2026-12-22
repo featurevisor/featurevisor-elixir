@@ -54,8 +54,9 @@ The Featurevisor Elixir SDK evaluates flags, variations and variables in Elixir 
   - [Read form data](#read-form-data)
   - [Validate on the server](#validate-on-the-server)
   - [Listen for changes](#listen-for-changes)
+  - [Values in other shapes](#values-in-other-shapes)
   - [Patterns](#patterns)
-  - [Diagnostics of a schema](#diagnostics-of-a-schema)
+  - [When validation fails closed](#when-validation-fails-closed)
 - [Close](#close)
 - [OpenFeature](#openfeature)
 - [CLI usage](#cli-usage)
@@ -655,13 +656,15 @@ Feature and variable leaves reach modules as dependencies, whose `dependency_of`
 
 ## Schemas
 
-Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have, and the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript.
+Schemas validate data against the [schemas](https://featurevisor.com/docs/schemas/#validate-application-data) your datafiles deliver, with the instance you already have. They use the same rules, messages and conditions as `@featurevisor/schemas` in JavaScript, and a value passes in one SDK when it passes in the others.
 
-Schemas are experimental, so their API may change in a minor release, as in JavaScript.
+Schemas are experimental, so their API may change in a minor release, as in JavaScript. [What stays the same](https://featurevisor.com/docs/schemas/#what-stays-the-same) lists what only a major release changes.
+
+The examples validate `signUp` as [Test the rules](https://featurevisor.com/docs/schemas/mutations/#test-the-rules) shows it whole. It words a few issues itself and gives no field a title. Where an example reads annotations or choices, it adds those of [Schema annotations](https://featurevisor.com/docs/schemas/annotations/), and says so. `Handle` stands for `FeaturevisorSchemas.Handle`, and `f` is an SDK instance with the project's datafile.
 
 ### Create a schemas instance
 
-They are a separate Hex package, released with the same version as the SDK:
+The schemas package is a separate Hex package, released with the same version as the SDK:
 
 ```elixir
 def deps do
@@ -672,21 +675,25 @@ def deps do
 end
 ```
 
-Create it from the SDK instance, not a child. Call it `s`, as the SDK instance is `f`:
+Create it from the SDK instance. Call it `s`, as the SDK instance is `f`:
 
 ```elixir
 s = FeaturevisorSchemas.create(f)
 ```
 
-It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. It and its handles are plain terms, safe to keep in application state and share between processes.
+It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Validate once `f` has its datafile, as you would evaluate flags. What it works out of a schema is kept until a datafile changes it, and it builds no code from text. It and its handles are plain terms, safe to keep in application state and share between processes.
+
+A child instance has its own context, so create schemas from the parent and pass a child's context to each call.
 
 ### Validate a value
 
 ```elixir
 value = %{
   "email" => "user-1@example.com",
+  "confirmEmail" => "user-1@example.com",
   "displayName" => "A",
-  "country" => "nl"
+  "country" => "nl",
+  "accountType" => "personal"
 }
 
 case FeaturevisorSchemas.validate(s, "signUp", value) do
@@ -695,90 +702,110 @@ case FeaturevisorSchemas.validate(s, "signUp", value) do
 end
 ```
 
-- `FeaturevisorSchemas.validate(s, key, value, context: context)` returns `{:ok, value}` or `{:error, issues}`. It never coerces or fills defaults.
-- The rules [read what people enter](https://featurevisor.com/docs/schemas/#read-what-people-enter) first, so an empty field counts as missing. The `value` is the value as they read it, without what the schema [leaves out](https://featurevisor.com/docs/schemas/#send-what-was-checked) and with text trimmed, which is what to send or store. A value they read as it is comes back as it was given, a struct included. One they change comes back as the maps and lists the package works with. The value you gave never changes.
-- `FeaturevisorSchemas.valid?/4` returns a boolean, and `validate!/4` returns the value or raises `FeaturevisorSchemas.ValidationError` with the issues.
-- `:context` is merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/#read-the-context) a schema's rules read.
-- A validation runs as the schema's own evaluation, so a [module](#modules)'s `before_evaluation` sees it, with `type` `schema` and the schema's `key`, and context the module adds reaches every condition, as it does for flags. `after_evaluation` and `observe_evaluation` see it too, with reason `"valid"`, `"invalid"` or `"schema_not_found"`, and `details` with `valid`, the schema's `hash` and each issue's `path`, `code` and `mutation`, never a value or a message. The result follows what comes back: `"valid"` passes the value, and `:error`, or `"invalid"` with no issues, fails it closed with one `refineError`. Checks in code run after the evaluation.
-- `FeaturevisorSchemas.keys(s)` lists the schemas the datafile has, and `FeaturevisorSchemas.has?(s, key)` says whether it has one.
+- `FeaturevisorSchemas.validate(s, key, value)` returns `{:ok, value}` with what was checked, or `{:error, issues}`. It never coerces, fills defaults or strips keys the schema allows.
+- `value` is [what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked), the value as the rules [read it](https://featurevisor.com/docs/schemas/#read-what-people-enter): without what is empty or left out, and with text trimmed. A value they read as it is comes back as you gave it, a struct included. One they change comes back as the maps and lists the package works with. The value you gave never changes.
+- `FeaturevisorSchemas.valid?(s, key, value)` returns a boolean, where you need no value back.
+- `FeaturevisorSchemas.validate!(s, key, value)` returns that same `value`, or raises `FeaturevisorSchemas.ValidationError`, for a script that wants a value or a stop.
+- All three take `context: context` as a last argument, merged over the instance's, for the [conditions](https://featurevisor.com/docs/schemas/mutations/#read-the-context) a schema's rules read.
+- A validation runs as the schema's own evaluation, through every [module](#modules) phase, with `type` `"schema"` and the schema's `key`. Context a module adds reaches every condition, as it does for flags. Its `reason` is `"valid"`, `"invalid"` or `"schema_not_found"`, and its `details` hold `valid`, the schema's `hash` and each issue by its `path`, `code` and `mutation`, never a value or a message. The validation follows what `after_evaluation` returns: `"valid"` passes the value, and `:error`, or `"invalid"` with no issues, fails it closed with one `refineError`. Describing a field, its constraints and choices, is a read that nothing observes.
+- `FeaturevisorSchemas.keys(s)` lists the schemas the datafile has, in name order by code point, and `FeaturevisorSchemas.has?(s, key)` says whether it has one.
 
-A value can be maps with string or atom keys, lists, primitives and structs. Lengths count code points, as the other SDKs do, where `String.length/1` counts graphemes.
+A key the datafile does not have [fails closed](https://featurevisor.com/docs/schemas/#when-validation-fails-closed): every value fails, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `:warn`, once per key. A target that forgot to deliver a schema is noticed rather than letting everything through.
 
-Values are read as JSON has them:
+A `FeaturevisorSchemas.ValidationError` has the schema's key in `schema` and its `issues`, which `FeaturevisorSchemas.flatten/1` groups by field, so one handler answers every bad request:
 
-- Keys become text. Where two keys become the same text, such as `:name` and `"name"`, the text key wins, so which one is kept never depends on the order of the map.
-- A `Decimal` is a number, a whole one where it is whole. NaN and infinity are text. A `DateTime`, `Date`, `NaiveDateTime` and `Time` are their ISO 8601 text, and any other struct is a map of its fields, so a request struct validates as an object.
-- Text that is not UTF-8 is a value like any other. Each invalid byte counts as one character, it matches no pattern and no format, and a key made of such bytes is one the schema does not have.
-- A pattern that backtracks is cut short after a fixed amount of work and matches nothing, so a value a request chose cannot hold a process for minutes.
+```elixir
+def create(conn, params) do
+  value = FeaturevisorSchemas.validate!(s, "signUp", params)
 
-A key the datafile does not have fails closed, with one `schemaNotFound` issue, and a `schema_not_found` [diagnostic](#diagnostics) at `:warn`, once per key until the next datafile.
-
-`required` applies with or without `properties`, so an object with only `additionalProperties` and `required: ["en-GB"]` must have an `en-GB` key.
+  json(conn, create_account(value))
+rescue
+  error in FeaturevisorSchemas.ValidationError ->
+    conn |> put_status(400) |> json(FeaturevisorSchemas.flatten(error.issues))
+end
+```
 
 ### Read the issues
 
-Every `FeaturevisorSchemas.Issue` has a `message`, a `path` of object keys and list indices, the `code` of the rule that failed, its `params`, and the `schema` validated. It encodes to JSON for an error response.
+Every `FeaturevisorSchemas.Issue` has a `message`, a `path` of object keys and list indices, the `code` of the rule that failed, its `params`, and the `schema` validated. It encodes with Jason in the shape JavaScript writes:
 
-Validation reports every issue it finds, so a form can mark every field at once. An issue about a field with a [title](https://featurevisor.com/docs/schemas/#title-the-fields) carries it in `params["title"]`, and one whose rule a [mutation](https://featurevisor.com/docs/schemas/#mutations) set names it in `mutation`.
-
-| Code                                   | Raised when                                                                                | Params                                                |
-| -------------------------------------- | ------------------------------------------------------------------------------------------ | ----------------------------------------------------- |
-| `type`                                 | The value has another type                                                                 | `type`, `received`                                    |
-| `const`, `enum`                        | The value is not one allowed                                                               | `const`, or `options` and `titles`, or `optionSource` |
-| `minimum`, `maximum`                   | A number is out of range                                                                   | The limit and `value`                                 |
-| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                                         | The limit and `value`                                 |
-| `multipleOf`                           | An integer is not a whole multiple                                                         | `multipleOf` and `value`                              |
-| `minLength`, `maxLength`               | A string is too short or too long                                                          | The limit and `length`                                |
-| `pattern`, `format`                    | A string has the wrong shape                                                               | `pattern` or `format`                                 |
-| `minItems`, `maxItems`                 | A list has too few or too many items                                                       | The limit and `count`                                 |
-| `uniqueItems`                          | A list repeats an item                                                                     | `index` of the first repeat                           |
-| `required`, `additionalProperties`     | A key is missing, or there is one it does not allow                                        | `key`, and `dependentOn`, the key that brings it      |
-| `oneOf`                                | No branch matches, or more than one does                                                   | `matches`                                             |
-| `refine`                               | An `issues` entry matches, or a [check in code](#check-in-code) fails                      | `refine`, the entry's key, and the entry's own params |
-| `refineError`                          | A check in code fails with an error, a limit has no value, or the schema cannot be applied | `refine`, for a check in code                         |
-| `schemaNotFound`                       | The datafile has no such schema or field                                                   | `schema`, and `field`                                 |
-
-A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about. The message names a field by its title, in the form's words, such as `Display name must be at least 2 characters long.`, and one without a title names the path and what was found. A `format` is `date`, `date-time` or `semver`. Any other shape of text, such as an email address, is a project's own `pattern`.
-
-`FeaturevisorSchemas.flatten(issues)` groups the messages by field, in the shape of Zod's `flattenError`:
-
-```elixir
-{:error, issues} ->
-  # %FeaturevisorSchemas.FlattenedIssues{form_errors: [], field_errors: %{"displayName" => ["..."]}}
-  conn |> put_status(422) |> json(FeaturevisorSchemas.flatten(issues))
+```json
+{
+  "message": "Use at least 2 characters",
+  "path": ["displayName"],
+  "code": "minLength",
+  "params": { "minLength": 2, "length": 1 },
+  "schema": "signUp"
+}
 ```
 
-The result is a struct that matches `%{form_errors: _, field_errors: _}`, and Jason writes it as JavaScript's `{"formErrors": [...], "fieldErrors": {...}}`, so a front end that expects Zod's shape reads it as it is. Issues, constraints and progress encode in JavaScript's shape too: an issue as `message`, `path`, `code`, `params`, `schema` and `mutation` when a mutation set the rule, and constraints as `required`, `minLength`, `maxLength`, `min`, `max`, `step` and `multiple`, leaving out what is unset. Build an issue of your own, such as one from a unique index, with `FeaturevisorSchemas.Issue.new(["email"], "taken", "That email is registered")`, put it in the list and flatten or order the whole of it.
+Validation reports every issue it finds, so a form can mark every field at once. This message is the schema's own, from its [messages](https://featurevisor.com/docs/schemas/#word-the-issues). An issue the schema does not word has a default message in English. It names the path and what it found, such as `Value at "displayName" must be at most 40 characters long (got 41).`, or the field's [title](https://featurevisor.com/docs/schemas/annotations/#title-the-fields) where it has one, `Display name must be at most 40 characters long.`, with the title in `params["title"]` too. An issue whose rule a [mutation](https://featurevisor.com/docs/schemas/mutations/) set names that in `mutation`.
 
-Issue codes and render names are macros, so a typo fails to compile and a name matches in a pattern: `require FeaturevisorSchemas.IssueCode, as: Code`, then `Code.required()` or `Code.min_length()`, and `FeaturevisorSchemas.RenderAs.select()`. They stay strings on the wire.
+| Code                                   | Raised when                                                                                | Params                                                                                              |
+| -------------------------------------- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| `type`                                 | The value has another type                                                                 | `type`, `received`                                                                                  |
+| `const`, `enum`                        | The value is not one allowed                                                               | `const`, or `options` and `titles`, or `optionSource`                                               |
+| `minimum`, `maximum`                   | A number is out of range                                                                   | The limit and `value`                                                                               |
+| `exclusiveMinimum`, `exclusiveMaximum` | A number is at or past a limit it must stay within                                         | The limit and `value`                                                                               |
+| `multipleOf`                           | An integer is not a whole multiple                                                         | `multipleOf` and `value`                                                                            |
+| `minLength`, `maxLength`               | A string is too short or too long                                                          | The limit and `length`                                                                              |
+| `pattern`, `format`                    | A string has the wrong shape                                                               | `pattern` or `format`                                                                               |
+| `minItems`, `maxItems`                 | A list has too few or too many items                                                       | The limit and `count`                                                                               |
+| `uniqueItems`                          | A list repeats an item                                                                     | `index` of the first repeat                                                                         |
+| `required`, `additionalProperties`     | A key is missing, or there is one it does not allow                                        | `key`, and `dependentOn`, the key that [brings it](https://featurevisor.com/docs/schemas/#require-keys-together) |
+| `oneOf`                                | No branch matches, or more than one does                                                   | `matches`                                                                                           |
+| `refine`                               | An `issues` entry matches, or a [check in code](#check-in-code) fails                      | `refine`, the entry's key, and the entry's own `params`                                             |
+| `refineError`                          | A check in code fails with an error, a limit has no value, or the schema cannot be applied | `refine`, for a check in code                                                                       |
+| `schemaNotFound`                       | The datafile has no such schema or field                                                   | `schema`, and `field`                                                                               |
+
+A `required` issue's path is the missing key's, and an `additionalProperties` issue's is the extra key's, so a form shows both beside the field they are about. A `format` is `date`, `date-time` or `semver`. Any other shape of text, such as an email address, is a project's own `pattern`.
+
+The codes are macros of `FeaturevisorSchemas.IssueCode`, so a typo fails to compile and a code matches in a pattern: `require FeaturevisorSchemas.IssueCode, as: Code`, then `Code.required()` or `Code.min_length()`. `FeaturevisorSchemas.RenderAs` does the same for the names [`render_as`](#read-constraints-and-choices) answers. They stay strings on the wire.
+
+`FeaturevisorSchemas.flatten/1` groups the messages by field, in the shape of Zod's `flattenError`, for showing them without a form library:
+
+```elixir
+FeaturevisorSchemas.flatten(issues)
+# %FeaturevisorSchemas.FlattenedIssues{
+#   form_errors: [],
+#   field_errors: %{"displayName" => ["Use at least 2 characters"]}
+# }
+```
+
+The result is a struct that matches `%{form_errors: _, field_errors: _}`, and Jason writes it as JavaScript's `{"formErrors": [...], "fieldErrors": {...}}`, so a front end that expects Zod's shape reads it as it is. Issues, constraints and progress encode in JavaScript's shape too.
 
 Validation promises no order. `FeaturevisorSchemas.order_issues/2` sorts issues as people read the form, by a handle's fields in their [order](#read-annotations), for a summary at the top or for focusing the first field with one. Give it the handle `Handle.with_input/3` makes for the value, when a choice or a mutation brings some of the fields:
 
 ```elixir
 {:error, issues} = FeaturevisorSchemas.validate(s, "signUp", value)
-view = Handle.with_input(sign_up, value)
+view = Handle.with_input(FeaturevisorSchemas.get(s, "signUp"), value)
 
 [first | _] = FeaturevisorSchemas.order_issues(issues, view)
-# the issue about "email", whichever order validation found them in
+# the issue about "displayName", whichever order validation found them in
 ```
 
-Issues about the whole value come first, then each object's fields in their order, depth first, rows by index, and keys the schema does not describe last. Issues at one place keep the order they came in. Both `flatten` and `order_issues` take any map with a `path`, and `flatten` a `message` too, so a finding your server makes under a code of its own goes beside its field like the rest.
+Issues about the whole value come first, then each object's fields in their order, depth first, rows by index, and keys the schema does not describe last. Issues at one place keep the order they came in.
+
+Both take any map with a `path`, so one your server answers with, under a code of its own, goes beside its field like the rest. Build one with `FeaturevisorSchemas.Issue.new(["email"], "taken", "That email is registered")`, put it in the list, and flatten or order the whole of it.
 
 ### Get a handle
 
-A handle is one schema as a term your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. `FeaturevisorSchemas.get(s, key)` gives one, and `FeaturevisorSchemas.Handle` reads it:
+A handle is one schema as a term your code holds: it validates, and describes the schema's fields, constraints, choices and annotations for a form. `FeaturevisorSchemas.get(s, key)` gives one, and `Handle` reads it:
 
 ```elixir
 alias FeaturevisorSchemas.Handle
 
 sign_up = FeaturevisorSchemas.get(s, "signUp")
+
+Handle.validate(sign_up, value)
+# the same result as FeaturevisorSchemas.validate(s, "signUp", value)
 ```
 
-A handle reads the current datafile whenever it is used, so keep one for the life of the application.
+A handle reads the current datafile whenever it is used, so one kept for the life of the application still picks up every new datafile. Making one per call is cheap, but there is no reason to.
 
 | Function                                            | What it gives                                                                                              |
 | --------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
-| `validate`, `valid?`, `validate!`                   | As on `FeaturevisorSchemas`, without the key                                                               |
+| `validate`, `valid?`, `validate!`                   | As on `FeaturevisorSchemas`, without the key, and with the context in `context: context`                   |
 | `field(handle, path)`                               | The handle of one field, such as `field(sign_up, "displayName")`                                           |
 | `fields`                                            | An object's fields' handles, in [order](#read-annotations), each with its `name`                           |
 | `constraints`, `field_constraints`                  | HTML validation attributes, by field path with `field_constraints`, [below](#read-constraints-and-choices) |
@@ -787,26 +814,44 @@ A handle reads the current datafile whenever it is used, so keep one for the lif
 | `annotations`                                       | Its [annotations](#read-annotations)                                                                       |
 | `starting_values(handle, saved, context: context)`  | The values [a form starts with](#start-a-form)                                                             |
 | `from_form_data(handle, data)`                      | A value read from [form data](#read-form-data)                                                             |
-| `with_input(handle, input, context: context)`       | The same handle with an [input](#follow-the-values-typed-so-far)                                           |
+| `with_input(handle, input, context: context)`       | The same handle with an [input](#follow-the-values-typed-so-far), such as the values typed so far          |
 | `excluded?`                                         | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                     |
 | `payload`                                           | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                           |
 | `progress`                                          | The fields required now, and those [without a value](#show-what-is-left)                                   |
 | `reads`                                             | The fields its rules' conditions read                                                                      |
 | `dependents(handle, path)`                          | The fields to [validate again](#validate-again-at-the-right-time) when one changes                         |
 | `version`                                           | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time)        |
-| `hash`                                              | The hash the build wrote for the schema, or `nil` when the datafile has no such schema                     |
 | `subscribe(handle, listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                       |
+| `hash`                                              | Text the build writes, which changes with the schema or what its conditions read                           |
 | `key`, `path`, `name`                               | The schema's key, and the field's path and own name                                                        |
 
-`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the branches one field tells apart. It stops at any other `oneOf`. A path the schema lacks fails closed with `schemaNotFound`, with the `field` in its params, and with no `schema_not_found` diagnostic, since the schema itself is there.
+`field` takes a field name as form libraries write it: `address.city`, `items.0.name` or `items[0].name`, and `items[].name` for every item alike. It follows references, and goes into a nullable object and the [branches one field tells apart](https://featurevisor.com/docs/schemas/#tell-objects-apart). It stops at any other `oneOf`. A field's handle reports issues with paths relative to the field, and a path the schema lacks fails closed with `schemaNotFound`, with the `field` in its params, and with no `schema_not_found` diagnostic, since the schema itself is there.
 
-Given `:undefined`, as a form library's field validator gives an empty field, a field's handle reads the field as absent. `Handle.field(sign_up, "taxId")` passes it, and `Handle.field(sign_up, "displayName")` reports `required`, since `signUp` requires a display name. `nil` is the JSON `null`, which is a value.
+Form libraries validate an empty field by passing nothing, and a field's handle reads `:undefined` as a missing field. `Handle.validate(Handle.field(sign_up, "taxId"), :undefined)` passes, and the same for `"displayName"` reports `required`, since `signUp` requires a display name. `nil` is the JSON `null`, which is a value.
+
+Before the datafile has arrived, or when its target does not deliver the schema, `Handle.hash/1` is `nil`, so a form can wait for it.
+
+`Handle.field_constraints/1`, `Handle.fields/1`, `Handle.name/1` and `FeaturevisorSchemas.Constraints.attributes/1` are this SDK's conveniences, on top of what JavaScript has.
 
 ### Read constraints and choices
 
-`Handle.constraints/1` gives a `FeaturevisorSchemas.Constraints`, named after HTML attributes:
+`Handle.field_constraints/1` gives each field's `FeaturevisorSchemas.Constraints` by path, named after HTML attributes, so they spread onto an input. Only what a field sets is shown here, and the rest is `nil` or `false`:
 
 ```elixir
+Handle.field_constraints(sign_up)
+# %{
+#   "email" => %Constraints{required: true},
+#   "confirmEmail" => %Constraints{required: true},
+#   "displayName" => %Constraints{required: true, min_length: 2, max_length: 40},
+#   "password" => %Constraints{min_length: 8},
+#   "country" => %Constraints{required: true},
+#   "accountType" => %Constraints{required: true},
+#   "taxId" => %Constraints{},
+#   "referredBy" => %Constraints{min_length: 2},
+#   "invites" => %Constraints{multiple: true},
+#   ...
+# }
+
 constraints = sign_up |> Handle.field("displayName") |> Handle.constraints()
 # %FeaturevisorSchemas.Constraints{required: true, min_length: 2, max_length: 40}
 
@@ -816,34 +861,61 @@ FeaturevisorSchemas.Constraints.attributes(constraints)
 
 - `required`, when the key is required, so an input left empty fails
 - `min_length` and `max_length`, from the same rules on a string
-- `min` and `max`, from `minimum` and `maximum` on a number, and from `exclusiveMinimum` and `exclusiveMaximum`, where an `integer` above an exclusive bound starts at the next one and a multiple at the next multiple, since a browser counts steps from `min`. A decimal has no next value, so its exclusive bound stays.
-- `step`, for an `integer`: its `multipleOf`, or 1. A `number` has none, so write `step="any"` before these.
+- `min` and `max`, from a number's limits, so an `integer` with `exclusiveMinimum: 0` has `min: 1`
+- `step`, for an `integer`: its `multipleOf`, or 1. A `number` has none, and a number input without one refuses `1.2`, so write `step="any"` before the constraints
 - `multiple`, for a list, such as a multiple select
 
-`Handle.options/1` lists a field's choices in the order of its rules, each a `FeaturevisorSchemas.Option` with what its [annotations](https://featurevisor.com/docs/schemas/#label-the-choices) say, and `Handle.option/2` finds one, for showing a value saved earlier:
+An input left empty fails only some fields. A nullable field reads it as `nil`, an unchecked box as `false` and a list with nothing chosen as `[]`, so those leave `required` out. `pattern` is left out too, since browsers compile patterns their own way, and validation still checks it.
+
+`Handle.options/1` lists a field's choices in the order of its rules, each a `FeaturevisorSchemas.Option` with what its [annotations](https://featurevisor.com/docs/schemas/annotations/#label-the-choices) say, and `Handle.option/2` finds one, for showing a value saved earlier. With the choices that [Give choices their own fields](https://featurevisor.com/docs/schemas/annotations/#give-choices-their-own-fields) gives `country`:
 
 ```elixir
 country = Handle.field(sign_up, "country")
 
-Handle.options(country)             # nl, de and be
-Handle.option(country, "nl").title  # "Netherlands"
-Handle.option(country, "fr")        # nil
+Enum.map(Handle.options(country), & &1.fields)
+# [
+#   %{"value" => "nl", "title" => "Netherlands", "flag" => "nl", "region" => "benelux"},
+#   %{"value" => "de", "title" => "Germany", "flag" => "de", "region" => "dach"},
+#   %{"value" => "be", "title" => "Belgium", "hidden" => true}
+# ]
+
+Handle.option(country, "nl").title # "Netherlands"
+Handle.option(country, "fr")       # nil
 ```
 
-A schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives. `Handle.render_as/1` answers the switch every generic form writes, from the field's rules alone: `text`, `date`, `date-time`, `version`, `number`, `boolean`, `select`, `multiselect`, `object` or `list`. Your own annotation, such as `input: select`, still wins over it.
+A field without choices has none, `[]`, and a schema the datafile lacks has no constraints and no choices, so a form renders before its datafile arrives.
+
+`Handle.render_as/1` answers the switch every generic form writes, from the field's rules alone:
+
+| `render_as`          | From                                              |
+| -------------------- | ------------------------------------------------- |
+| `"text"`             | `type: string`, or a nullable one                 |
+| `"date"`, `"date-time"` | A string with that `format`                    |
+| `"version"`          | A string with `format: semver`                    |
+| `"number"`           | `type: integer` or `type: number`                 |
+| `"boolean"`          | `type: boolean`, or `const: true`                 |
+| `"select"`           | Any other `enum`, `const` or `oneOf` of constants |
+| `"multiselect"`      | A list whose items are choices                    |
+| `"object"`, `"list"` | An object, or any other list                      |
+
+Any other `oneOf` has no `render_as`, and the handle answers `nil`. Your own annotation, such as `input: select`, still wins over it.
 
 ### Read annotations
 
-A handle's `annotations` are its node's own, and `fields` gives an object's fields in its `order`:
+A handle's `annotations` are its node's own, and `fields` gives an object's fields in its `order`. With the annotations of [Schema annotations](https://featurevisor.com/docs/schemas/annotations/):
 
 ```elixir
-Handle.annotations(sign_up)["title"] # "Create your account"
+Handle.annotations(sign_up)["title"]                          # "Create your account"
+Handle.annotations(Handle.field(sign_up, "email"))["placeholder"] # "user-1@example.com"
+Handle.annotations(Handle.field(sign_up, "country"))["default"]   # "nl"
 
 sign_up |> Handle.fields() |> Enum.map(&Handle.path/1)
-# ["displayName", "email", "country"]
+# ["displayName", "email", "country", "accountType", "address", ...]
 ```
 
-`default` is the value a form starts a field with, and a handle from `with_input` has the one a [mutation sets](https://featurevisor.com/docs/schemas/annotations/#start-a-field-with-a-value). Fields an `order` annotation leaves out come after it, in name order by Unicode code point, as in every SDK. A field or schema the datafile lacks has no annotations. [Annotations](https://featurevisor.com/docs/schemas/annotations/) on Schemas writes them.
+The three fields `order` lists come first, and the rest follow in name order by Unicode code point, as in every SDK.
+
+Each field from `fields` is the handle `field` gives, with its own `name` and its `path`, the name form libraries and issues use. An object field's `fields` follow its own [`order`](https://featurevisor.com/docs/schemas/annotations/#order-nested-fields), a referenced schema's included, and a handle from `with_input` follows the mutations that [change it](https://featurevisor.com/docs/schemas/annotations/#change-the-order-by-condition). A field or schema the datafile lacks has no annotations, `%{}`. [Schema annotations](https://featurevisor.com/docs/schemas/annotations/) writes them.
 
 ### Start a form
 
@@ -854,19 +926,19 @@ Handle.starting_values(sign_up)
 # %{"country" => "nl"}
 
 Handle.starting_values(sign_up, %{"id" => 7, "displayName" => "Ada", "accountType" => nil})
-# %{"country" => "nl", "displayName" => "Ada"}
+# %{"displayName" => "Ada", "country" => "nl"}
 ```
 
 - A key the schema does not have is left out, such as the record's `id`, since it would fail the whole form.
-- A field saved as `nil` starts empty, never from its default, so nobody's cleared answer comes back. No record, and a record that is `nil`, both start from the defaults.
-- A default follows the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match, in the context and for the values the form starts with. Pass `context: context` third for another context.
+- A field saved as `nil` starts empty, never from its default, so nobody's cleared answer comes back. A record that is `nil` itself is no record, and starts from the defaults.
+- A default follows the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match, in the context and for the values the form starts with. Pass `context: context` third for another context.
 - `Handle.starting_values(Handle.field(sign_up, "invites[]"))` is what a new row of a list starts with.
 
 It checks nothing and changes nothing you give it. Before the datafile has arrived it gives `%{}`.
 
 ### Follow the values typed so far
 
-A handle's constraints and choices describe the schema's own rules, which no condition changes. `Handle.with_input/3` gives the same handle with an input, such as a form's values, with the [mutations](https://featurevisor.com/docs/schemas/#mutations) that match it applied, so a tax ID shows as required once a business account is chosen:
+A handle's constraints and choices describe the schema's own rules, with the mutations that always apply. `Handle.with_input/3` gives the same handle with an input, such as a form's values, and the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied. A tax ID then shows as required once a business account is chosen, before anything is sent:
 
 ```elixir
 values = %{
@@ -874,35 +946,38 @@ values = %{
   "country" => "nl"
 }
 
-(sign_up |> Handle.field("taxId") |> Handle.constraints()).required                                 # false
-(sign_up |> Handle.with_input(values) |> Handle.field("taxId") |> Handle.constraints()).required    # true
+(sign_up |> Handle.field("taxId") |> Handle.constraints()).required
+# false
+
+(sign_up |> Handle.with_input(values) |> Handle.field("taxId") |> Handle.constraints()).required
+# true
 ```
 
-Every function follows the input, at every depth. `Handle.reads/1` lists the fields the conditions of a handle's mutations and issues read, `["accountType", "country", "confirmEmail", "email", "displayName", "invites[].admin"]` for `signUp`, so a LiveView can validate again only when one of them changes.
+Every function follows the input, at every depth: `constraints`, `options`, `render_as`, `annotations`, `fields` and `field`. Make one where you render rather than keeping one. A view follows the instance's context too, so after `Featurevisor.set_context(f, %{"plan" => "paid"})` its constraints give the display name `max_length: 80`, from the `longerNames` mutation. `Handle.reads/1` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `["accountType", "country", "confirmEmail", "email", "displayName", "invites[].admin"]`.
 
 ### Leave out what does not apply
 
-A field the schema [excludes](https://featurevisor.com/docs/schemas/#leave-out-what-does-not-apply) stays in `fields`, so your form chooses whether to hide it or keep its place. `Handle.excluded?/1` says which, and `Handle.payload/1` is the input as the rules read it. Once `signUp` leaves the tax ID out of a personal account:
+A field the schema [excludes](https://featurevisor.com/docs/schemas/#leave-out-what-does-not-apply) stays in `fields`, so your form chooses whether to hide it or keep its place. `Handle.excluded?/1` says which, and `Handle.payload/1` is the input as the rules read it. `signUp` leaves the tax ID out of a personal account:
 
 ```elixir
 view =
   Handle.with_input(sign_up, %{
     "email" => "user-1@example.com",
-    "displayName" => "  Ada ",
+    "displayName" => "Ada",
     "accountType" => "personal",
     "taxId" => "NL123456789B01"
   })
 
 view |> Handle.fields() |> Enum.reject(&Handle.excluded?/1) |> Enum.map(&Handle.name/1)
-# ["email", "confirmEmail", "displayName", "country", "accountType", "invites"]
+# every field but "taxId"
 
 Handle.payload(view)
-# %{"accountType" => "personal", "displayName" => "Ada", "email" => "user-1@example.com"}
+# %{"email" => "user-1@example.com", "displayName" => "Ada", "accountType" => "personal"}
 ```
 
-`payload` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft. It is `nil` outside a view, for a field the input leaves out, and for an input of `nil` itself, as Elixir has one `nil` for JavaScript's `undefined` and `null`. Where those differ for you, read the input you gave.
+`payload` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft, or a form library that submits its own copy of the values. It is `nil` outside a view, for a field the input leaves out, and for an input of `nil` itself, as Elixir has one `nil` for JavaScript's `undefined` and `null`. Where those differ for you, read the input you gave.
 
-To send or store a value, use what `validate` answers with, which leaves out the same and passed every rule. Nothing checks an excluded field, and a request can hold anything in one, so never store the body itself.
+To send or store a value, use what `validate` returns, which leaves out the same and passed every rule, as [Send what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked) explains. Nothing checks an excluded field, and a request can hold anything in one, so never store the body itself.
 
 ### Show what is left
 
@@ -923,8 +998,8 @@ Rows are named by their index, such as `invites.1.name`. An object's keys come i
 One field's change can make another wrong. `Handle.dependents/2` gives the fields whose rules read a field, whether or not they match now, so a form validates those again and no others:
 
 ```elixir
-Handle.dependents(sign_up, "accountType")    # ["taxId"]
-Handle.dependents(sign_up, "email")          # ["confirmEmail"]
+Handle.dependents(sign_up, "accountType")     # ["taxId"]
+Handle.dependents(sign_up, "email")           # ["confirmEmail", "displayName"]
 Handle.dependents(sign_up, "invites.2.admin") # ["invites.2.name"]
 ```
 
@@ -939,26 +1014,69 @@ Handle.version(sign_up) == before
 # false, since the longerNames mutation reads the plan
 ```
 
+`Handle.hash/1` is the hash the build wrote for the schema, or `nil` for one the datafile lacks.
+
 ### Choose the messages
 
 `:messages` on `create` words every schema's issues, per code, as text with placeholders or a function of the params and the `FeaturevisorSchemas.MessageInfo`:
 
 ```elixir
-s = FeaturevisorSchemas.create(f, messages: %{"required" => "This field is required"})
+s =
+  FeaturevisorSchemas.create(f,
+    messages: %{
+      "required" => "This field is required",
+      "maxLength" => fn params, _info ->
+        "#{params["length"]} of #{params["maxLength"]} characters"
+      end
+    }
+  )
 ```
 
-`:messages` on `FeaturevisorSchemas.get/3` words one form, by field and code, such as `messages: %{"displayName" => %{"minLength" => "Use {minLength} characters or more"}}`. For each issue, the first of these that words it wins:
+`:messages` on `FeaturevisorSchemas.get/3` words one form, in the shape a schema's [messages](https://featurevisor.com/docs/schemas/#word-the-issues) take. Define it once, outside the code that renders:
+
+```elixir
+leaderboard = [
+  messages: %{
+    "displayName" => %{
+      "maxLength" => "Names on the leaderboard fit {maxLength} characters"
+    }
+  }
+]
+
+leaderboard_sign_up = FeaturevisorSchemas.get(s, "signUp", leaderboard)
+```
+
+A key that holds a map is a field's path, as [`field`](#get-a-handle) reads one, so `"address.city" => %{"required" => "Which city?"}` words the same field as `"address" => %{"city" => %{"required" => "Which city?"}}`, and an item is `[]` at any index. A key that holds text or a function is an issue code. Keys can be atoms or text.
+
+For each issue, the first of these that words it wins:
 
 1. A check in code's own message, then the form's.
 2. The schema's own, and then the `message` of its [issues](https://featurevisor.com/docs/schemas/#issues) entry.
-3. The application's, from `create`.
+3. The application's, from `:messages` on `create`.
 4. The default, in English.
 
-`:translate` on `create` gets each issue, with the message chosen, and returns what the issue says, or `nil` to keep it. With translations, `:messages` holds keys, such as `errors.required`, and `:translate` turns each into text, with Gettext for example.
+`:translate` on `create` gets each issue, with the message chosen and a `FeaturevisorSchemas.MessageInfo` holding the context, and returns what the issue says, or `nil` to keep it.
+
+A project writes every message as text or every one as a key. With translations, `:messages` holds keys, such as `errors.required`, and `:translate` turns each into text, where `MyApp.Translate.t/3` is your translation function:
+
+```elixir
+s =
+  FeaturevisorSchemas.create(f,
+    messages: %{
+      "required" => "errors.required",
+      "pattern" => "errors.pattern"
+    },
+    translate: fn issue, info ->
+      MyApp.Translate.t(issue.message, issue.params, info.context["locale"])
+    end
+  )
+```
+
+A key reaches `:translate` as written, since the package fills a message's `{placeholders}` and changes nothing else, and the last step hands a key on unchanged. Titles and choices' titles can be keys too, which your components translate as they render them, as [Rendering forms](https://featurevisor.com/docs/use-cases/rendering-forms/#use-translation-keys) shows. An issue's `params["title"]` and `params["titles"]` hold them as written, so translate those keys before a message names them.
 
 ### Check in code
 
-Some checks need your application, such as whether a display name is taken. Give them to a handle in `:refine`, each a `FeaturevisorSchemas.Refinement` with a key and a check, and the path it checks, a message and `reads` as it needs them:
+Some checks need your application, such as whether a display name is taken. Give them to a handle in `:refine`, each a `FeaturevisorSchemas.Refinement` with a `key` and a `check`, and the `path` it checks, a `message` and `reads` as it needs them:
 
 ```elixir
 sign_up =
@@ -976,18 +1094,18 @@ sign_up =
 Handle.validate(sign_up, value)
 ```
 
-- A check gets the value at its path, and a `FeaturevisorSchemas.CheckInfo` with the `input` and the `context`. It returns `true` when the value passes.
+- A check gets the value at its path, and a `FeaturevisorSchemas.CheckInfo` with the `input` and the `context`, which `CheckInfo.read(info, "country")` reads a field of. It returns `true` when the value passes. Both values are as the rules [read them](https://featurevisor.com/docs/schemas/#read-what-people-enter), so a check never sees an empty or excluded field.
 - `input` is the whole value on the schema's handle, and the field's own value on a field's handle, such as `Handle.field(sign_up, "displayName")`. A field's handle from [`with_input`](#follow-the-values-typed-so-far) is the exception: its checks get the whole input, with the field's value in its place.
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
-- Its issue has code `refine` and the `refine` param `"nameAvailable"`, with the field's title. A check that returns `{:error, reason}`, raises or exits gives `refineError`, and validation fails closed, with a `schema_check_error` [diagnostic](#diagnostics) that carries the error.
-- Without a path, the check gets the whole value, and runs only when the value has no issue at all. `reads: ["country"]` names other fields whose issues hold it back too.
-- Checks run in order, in the calling process.
+- Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `["items"]` for a check of an order's total.
+- Its issue has `code` `"refine"` and `params` with `"refine"` set to `"nameAvailable"`, with the field's title. A check that returns `{:error, reason}`, raises or exits gives `refineError`, and validation fails closed, with a [`schema_check_error`](#when-validation-fails-closed) diagnostic that carries the error.
+- Checks run in order, in the calling process. Validation is synchronous, so a check that waits on a service holds the caller.
 
-A check runs once for every row or value its path reaches, one after another, so a list of 1,000 rows calls it 1,000 times. A check that calls a service can keep its answers by value.
+What a handle checks is fixed when it is created. A check runs once for every row or value its path reaches, one after another, so a list of 1,000 rows calls it 1,000 times. A check that calls a service can keep its answers by value. On a server, give the same key its own `check`, such as a database lookup, so its issue matches the browser's.
 
 ### Options from your application
 
-Some lists only your application can answer for, such as cities for a `city` field. Give a handle a `FeaturevisorSchemas.OptionSource` in `:option_sources`, with a key, a path, and a `search`, a `lookup` or both:
+Some lists only your application can answer for, such as cities for a `city` field, as [Rendering forms](https://featurevisor.com/docs/use-cases/rendering-forms/#suggest-choices-from-your-api) adds. Give a handle a `FeaturevisorSchemas.OptionSource` in `:option_sources`, with a `key`, a `path`, and a `search`, a `lookup` or both:
 
 ```elixir
 cities = %FeaturevisorSchemas.OptionSource{
@@ -1010,24 +1128,30 @@ city =
   |> Handle.with_input(%{"country" => "nl"})
   |> Handle.field("city")
 
-{:ok, suggestions} = Handle.search(city, "am")
-# Amsterdam and Amersfoort
+Handle.search(city, "am")
+# {:ok, [%FeaturevisorSchemas.Option{value: "Amsterdam"}, %FeaturevisorSchemas.Option{value: "Amersfoort"}]}
+
+Handle.lookup(city, "Utrecht")
+# {:ok, %FeaturevisorSchemas.Option{value: "Utrecht", title: "Utrecht"}}
 ```
 
-- `search` returns `{:ok, choices}`, each a value or a map with a `"value"`. A handle's `search` passes it the values given to `with_input`, so the cities follow the country. `Handle.can_search?/1` says whether a field has one.
-- `lookup` returns what the source says about a value, `{:ok, fields}` when found, or `:error` when there is none. A handle's `lookup` returns the schema's own choice first, then the source's.
-- Validation runs `lookup` as a [check in code](#check-in-code), after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A value it cannot find has code `enum`, worded by its message. A lookup that returns `{:error, reason}`, raises or exits gives `refineError` and `schema_check_error`, as a check does.
+- `search` returns `{:ok, choices}`, each a value or a map with a `"value"`. A handle's `search` passes it the values given to `with_input` as `input`, so the cities follow the country, and `nil` without them. `Handle.can_search?/1` says whether a field has a source that searches.
+- `lookup` returns what the source says about a value, `{:ok, fields}` when found, or `:error` when there is none. A handle's `lookup` returns the schema's own choice first, then the source's, for showing a value saved earlier.
+- Validation runs `lookup` as a [check in code](#check-in-code): after the schema's rules, only for a value that is there, and not while a field `reads` names has an issue. A field's handle from `with_input` runs it with the whole input, so a field checked as the user types is looked up too. A value it cannot find has `code` `"enum"` and `params` with `"optionSource"` set to `"cities"`, worded by `message`, and otherwise `Value at "city" is not one of its choices.` A lookup that returns `{:error, reason}`, raises or exits gives `refineError` and `schema_check_error`, as a check does.
+- Sources that only search change nothing, and suit a field that takes any text but suggests some.
+
+A field whose schema lists its own choices validates against them first, so a lookup only sees a value they allow. On a server, give the same key a `lookup` against your database, so its issue matches the browser's.
 
 ### Read form data
 
-A form posted to a server arrives as text. Validation never coerces, so read the names and texts by the schema's types first. `Handle.from_form_data/2` takes a list of `{name, text}` tuples in the order a browser posted them, which `URI.query_decoder/1` gives for a body, or the raw body itself as text, which it reads that way. A map or anything else raises an `ArgumentError` that says what it takes:
+A form posted to a server arrives as text. Validation never coerces, so read the names and texts by the schema's types first. `Handle.from_form_data/2` takes the raw body as text, or a list of `{name, text}` tuples in the order a browser posted them, which `URI.query_decoder/1` gives for a body:
 
 ```elixir
-data = body |> URI.query_decoder() |> Enum.to_list()
-
-value = Handle.from_form_data(sign_up, data)
+value = Handle.from_form_data(sign_up, body)
 result = Handle.validate(sign_up, value)
 ```
+
+The body is read as `URLSearchParams` reads it: a plus is a space, a bad escape stays as written, bytes that are not UTF-8 read as U+FFFD, and an empty piece such as the one in `a=1&&b` names no field. Anything else, such as a map, raises an `ArgumentError` that says what it takes. Plug's `params` already parse brackets into nested maps, and a map has lost the order of its names, so read the body again, or build the list yourself. The last of a name given twice wins for a field that is no list, which is why the order matters.
 
 | Form data                                      | Value                                    |
 | ---------------------------------------------- | ---------------------------------------- |
@@ -1043,9 +1167,7 @@ result = Handle.validate(sign_up, value)
 | A row of maps with every input empty           | `%{}`, so later rows keep their indices  |
 | An index not below the number of entries       | Left out                                 |
 
-Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. A body of three entries that names `invites.5000.email` reads no such row, so one field cannot build a list of thousands.
-
-Plug's `params` already parse brackets into nested maps, so they are no input for it, and a map has lost the order of its names. Read the body again with `URI.query_decoder/1`, or build the list yourself. The last of a name given twice wins for a field that is no list, which is why the order matters.
+Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds. A form of three entries that names `invites.5000.email` reads no such row, so one field cannot build a list of thousands.
 
 ### Validate on the server
 
@@ -1053,7 +1175,9 @@ Plug's `params` already parse brackets into nested maps, so they are no input fo
 
 ```elixir
 def create(conn, params) do
-  case FeaturevisorSchemas.validate(s, "signUp", params) do
+  context = %{"plan" => conn.assigns.plan}
+
+  case FeaturevisorSchemas.validate(s, "signUp", params, context: context) do
     {:ok, params} ->
       json(conn, Accounts.create!(params))
 
@@ -1063,41 +1187,65 @@ def create(conn, params) do
 end
 ```
 
-A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree.
+The handler gets [what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked), without any field the schema leaves out, whatever the request sent.
+
+A rule changed in your project reaches the browser and the server at their next datafile, so the two never disagree. A schema whose conditions read who is asking, such as `longerNames` reading `plan`, needs the request's context: pass it as `context:`, as above.
 
 ### Listen for changes
 
-`Handle.subscribe/2` calls back when a new datafile changes the schema, and returns a function that stops it:
+Code without a render loop, such as a LiveView that renders again on a message, listens with `Handle.subscribe/2`. It calls back when a new datafile changes the schema, and returns a function that stops it. A change to a schema it references counts. So does a change to a segment, flag or global variable its conditions read, such as `payingAccounts` or `strictNames`, since a schema's [`hash`](#get-a-handle) covers them:
 
 ```elixir
 pid = self()
-stop = s |> FeaturevisorSchemas.get("signUp") |> Handle.subscribe(fn -> send(pid, :schema_changed) end)
+country = sign_up |> Handle.field("country")
+
+stop = Handle.subscribe(country, fn -> send(pid, :country_changed) end)
 ```
 
-A datafile whose schema is unchanged calls nothing. `FeaturevisorSchemas.close(s)` removes its module from the Featurevisor instance.
+A datafile that changes none of these calls nothing. `FeaturevisorSchemas.close(s)` removes its module from the Featurevisor instance.
+
+JavaScript also has `formAction`, which answers a form posted to a server action, and generated types per schema. Neither has a counterpart in this SDK.
+
+### Values in other shapes
+
+A value can be maps with string or atom keys, lists, primitives and structs, and values are read as JSON has them:
+
+- Keys become text. Where two keys become the same text, such as `:name` and `"name"`, the text key wins, so which one is kept never depends on the order of the map.
+- A `Decimal` is a number, a whole one where it is whole. NaN and infinity are text. A `DateTime`, `Date`, `NaiveDateTime` and `Time` are their ISO 8601 text, and any other struct is a map of its fields, so a request struct validates as an object.
+- Text that is not UTF-8 is a value like any other. Each invalid byte counts as one character, it matches no pattern and no format, and a key made of such bytes is one the schema does not have.
+- Lengths count code points, as the other SDKs do, where `String.length/1` counts graphemes.
+- `required` applies with or without `properties`, so an object with only `additionalProperties` and `required: ["en-GB"]` must have an `en-GB` key.
 
 ### Patterns
 
-Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A mutation whose operations cannot be applied fails the value with `refineError` and one `schema_mutation_error` diagnostic.
+Schema patterns are JavaScript regular expressions with the `u` flag, and they mean the same here: `^` and `$` are the start and end of the value, `\s` is JavaScript's whitespace, and `.` reads an emoji as one character, as lengths do. A pattern that does not compile with `u`, such as `[a-z\_]`, fails every value with one `schema_pattern_unsupported` diagnostic. A pattern that backtracks is cut short after a fixed amount of work and matches nothing, so a value a request chose cannot hold a process for minutes.
 
-A schema that references itself can nest at most 128 references deep in a value, a limit on how deep a value can go. A value nested deeper fails with `refineError` and a `schema_reference_depth` diagnostic, and so does a loop of references at one value, which lint rejects.
+### When validation fails closed
 
-### Diagnostics of a schema
+A schema that fails values closed says why with an `:error` [diagnostic](#diagnostics), so one shows up where flags' errors do:
 
-A schema that fails values closed says why with an `:error` [diagnostic](#diagnostics), once per datafile revision, so a new datafile reports again:
+| Code                         | Reported when                                                                                                                         |
+| ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
+| `schema_not_found`           | A key the datafile does not have is validated, at `:warn`                                                                             |
+| `schema_pattern_unsupported` | A pattern does not compile                                                                                                            |
+| `schema_mutation_error`      | A mutation cannot be applied, with the error in `original_error`                                                                      |
+| `schema_reference_depth`     | A value nests a schema's references to itself more than 128 deep                                                                      |
+| `schema_check_error`         | A [check in code](#check-in-code) or a lookup fails, with its error                                                                   |
+| `schema_read_missing`        | A [limit read from elsewhere](https://featurevisor.com/docs/schemas/mutations/#read-limits-from-elsewhere) has no value, and no `ifMissing` |
+| `schema_read_invalid`        | A limit reads a value it cannot use, such as text for a `maximum`                                                                     |
+| `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know                                                         |
+| `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `:debug`                                                                     |
 
-| Code                         | Reported when                                                                    |
-| ---------------------------- | -------------------------------------------------------------------------------- |
-| `schema_pattern_unsupported` | A pattern does not compile, once per pattern                                     |
-| `schema_mutation_error`      | A mutation cannot be applied, with the error in `original_error`                 |
-| `schema_reference_depth`     | A value nests a schema's references to itself more than 128 deep                 |
-| `schema_check_error`         | A [check in code](#check-in-code) or a lookup raises, exits or answers an error  |
-| `schema_keyword_unsupported` | A node has a keyword, a source or a `format` this release does not read          |
-| `schema_read_missing`        | A limit or a choice that is read has no value, and `ifMissing` says nothing      |
-| `schema_read_invalid`        | A limit or a choice that is read has a value its keyword cannot use              |
-| `schema_read_skipped`        | At `:debug`, each validation that left a limit out because `ifMissing` says skip |
+Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it, and `schema_read_skipped` every time, so telemetry can count what passed without its limit. `schema_check_error` has `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string, in its `details`.
 
-`schema_check_error` is reported once per schema and check key. Its `details` are `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string. A `schema_not_found` warning is once per key and revision too.
+A request cannot make validation do unbounded work, so these are bounded:
+
+- 1,024 missing keys and other diagnostics are remembered, and told again past that
+- 256 steps in a form data name, and any more are ignored
+- 1,024 rows past the end of a list, for a field's index in a view, and an index further is judged on its own
+- 128 references deep in a value
+
+Handles are plain terms, so there is no cache of field handles to bound.
 
 ## Close
 
