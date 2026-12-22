@@ -299,6 +299,19 @@ defmodule FeaturevisorSchemas.SchemasTest do
     assert kept.() == 0
   end
 
+  test "a process keeps at most 32 descriptions, whatever it describes" do
+    schemas = FeaturevisorSchemas.create(instance())
+    sign_up = FeaturevisorSchemas.get(schemas, "signUp")
+
+    for n <- 1..100 do
+      view = Handle.with_input(sign_up, %{"username" => "user-#{n}"})
+      Handle.constraints(Handle.field(view, "username"))
+    end
+
+    kept = Process.get({Handle, :described})
+    assert length(kept) == 32
+  end
+
   test "words issues from the form, the application and the translator" do
     f = instance()
 

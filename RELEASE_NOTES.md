@@ -36,7 +36,7 @@ Faster, with the same answers:
 - Validation reads a value that is already plain, as JSON decodes to, without rebuilding it, counts text in code points only when its bytes do not settle `minLength` and `maxLength`, finds that an object's required keys are all there without working them out, and walks objects and lists without building lists of pairs.
 - Reading a value for `trim` and `blank`, matching a node's mutations, a view's copy of a schema, a handle's path text and the wording of an issue each do only what the value or the schema needs. A mutation's conditions are matched once for a node and a value in one validation, where reading and judging each matched them.
 - A handle keeps what it describes, for the process, until the datafile, the context or the sticky values change, so a view's fields no longer each describe their subtree from the root again for every member read.
-- The schemas of a datafile that is read often are kept in one persistent term, read without a copy, made again after a datafile update and erased by the instance's owner a few seconds later or when the instance closes. A module's API has `get_entries/1`, every entry of a section in one read.
+- The schemas of a datafile that is read often are kept in one persistent term, read without a copy, made again after a datafile update and erased by the instance's owner a few seconds later or when the instance closes.
 - A package's evaluation builds what conditions and reads need only when one asks, and a value found in an `enum` by exact match skips the deep comparison.
 
 New:

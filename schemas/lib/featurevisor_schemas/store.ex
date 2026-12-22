@@ -128,9 +128,7 @@ defmodule FeaturevisorSchemas.Store do
 
   defp remember(store, generation, term, key) do
     schemas =
-      for {name, entry} <- store.api.get_entries.(@section), is_map(entry), into: %{} do
-        {name, entry}
-      end
+      for name <- keys(store), entry = fetch_entry(store, name), into: %{}, do: {name, entry}
 
     :persistent_term.put(term, schemas)
 

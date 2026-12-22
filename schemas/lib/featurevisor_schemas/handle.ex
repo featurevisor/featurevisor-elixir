@@ -1190,6 +1190,10 @@ defmodule FeaturevisorSchemas.Handle do
   # and a view's fields each describe from the root. It holds while the datafile's revision and
   # the context and sticky values are those it was worked out under, and for the same view, so
   # a new input is a new view. :none for a schema the datafile lacks, which is never kept.
+  #
+  # It sits in the process dictionary, so it is bounded: the 32 entries last used, the oldest
+  # dropped, since a long lived process, such as a web server's, would otherwise keep every
+  # view's input it ever described.
   @described_key {__MODULE__, :described}
   @max_described 32
 

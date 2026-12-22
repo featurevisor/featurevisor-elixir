@@ -1681,8 +1681,6 @@ defmodule Featurevisor do
       end,
       # An entry of a datafile section, such as ("schemas", "signUp"), or nil.
       get_entry: fn section, key -> section_entry(instance, section, key) end,
-      # Every entry of a section by key, in one read, or none for a missing section.
-      get_entries: fn section -> section_entries(instance, section) end,
       # The keys of a section's entries, sorted, or none for a missing section.
       get_entry_keys: fn section -> section_entry_keys(instance, section) end,
       # Answers a package's conditions with this instance's engine. Readers answer
@@ -2084,15 +2082,6 @@ defmodule Featurevisor do
         value
       else
         _ -> nil
-      end
-    end)
-  end
-
-  defp section_entries(instance, name) do
-    Server.with_snapshot(instance.table, fn snap ->
-      case section(snap, name) do
-        nil -> %{}
-        entries -> Featurevisor.EntityCollection.materialize(entries)
       end
     end)
   end
