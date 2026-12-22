@@ -1167,19 +1167,57 @@ defmodule FeaturevisorSchemas.Handle do
   # What a member derives from what the handle describes, which is worked out only for what
   # reads it, so reads, dependents and progress, which read the schema as written, never pay
   # for it.
-  defp derive(handle, otherwise, make, describes \\ true, open \\ false) do
+  defp derive(handle, otherwise, make, describes \\ true, open \\ false)
+
+  defp derive(handle, otherwise, make, false, _open) do
+    case Store.entry(store(handle), handle.key) do
+      nil -> otherwise
+      _root -> make.(nil)
+    end
+  end
+
+  defp derive(handle, otherwise, make, true, open) do
     store = store(handle)
 
-    case Store.entry(store, handle.key) do
-      nil ->
-        otherwise
+    case described(store, handle, open) do
+      :none -> otherwise
+      described -> make.(described)
+    end
+  end
 
-      root ->
-        described =
-          if describes,
-            do: describe(handle, root, Store.fact(store, handle.key, root, :values), open)
+  # What a handle describes, kept for the process with the few others it asked for last, since a
+  # form reads a field's constraints, whether it is excluded and its payload one after another,
+  # and a view's fields each describe from the root. It holds while the datafile's revision and
+  # the context and sticky values are those it was worked out under, and for the same view, so
+  # a new input is a new view. :none for a schema the datafile lacks, which is never kept.
+  @described_key {__MODULE__, :described}
+  @max_described 32
 
-        make.(described)
+  defp described(store, handle, open) do
+    token = {Store.generation(store), Store.context_version(store)}
+    key = {store.table, handle.key, handle.steps, handle.view, open}
+    kept = Process.get(@described_key, [])
+
+    case List.keyfind(kept, key, 0) do
+      {_key, ^token, described} ->
+        described
+
+      _ ->
+        case Store.entry(store, handle.key) do
+          nil ->
+            :none
+
+          root ->
+            described = describe(handle, root, Store.fact(store, handle.key, root, :values), open)
+            kept = List.keydelete(kept, key, 0)
+
+            Process.put(
+              @described_key,
+              Enum.take([{key, token, described} | kept], @max_described)
+            )
+
+            described
+        end
     end
   end
 end

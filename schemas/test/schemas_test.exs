@@ -268,6 +268,37 @@ defmodule FeaturevisorSchemas.SchemasTest do
     assert :ets.info(table, :size) <= 1024 + 8
   end
 
+  test "reads a schema again once the datafile changes, and keeps nothing for a key it lacks" do
+    f = instance()
+    schemas = FeaturevisorSchemas.create(f)
+
+    for _ <- 1..70, do: assert({:ok, _} = FeaturevisorSchemas.validate(schemas, "signUp", @valid))
+
+    # A schema that changes under the same revision is read as it is now.
+    stricter = put_in(@schemas, ["signUp", "properties", "username", "minLength"], 20)
+    Featurevisor.set_datafile(f, datafile("1", stricter))
+
+    assert {:error, [%{code: "minLength"}]} =
+             FeaturevisorSchemas.validate(schemas, "signUp", @valid)
+
+    for n <- 1..50, do: FeaturevisorSchemas.validate(schemas, "missing-#{n}", %{})
+    table = FeaturevisorSchemas.store(schemas).table
+
+    kept = fn ->
+      Enum.count(:persistent_term.get(), fn
+        {{FeaturevisorSchemas.Store, ^table, _generation}, _schemas} -> true
+        _ -> false
+      end)
+    end
+
+    # The earlier generation is erased by the owner, a few seconds on, with the next ones.
+    for _ <- 1..70, do: FeaturevisorSchemas.validate(schemas, "signUp", @valid)
+    assert kept.() in [1, 2]
+    FeaturevisorSchemas.close(schemas)
+    Process.sleep(50)
+    assert kept.() == 0
+  end
+
   test "words issues from the form, the application and the translator" do
     f = instance()
 

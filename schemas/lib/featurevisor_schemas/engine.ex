@@ -798,7 +798,9 @@ defmodule FeaturevisorSchemas.Engine do
 
   defp validate_listed(node, options, value, run, at) do
     cond do
-      not Enum.any?(options, &Values.same?(value, &1)) ->
+      # The exact term is found by a scan in C, and the deep comparison, which also reads 1 as
+      # 1.0, runs only for a value that is not found, before an issue is worded.
+      not (:lists.member(value, options) or Enum.any?(options, &Values.same?(value, &1))) ->
         params = put_titles(%{"options" => options}, Enum.map(options, &option_entry(node, &1)))
         report(run, at, "enum", params)
 

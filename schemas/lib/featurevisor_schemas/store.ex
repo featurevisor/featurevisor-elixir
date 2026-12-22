@@ -16,14 +16,52 @@ defmodule FeaturevisorSchemas.Owner do
     :exit, _ -> :ok
   end
 
-  @impl true
-  def init(nil),
-    do:
-      {:ok,
-       :ets.new(__MODULE__, [:set, :public, read_concurrency: true, write_concurrency: true])}
+  # Erasing a persistent term makes every process look for what it still holds of it, so what an
+  # earlier generation kept is erased together, a few seconds after the datafile moved on, or at
+  # once when much has piled up, never one datafile at a time.
+  @erase_after 5_000
+  @erase_over 512
 
   @impl true
-  def handle_call(:table, _from, table), do: {:reply, table, table}
+  def init(nil) do
+    table = :ets.new(__MODULE__, [:set, :public, read_concurrency: true, write_concurrency: true])
+    {:ok, %{table: table, stale: [], count: 0, timer: nil}}
+  end
+
+  @impl true
+  def handle_call(:table, _from, state), do: {:reply, state.table, state}
+
+  @impl true
+  def handle_cast({:erase, terms}, state) do
+    state = %{state | stale: terms ++ state.stale, count: state.count + length(terms)}
+
+    cond do
+      state.count > @erase_over ->
+        {:noreply, erase(state)}
+
+      state.timer == nil ->
+        {:noreply, %{state | timer: Process.send_after(self(), :erase, @erase_after)}}
+
+      true ->
+        {:noreply, state}
+    end
+  end
+
+  @impl true
+  def handle_info(:erase, state), do: {:noreply, erase(state)}
+
+  defp erase(state) do
+    if state.timer, do: Process.cancel_timer(state.timer)
+    Enum.each(state.stale, &:persistent_term.erase/1)
+    %{state | stale: [], count: 0, timer: nil}
+  end
+
+  # What the store kept in persistent terms for this table goes with it.
+  @impl true
+  def terminate(_reason, state) do
+    Enum.each(state.stale, &:persistent_term.erase/1)
+    Enum.each(FeaturevisorSchemas.Store.kept(state.table), &:persistent_term.erase/1)
+  end
 end
 
 defmodule FeaturevisorSchemas.Store do
@@ -40,11 +78,101 @@ defmodule FeaturevisorSchemas.Store do
 
   defstruct [:instance, :api, :table, :owner, :remove]
 
+  # A schema as the datafile holds it. Reading one out of the SDK's tables copies it, which costs
+  # more than validating a small value, so the schemas of the datafile are kept in one persistent
+  # term, which is read without a copy, made on the first read after the SDK's generation moves,
+  # which any update of the datafile does. The term of the generation before is erased by the
+  # owner process, off the validating process's path, and with the instance. Only the datafile's
+  # own schemas are in it, so a key it lacks costs nothing. A generation that is read only a few
+  # times, such as one a datafile that changes all the time leaves behind, is not worth a term,
+  # since erasing one makes every process look for what it still holds, so it is read from the
+  # SDK until it has been read @warm times.
+  @warm 64
+
   def entry(store, key) do
+    case generation(store) do
+      :closed ->
+        fetch_entry(store, key)
+
+      generation ->
+        term = {__MODULE__, store.table, generation}
+
+        case :persistent_term.get(term, nil) do
+          nil ->
+            if warm?(store, generation),
+              do: remember(store, generation, term, key),
+              else: fetch_entry(store, key)
+
+          schemas ->
+            Map.get(schemas, key)
+        end
+    end
+  end
+
+  defp warm?(store, generation) do
+    case :ets.lookup(store.table, :reads) do
+      [{_, ^generation, count}] when count >= @warm ->
+        true
+
+      [{_, ^generation, count}] ->
+        :ets.insert(store.table, {:reads, generation, count + 1})
+        false
+
+      _ ->
+        :ets.insert(store.table, {:reads, generation, 1})
+        false
+    end
+  rescue
+    ArgumentError -> false
+  end
+
+  defp remember(store, generation, term, key) do
+    schemas =
+      for {name, entry} <- store.api.get_entries.(@section), is_map(entry), into: %{} do
+        {name, entry}
+      end
+
+    :persistent_term.put(term, schemas)
+
+    case :ets.lookup(store.table, :kept) do
+      [{_, ^generation}] ->
+        :ok
+
+      [{_, earlier}] ->
+        GenServer.cast(store.owner, {:erase, [{__MODULE__, store.table, earlier}]})
+
+      [] ->
+        :ok
+    end
+
+    :ets.insert(store.table, {:kept, generation})
+    Map.get(schemas, key)
+  rescue
+    ArgumentError -> fetch_entry(store, key)
+  end
+
+  # What was kept for an instance that closes, for its owner to erase.
+  def kept(table) do
+    case :ets.lookup(table, :kept) do
+      [{_, generation}] -> [{__MODULE__, table, generation}]
+      [] -> []
+    end
+  rescue
+    ArgumentError -> []
+  end
+
+  defp fetch_entry(store, key) do
     case store.api.get_entry.(@section, key) do
       entry when is_map(entry) -> entry
       _ -> nil
     end
+  end
+
+  @doc false
+  def generation(store) do
+    :ets.lookup_element(store.instance.table, :generation, 2)
+  rescue
+    ArgumentError -> :closed
   end
 
   def keys(store), do: store.api.get_entry_keys.(@section)

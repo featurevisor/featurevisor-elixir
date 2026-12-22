@@ -1681,6 +1681,8 @@ defmodule Featurevisor do
       end,
       # An entry of a datafile section, such as ("schemas", "signUp"), or nil.
       get_entry: fn section, key -> section_entry(instance, section, key) end,
+      # Every entry of a section by key, in one read, or none for a missing section.
+      get_entries: fn section -> section_entries(instance, section) end,
       # The keys of a section's entries, sorted, or none for a missing section.
       get_entry_keys: fn section -> section_entry_keys(instance, section) end,
       # Answers a package's conditions with this instance's engine. Readers answer
@@ -1775,7 +1777,7 @@ defmodule Featurevisor do
       |> with_request_session(fn sources ->
         Server.seed_request_cache(instance.table, snap)
         context = Map.merge(snap.context, request[:context] || %{})
-        dependencies = global_dependencies(instance, snap, context, sources)
+        dependencies = package_dependencies(instance, snap, context, sources)
         entry = %{type: type, entry_key: key}
 
         {evaluation, context, current} =
@@ -1805,11 +1807,17 @@ defmodule Featurevisor do
               context: evaluated.context,
               match: fn conditions, readers ->
                 or_fail(failed, fn ->
-                  Featurevisor.PackageConditions.match(conditions, evaluated, readers, type, key)
+                  Featurevisor.PackageConditions.match(
+                    conditions,
+                    forced(evaluated),
+                    readers,
+                    type,
+                    key
+                  )
                 end)
               end,
               read: fn source ->
-                or_fail(failed, fn -> Conditions.read_value(source, evaluated) end)
+                or_fail(failed, fn -> Conditions.read_value(source, forced(evaluated)) end)
               end
             }
 
@@ -1834,8 +1842,37 @@ defmodule Featurevisor do
       {evaluation, context, current}
     after
       Process.delete(failed)
+      if lazy = dependencies[:lazy_key], do: Process.delete(lazy)
     end
   end
+
+  # What a package's evaluation reads its conditions with. Without a module that changes the
+  # context first, it holds the context alone until a condition or a read asks for the rest,
+  # and a schema whose rules have neither never builds it.
+  defp package_dependencies(instance, snap, context, sources) do
+    if Enum.any?(snap.evaluation_modules, & &1.before_evaluation),
+      do: global_dependencies(instance, snap, context, sources),
+      else: %{
+        context: context,
+        session: sources[:__session],
+        lazy_key: {__MODULE__, :dependencies, make_ref()},
+        lazy_build: fn -> global_dependencies(instance, snap, context, sources) end
+      }
+  end
+
+  defp forced(%{lazy_key: key, lazy_build: build}) do
+    case Process.get(key) do
+      nil ->
+        dependencies = build.()
+        Process.put(key, dependencies)
+        dependencies
+
+      dependencies ->
+        dependencies
+    end
+  end
+
+  defp forced(dependencies), do: dependencies
 
   # Every module's before_evaluation, as a getter runs them, with options naming the entry,
   # or the failure of the one that raised, threw or exited.
@@ -1962,7 +1999,8 @@ defmodule Featurevisor do
 
       %{evaluation_modules: modules} ->
         # The options the before phase left, or those it would have started with.
-        options = options || package_options(snap, evaluated, evaluation.type, evaluation.key)
+        options =
+          options || package_options(snap, forced(evaluated), evaluation.type, evaluation.key)
 
         evaluation =
           Enum.reduce(modules, evaluation, fn module, current ->
@@ -2046,6 +2084,15 @@ defmodule Featurevisor do
         value
       else
         _ -> nil
+      end
+    end)
+  end
+
+  defp section_entries(instance, name) do
+    Server.with_snapshot(instance.table, fn snap ->
+      case section(snap, name) do
+        nil -> %{}
+        entries -> Featurevisor.EntityCollection.materialize(entries)
       end
     end)
   end

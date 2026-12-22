@@ -344,12 +344,20 @@ defmodule FeaturevisorSchemas.FormsTest do
 
   test "repeats in a long list are found in one pass" do
     unique = handle("unique")
-    time = fn count -> :timer.tc(fn -> Handle.validate(unique, Enum.to_list(1..count)) end) end
+    # Work is counted in reductions, which a loaded machine does not change, where time it
+    # would. Four times the items cost about four times as much, where comparing every pair
+    # costs sixteen. The bound is ten, so a quadratic pass still breaks it.
+    work = fn count ->
+      items = Enum.to_list(1..count)
+      Handle.validate(unique, items)
+      {:reductions, before} = Process.info(self(), :reductions)
+      result = Handle.validate(unique, items)
+      {:reductions, later} = Process.info(self(), :reductions)
+      {later - before, result}
+    end
 
-    # Four times the items cost about four times as much, where comparing every pair costs sixteen.
-    # The bound is ten, so a loaded machine cannot break it and a quadratic pass still does.
-    {small, {:ok, _}} = time.(20_000)
-    {large, {:ok, items}} = time.(80_000)
+    {small, {:ok, _}} = work.(20_000)
+    {large, {:ok, items}} = work.(80_000)
     assert large < 10 * max(small, 1_000)
 
     assert {:error, [%{code: "uniqueItems", params: %{"index" => 80_000}}]} =
