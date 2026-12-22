@@ -35,6 +35,8 @@ defmodule FeaturevisorSchemas.Store do
   alias FeaturevisorSchemas.{Derived, Engine, Messages, Reading, Values, Variants, Views}
 
   @section "schemas"
+  # How many diagnostics a store remembers having told, before it tells them again.
+  @max_reported 1024
 
   defstruct [:instance, :api, :table, :owner, :remove]
 
@@ -155,13 +157,27 @@ defmodule FeaturevisorSchemas.Store do
         :ok
 
       _ ->
-        :ets.match_delete(store.table, {{:reported, :_}})
+        forget_reported(store.table)
         :ets.insert(store.table, {:revision, revision})
     end
 
-    :ets.insert_new(store.table, {{:reported, id}})
+    if :ets.insert_new(store.table, {{:reported, id}}) do
+      # Keys a request names can be anything, so what is remembered is bounded, and told again
+      # past it.
+      if :ets.update_counter(store.table, :reported, 1, {:reported, 0}) > @max_reported,
+        do: forget_reported(store.table)
+
+      true
+    else
+      false
+    end
   rescue
     ArgumentError -> true
+  end
+
+  defp forget_reported(table) do
+    :ets.match_delete(table, {{:reported, :_}})
+    :ets.insert(table, {:reported, 0})
   end
 
   defp report(store, level, code, message, details, original \\ nil) do
@@ -201,7 +217,7 @@ defmodule FeaturevisorSchemas.Store do
         store,
         :error,
         "schema_reference_depth",
-        "Schema #{Values.quote_text(schema)} fails the value closed, since the value is nested more than 128 references deep.",
+        "Schema #{Values.quote_text(schema)} fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.",
         %{schemaKey: schema}
       )
     end
@@ -296,28 +312,24 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
-  # What a schema's rules say of it, as a map by name: all of them at once for a schema that has
-  # a hash, kept by it, so a validation reads one entry of the table.
+  # What a schema's rules say of it, as a map by name: all of them at once, kept by the schema's
+  # hash, which covers the schemas it references, or for one without a hash by the datafile's
+  # revision, so a validation reads one entry of the table.
   def facts(store, key, root) do
-    hash = root["hash"]
+    token =
+      if is_binary(root["hash"]), do: root["hash"], else: {:revision, store.api.get_revision.()}
 
-    if is_binary(hash) do
-      case :ets.lookup(store.table, {:facts, key}) do
-        [{_, ^hash, found}] ->
-          found
+    case :ets.lookup(store.table, {:facts, key}) do
+      [{_, ^token, found}] ->
+        found
 
-        _ ->
-          found = Map.new(@facts, &{&1, work(&1, root, store)})
-          :ets.insert(store.table, {{:facts, key}, hash, found})
-          found
-      end
-    else
-      # Looked at node by node, as working out whether a node needs it would walk them all.
-      %{input: work(:input, root, store), always: work(:always, root, store), clean: false}
+      _ ->
+        found = Map.new(@facts, &{&1, work(&1, root, store)})
+        :ets.insert(store.table, {{:facts, key}, token, found})
+        found
     end
   rescue
-    ArgumentError ->
-      %{input: work(:input, root, store), always: work(:always, root, store), clean: false}
+    ArgumentError -> Map.new(@facts, &{&1, work(&1, root, store)})
   end
 
   # Whether a schema can read a value otherwise than as given: an excluded field, a blank one or trimmed text.

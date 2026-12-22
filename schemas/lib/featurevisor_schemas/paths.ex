@@ -50,12 +50,18 @@ defmodule FeaturevisorSchemas.Paths do
   defp push(steps, ""), do: steps
   defp push(steps, key), do: [step(key, key) | steps]
 
+  # One quote at each end goes, either kind, as the pattern /^["']|["']$/g takes them.
   defp unquote_key(text) do
     text
-    |> String.replace_prefix("\"", "")
-    |> String.replace_prefix("'", "")
-    |> String.replace_suffix("\"", "")
-    |> String.replace_suffix("'", "")
+    |> then(
+      &if(String.starts_with?(&1, ["\"", "'"]),
+        do: binary_part(&1, 1, byte_size(&1) - 1),
+        else: &1
+      )
+    )
+    |> then(
+      &if(String.ends_with?(&1, ["\"", "'"]), do: binary_part(&1, 0, byte_size(&1) - 1), else: &1)
+    )
   end
 
   def format(steps), do: steps |> Enum.map_join(".", &part/1) |> String.replace(".[]", "[]")

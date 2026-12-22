@@ -96,7 +96,8 @@ defmodule FeaturevisorSchemas.Engine do
       # The paths of the issues of shape found so far, newest first, which hold
       # back the issues entries that read them.
       shapes: [],
-      depth: 0
+      depth: 0,
+      following: []
     }
 
   def position(path, lookup, around \\ :undefined),
@@ -706,7 +707,7 @@ defmodule FeaturevisorSchemas.Engine do
           not Values.same?(value, get(node, "const")) ->
             report(run, at, "const", %{"const" => get(node, "const")})
 
-          get(node, "format") == "date-time" ->
+          :erlang.is_map_key("format", node) ->
             validate_typed(node, value, run, at)
 
           true ->
@@ -730,7 +731,7 @@ defmodule FeaturevisorSchemas.Engine do
         params = put_titles(%{"options" => options}, Enum.map(options, &option_entry(node, &1)))
         report(run, at, "enum", params)
 
-      get(node, "format") == "date-time" ->
+      :erlang.is_map_key("format", node) ->
         validate_typed(node, value, run, at)
 
       true ->
@@ -759,23 +760,25 @@ defmodule FeaturevisorSchemas.Engine do
     end
   end
 
-  defp validate_reference(_node, _reference, _value, %{depth: depth} = run, at)
-       when depth >= @max_reference_depth do
-    Store.reference_too_deep(run.store, run.schema)
-    report(run, at, "refineError", %{})
-  end
-
+  # A walk only goes deeper into the value, so a reference to a schema already being followed
+  # at the same depth is the same value, and fails at once, rather than after as many steps as
+  # its branches multiply to.
   defp validate_reference(node, reference, value, run, at) do
-    case reference_of(node, run.store) do
-      nil ->
-        report(run, at, "schemaNotFound", %{"schema" => reference})
+    level = {reference, length(at.path)}
 
-      target ->
-        run = %{run | depth: run.depth + 1}
+    if run.depth >= @max_reference_depth or level in run.following do
+      Store.reference_too_deep(run.store, run.schema)
+      report(run, at, "refineError", %{})
+    else
+      case reference_of(node, run.store) do
+        nil ->
+          report(run, at, "schemaNotFound", %{"schema" => reference})
 
-        run = validate_node(target, value, run, at)
-
-        %{run | depth: run.depth - 1}
+        target ->
+          run = %{run | depth: run.depth + 1, following: [level | run.following]}
+          run = validate_node(target, value, run, at)
+          %{run | depth: run.depth - 1, following: tl(run.following)}
+      end
     end
   end
 

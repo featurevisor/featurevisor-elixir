@@ -327,4 +327,14 @@ defmodule FeaturevisorSchemas.ConformanceTest do
              inspect(form["data"])
     end
   end
+
+  test "field paths read as JavaScript reads them" do
+    for each <- @expected["paths"] do
+      field =
+        schemas_for() |> FeaturevisorSchemas.get(each["schema"]) |> Handle.field(each["field"])
+
+      assert Handle.path(field) == each["path"], inspect(each)
+      assert Handle.name(field) == each["name"], inspect(each)
+    end
+  end
 end

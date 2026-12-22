@@ -15,6 +15,8 @@ defmodule FeaturevisorSchemas.FormData do
 
   @number ~r/\A[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\z/
   @max_safe_integer 9_007_199_254_740_991
+  # The most steps a name can have, since a request chooses its names.
+  @max_steps 256
 
   # data is a list of {name, text}, in the order a browser posted them.
   def read(node, data, store) do
@@ -24,9 +26,10 @@ defmodule FeaturevisorSchemas.FormData do
       Enum.reduce(data, {%{}, entries}, fn {name, raw}, {result, gaps} ->
         steps = Paths.parse(name)
 
-        if steps == [] or Enum.any?(steps, &(match?({:index, _}, &1) and elem(&1, 1) >= entries)),
-          do: {result, gaps},
-          else: entry(node, steps, raw, store, {result, gaps})
+        if steps == [] or length(steps) > @max_steps or
+             Enum.any?(steps, &(match?({:index, _}, &1) and elem(&1, 1) >= entries)),
+           do: {result, gaps},
+           else: entry(node, steps, raw, store, {result, gaps})
       end)
 
     settle(node, result, store, [], false)
@@ -170,8 +173,9 @@ defmodule FeaturevisorSchemas.FormData do
   end
 
   # One a number cannot hold stays the text it was, which its rules refuse, rather than another number.
-  defp held?("integer", number) when is_integer(number), do: true
-  defp held?("integer", number), do: Values.integer?(number) and abs(number) <= @max_safe_integer
+  defp held?(_type, number) when is_integer(number), do: true
+  # A whole number beyond what a double counts exactly is not safe, and a fraction is a number.
+  defp held?("integer", number), do: not Values.integer?(number)
   defp held?(_type, _number), do: true
 
   # How many gaps a path leaves in the lists it passes and those it makes, before anything is set.

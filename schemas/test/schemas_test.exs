@@ -567,7 +567,9 @@ defmodule FeaturevisorSchemas.SchemasTest do
 
     assert FeaturevisorSchemas.valid?(schemas, "list", ["a", ["b", ["c"]]])
     assert codes(FeaturevisorSchemas.validate(schemas, "list", [1])) == ["oneOf"]
-    assert FeaturevisorSchemas.valid?(schemas, "tree", "a")
+    # A branch that leads back to the schema at the same value fails closed at once, so the
+    # string is taken by its own branch and by the one that reaches it through the reference.
+    assert codes(FeaturevisorSchemas.validate(schemas, "tree", "a")) == ["oneOf"]
     assert codes(FeaturevisorSchemas.validate(schemas, "tree", 1)) == ["oneOf"]
     assert count_diagnostics("schema_reference_depth") == 1
   end
@@ -663,7 +665,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
     assert [%{message: message}] = reported("schema_reference_depth")
 
     assert message ==
-             ~s(Schema "nest" fails the value closed, since the value is nested more than 128 references deep.)
+             ~s(Schema "nest" fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.)
   end
 
   test "the translator runs last, so it sees the mutation that changed a rule" do

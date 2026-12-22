@@ -478,15 +478,27 @@ defmodule FeaturevisorSchemas.Handle do
   @doc """
   Reads the names and texts a browser posts, by this schema's types, as one value for `validate/3`.
   `data` is a list of `{name, text}` in the order they were posted, which
-  `URI.query_decoder/1` gives for a body. Names such as `address.city` or `items[0].name`
+  `URI.query_decoder/1` gives for a body, or the raw body as text, which is read with it. Names such as `address.city` or `items[0].name`
   nest, a name given several times fills a list field, an empty text leaves its field out, or
   makes it null where the field takes null, numbers and booleans are read from their text,
   and names the schema does not describe are left out. A checkbox nobody ticked is false.
 
   Names with brackets that a framework already parsed into nested maps are no input for it.
   """
-  @spec from_form_data(t(), [{String.t(), String.t()}]) :: term()
+  @spec from_form_data(t(), [{String.t(), String.t()}] | String.t()) :: term()
+  def from_form_data(handle, body) when is_binary(body),
+    do: from_form_data(handle, body |> URI.query_decoder() |> Enum.to_list())
+
   def from_form_data(handle, data) do
+    unless is_list(data) and
+             Enum.all?(data, &match?({name, text} when is_binary(name) and is_binary(text), &1)) do
+      raise ArgumentError,
+            "from_form_data takes a list of {name, text} tuples in the order they were posted, " <>
+              "or the raw body as text, which is read with URI.query_decoder/1. " <>
+              "A map, such as conn.params, has lost the order of its names and its brackets. " <>
+              "Got: #{inspect(data, limit: 3)}"
+    end
+
     # The data says which variant it is, whatever a view's values do.
     store = store(handle)
 

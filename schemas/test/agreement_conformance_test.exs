@@ -50,7 +50,8 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
       "code" => issue.code,
       "path" => issue.path,
       "params" => issue.params,
-      "message" => issue.message
+      "message" => issue.message,
+      "schema" => issue.schema
     }
 
     if issue.mutation, do: Map.put(base, "mutation", issue.mutation), else: base
@@ -94,7 +95,11 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
             )
 
         actual = issues |> Enum.map(&canonical(issue(&1))) |> Enum.sort()
-        wanted = expected["issues"] |> Enum.map(&canonical/1) |> Enum.sort()
+
+        wanted =
+          expected["issues"]
+          |> Enum.map(&canonical(Map.put(&1, "schema", "form")))
+          |> Enum.sort()
 
         assert actual == wanted, "#{where} issues"
 
@@ -109,9 +114,9 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
 
         progress = Handle.progress(view)
 
-        assert canonical(%{"required" => progress.required, "missing" => progress.missing}) ==
-                 canonical(expected["progress"]),
-               "#{where} progress"
+        # In order: the order is part of what is answered.
+        assert progress.required == expected["progress"]["required"], "#{where} progress required"
+        assert progress.missing == expected["progress"]["missing"], "#{where} progress missing"
 
         assert canonical(Handle.starting_values(handle, expected["value"])) ==
                  canonical(expected["startingValues"]),

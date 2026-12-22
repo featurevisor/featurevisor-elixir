@@ -82,6 +82,20 @@ defmodule FeaturevisorSchemas.FormsTest do
         }
       ]
     },
+    "text" => %{
+      "hash" => "x1",
+      "type" => "object",
+      "properties" => %{
+        "name" => %{"type" => "string", "minLength" => 2, "pattern" => "^[a-z]+$"},
+        "day" => %{"type" => "string", "format" => "date"},
+        "version" => %{"type" => "string", "format" => "semver"},
+        "when" => %{"type" => "string", "format" => "date-time"},
+        "kind" => %{"enum" => ["a", "b"]}
+      }
+    },
+    "hashless" => %{"type" => "object", "properties" => %{"name" => %{"type" => "string"}}},
+    "backtracking" => %{"hash" => "b1", "type" => "string", "pattern" => "^(a|aa)+$"},
+    "bare" => %{"type" => "object", "properties" => %{"age" => %{"type" => "integer"}}},
     "loop" => %{"hash" => "o1", "oneOf" => [%{"schema" => "loop"}, %{"const" => nil}]},
     "mirror" => %{
       "hash" => "m1",
@@ -352,6 +366,101 @@ defmodule FeaturevisorSchemas.FormsTest do
     # Past 1,024 levels two values are the same, so a hostile one cannot run memory out.
     assert repeated.([deep, [deep]])
     assert {:ok, _} = Handle.validate(lists, [["a"], ["b"]])
+  end
+
+  test "text that is not UTF-8 is a value like any other" do
+    text = handle("text")
+    bad = <<255, 254, 97>>
+
+    assert {:error, issues} =
+             Handle.validate(text, %{
+               "name" => bad,
+               "day" => bad,
+               "version" => bad,
+               "when" => bad,
+               "kind" => bad
+             })
+
+    assert issues |> Enum.map(&{&1.path, &1.code}) |> Enum.sort() ==
+             [
+               {["day"], "format"},
+               {["kind"], "enum"},
+               {["name"], "pattern"},
+               {["version"], "format"},
+               {["when"], "format"}
+             ]
+
+    # An invalid byte counts as one character, so three is long enough for two.
+    assert {:error, [%{code: "pattern"}]} = Handle.validate(text, %{"name" => <<255, 255>>})
+    assert Handle.validate(text, %{<<255>> => "a", "name" => "ab"}) |> elem(0) == :error
+    assert Handle.validate(text, %{"name" => "a\0b"}) |> elem(0) == :error
+    assert {:error, _} = Handle.validate(handle("unique"), [bad, bad])
+  end
+
+  test "a pattern that backtracks is cut short and matches nothing" do
+    backtracking = handle("backtracking")
+    value = String.duplicate("a", 60) <> "b"
+    {time, result} = :timer.tc(fn -> Handle.validate(backtracking, value) end)
+    assert {:error, [%{code: "pattern"}]} = result
+    assert time < 2_000_000
+    assert {:ok, _} = Handle.validate(backtracking, String.duplicate("a", 60))
+  end
+
+  test "form data reads a fraction for an integer, and takes the body as text" do
+    bare = handle("bare")
+    assert Handle.from_form_data(bare, [{"age", "1.5"}]) == %{"age" => 1.5}
+    assert Handle.from_form_data(bare, [{"age", "12"}]) == %{"age" => 12}
+
+    assert Handle.from_form_data(bare, [{"age", "12345678901234567890"}]) == %{
+             "age" => "12345678901234567890"
+           }
+
+    assert Handle.from_form_data(bare, "age=7&other=1") == %{"age" => 7}
+
+    for given <- [nil, %{"age" => "1"}, [{"age", 1}], :age] do
+      assert_raise ArgumentError, ~r/list of \{name, text\} tuples/, fn ->
+        Handle.from_form_data(bare, given)
+      end
+    end
+
+    # A name of more steps than a form has is left out.
+    deep = Enum.map_join(1..300, ".", fn _ -> "a" end)
+    assert Handle.from_form_data(bare, [{deep, "1"}]) == %{}
+  end
+
+  test "what is reported stays bounded" do
+    {f, schemas} = schemas()
+    table = FeaturevisorSchemas.store(schemas).table
+
+    for key <- 1..5_000,
+        do: Handle.validate(FeaturevisorSchemas.get(schemas, "nothing#{key}"), %{})
+
+    assert :ets.info(table, :size) < 2_000
+    Featurevisor.close(f)
+  end
+
+  test "what a schema says of itself is kept once without a hash too" do
+    {f, schemas} = schemas()
+    store = FeaturevisorSchemas.store(schemas)
+    hashless = FeaturevisorSchemas.get(schemas, "hashless")
+
+    Handle.validate(hashless, %{"name" => "a"})
+    assert [{_, {:revision, _}, %{clean: true}}] = :ets.lookup(store.table, {:facts, "hashless"})
+    Featurevisor.close(f)
+  end
+
+  test "values in other shapes become what JSON has" do
+    plain = handle("plain")
+    assert Handle.validate(plain, %{name: "Ada"}) == {:ok, %{name: "Ada"}}
+
+    # A text key wins over a symbol that spells the same, whatever order the map is in.
+    assert {:error, [%{code: "type"}]} = Handle.validate(plain, %{:name => "Ada", "name" => 2})
+    assert {:ok, _} = Handle.validate(plain, %{:name => 2, "name" => "Ada"})
+
+    decimal = fn coef, exp -> %{__struct__: Decimal, sign: 1, coef: coef, exp: exp} end
+    assert FeaturevisorSchemas.Values.plain(decimal.(15, -1)) == 1.5
+    assert FeaturevisorSchemas.Values.plain(decimal.(20, -1)) == 2
+    assert FeaturevisorSchemas.Values.plain(decimal.(3, 2)) == 300
   end
 
   test "a schema that leads back to itself fails closed and ends" do

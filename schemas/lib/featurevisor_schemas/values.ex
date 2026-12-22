@@ -64,17 +64,47 @@ defmodule FeaturevisorSchemas.Values do
   def plain(%Date{} = value, _depth), do: Date.to_iso8601(value)
   def plain(%Time{} = value, _depth), do: Time.to_iso8601(value)
 
+  # A Decimal is a number, whole where it is whole, and any other struct a map of its fields. It
+  # is read from its fields, so nothing here needs the library to be there when this compiles.
+  def plain(%{__struct__: Decimal, sign: sign, coef: coef, exp: exp}, _depth)
+      when is_integer(coef) and is_integer(exp) do
+    cond do
+      exp >= 0 -> sign * coef * Integer.pow(10, exp)
+      rem(coef, Integer.pow(10, -exp)) == 0 -> sign * div(coef, Integer.pow(10, -exp))
+      true -> "#{coef}.0e#{exp}" |> Float.parse() |> elem(0) |> Kernel.*(sign)
+    end
+  end
+
+  # NaN and infinity are no JSON number.
+  def plain(%{__struct__: Decimal, coef: :NaN}, _depth), do: "NaN"
+
+  def plain(%{__struct__: Decimal, sign: sign}, _depth),
+    do: if(sign < 0, do: "-Infinity", else: "Infinity")
+
   def plain(%_{} = value, depth),
     do: value |> Map.from_struct() |> Map.drop([:__meta__]) |> plain(depth)
 
-  def plain(value, depth) when is_map(value),
-    do: Map.new(value, fn {key, item} -> {to_string(key), plain(item, depth + 1)} end)
+  # Keys become text. Where two become the same text, such as :a and "a", the text key wins, so
+  # which one is kept never depends on the order of the map.
+  def plain(value, depth) when is_map(value) do
+    {texts, others} = Enum.split_with(value, fn {key, _item} -> is_binary(key) end)
+
+    Map.merge(
+      Map.new(others, fn {key, item} -> {to_string(key), plain(item, depth + 1)} end),
+      Map.new(texts, fn {key, item} -> {key, plain(item, depth + 1)} end)
+    )
+  end
 
   def plain(value, depth) when is_list(value), do: Enum.map(value, &plain(&1, depth + 1))
   def plain(value, _depth), do: value
 
   # The length of a string in code points, as the rules count it. String.length counts graphemes.
-  def length_of(text), do: text |> String.to_charlist() |> length()
+  # An invalid byte counts as one character.
+  def length_of(text), do: count_characters(text, 0)
+
+  defp count_characters(<<_::utf8, rest::binary>>, count), do: count_characters(rest, count + 1)
+  defp count_characters(<<_byte, rest::binary>>, count), do: count_characters(rest, count + 1)
+  defp count_characters(<<>>, count), do: count
 
   # A number as JavaScript writes it: 2 for 2.0, 0.0001, 1e+21.
   def number_text(value) when is_integer(value), do: Integer.to_string(value)
@@ -247,6 +277,6 @@ defmodule FeaturevisorSchemas.Values do
   end
 
   def text_of(value, _depth) when is_binary(value), do: quote_text(value)
-  def text_of(value, _depth) when is_number(value), do: number_text(value)
+  def text_of(value, _depth) when is_number(value), do: number_text(binary64(value))
   def text_of(value, _depth), do: stringify(value)
 end

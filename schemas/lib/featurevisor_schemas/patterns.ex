@@ -65,9 +65,18 @@ defmodule FeaturevisorSchemas.Patterns do
     ArgumentError -> :ok
   end
 
-  # Whether a value matches, false for text that is not UTF-8.
+  # How much work a match may take before it is read as no match, since a pattern that
+  # backtracks can take minutes on a value a request chose.
+  @match_limit 100_000
+  @recursion_limit 5_000
+
+  # Whether a value matches, false for text that is not UTF-8 and for a match that hit a limit.
   def match?(regex, text) do
-    :re.run(text, regex, [{:capture, :none}]) == :match
+    :re.run(text, regex, [
+      {:capture, :none},
+      {:match_limit, @match_limit},
+      {:match_limit_recursion, @recursion_limit}
+    ]) == :match
   rescue
     ArgumentError -> false
   end
