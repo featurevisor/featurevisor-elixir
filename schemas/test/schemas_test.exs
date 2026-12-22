@@ -370,6 +370,55 @@ defmodule FeaturevisorSchemas.SchemasTest do
     assert {:ok, "ab"} = FeaturevisorSchemas.validate(schemas, "loose", "  ab ")
   end
 
+  test "a form's messages word a field written out or nested, and an item at any index" do
+    schemas =
+      FeaturevisorSchemas.create(
+        Featurevisor.create_featurevisor(
+          datafile:
+            datafile("1", %{
+              "order" => %{
+                "type" => "object",
+                "properties" => %{
+                  "address" => %{
+                    "type" => "object",
+                    "properties" => %{"city" => %{"type" => "string", "minLength" => 3}}
+                  },
+                  "rows" => %{
+                    "type" => "array",
+                    "items" => %{"type" => "string", "minLength" => 2}
+                  }
+                }
+              }
+            }),
+          log_level: :fatal
+        )
+      )
+
+    value = %{"address" => %{"city" => "x"}, "rows" => ["a", "ok", "b"]}
+
+    messages = fn forms ->
+      handle = FeaturevisorSchemas.get(schemas, "order", messages: forms)
+      {:error, issues} = Handle.validate(handle, value)
+      issues |> Enum.map(& &1.message) |> Enum.sort()
+    end
+
+    expected = ["Row too short", "Row too short", "City too short"] |> Enum.sort()
+
+    written = %{
+      "address.city" => %{"minLength" => "City too short"},
+      "rows[]" => %{"minLength" => "Row too short"}
+    }
+
+    nested = %{
+      address: %{city: %{minLength: "City too short"}},
+      rows: %{"[]" => %{minLength: "Row too short"}}
+    }
+
+    assert messages.(written) == expected
+    assert messages.(nested) == expected
+    assert messages.(Map.merge(written, nested)) == expected
+  end
+
   test "words issues from the form, the application and the translator" do
     f = instance()
 

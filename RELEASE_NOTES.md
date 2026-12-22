@@ -31,6 +31,11 @@ API changes of the schemas package, new in this release:
 - `Handle.searchable?/1` is `Handle.can_search?/1`, with no alias, and `Constraints.step` is typed as a number like `min` and `max`.
 - A schema key the datafile does not have leaves nothing behind per key beyond the bounded record of diagnostics already told.
 
+Aligned with JavaScript's package, new in this release:
+
+- A form's `:messages` take the shape of a schema's `messages`: a key holding text or a function is an issue code, and a key holding a map is a field, written out, such as `"address.city"` or `"items[]"`, or nested, `%{address: %{city: ...}}`, and an item is `[]` at any index. Both word the same field.
+- `IssueCode` no longer lists `dependentRequired`, which JavaScript reports as `required`, so `IssueCode` and `RenderAs` name exactly the codes and kinds of the shared fixture. The fixture's issues JSON, raw form bodies, merged issues, far indexes, translations, same revision updates and codes run in the conformance test.
+
 Fixes in the schemas package, new in this release:
 
 - What a package keeps of the datafile, its schemas, what a schema says of itself without a hash, the diagnostics already told and what a handle describes, is keyed by a count of datafiles set, where it was keyed by revision or by the SDK's generation. Another datafile set with the same revision is read as it is, and a new context or sticky values no longer make a datafile's schemas again, which cost a large datafile tens of milliseconds on the read after each.

@@ -23,12 +23,31 @@ defmodule FeaturevisorSchemas.Messages do
   def lookup(mpath \\ [], scopes \\ [], title \\ nil, own \\ nil),
     do: %{mpath: mpath, scopes: scopes, title: title, own: own}
 
-  # A form's messages by field path, keyed by message path.
+  # A form's messages, keyed by message path. They take the shape of a schema's `messages`: a key
+  # holding text or a function is an issue code, and a key holding a map is a field, written as
+  # a path such as `"address.city"` or `"items[]"`, or nested, `%{address: %{city: ...}}`, as
+  # `field` reads one, and an item is `[]` at any index.
   def form_messages(messages) do
-    Enum.reduce(messages || %{}, %{}, fn {field, codes}, by_path ->
-      key = field |> to_string() |> Paths.message_path() |> Enum.join(@separator)
-      codes = Map.new(codes, fn {code, message} -> {to_string(code), message} end)
-      Map.update(by_path, key, codes, &Map.merge(&1, codes))
+    messages
+    |> Kernel.||(%{})
+    |> Map.new()
+    |> collect([])
+    |> Enum.reduce(%{}, fn {steps, code, message}, by_path ->
+      key = steps |> Paths.message_steps() |> Enum.join(@separator)
+      Map.update(by_path, key, %{code => message}, &Map.put(&1, code, message))
+    end)
+  end
+
+  defp collect(fields, steps) do
+    Enum.flat_map(fields, fn
+      {name, message} when is_binary(message) or is_function(message, 2) ->
+        [{steps, to_string(name), message}]
+
+      {name, nested} when is_map(nested) ->
+        collect(nested, steps ++ Paths.parse(to_string(name)))
+
+      _other ->
+        []
     end)
   end
 

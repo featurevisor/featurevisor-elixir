@@ -67,8 +67,10 @@ defmodule FeaturevisorSchemas.Paths do
   def format(steps), do: steps |> Enum.map_join(".", &part/1) |> String.replace(".[]", "[]")
 
   # A field's message path: keys, [] for items and * for an open object's values.
-  def message_path(field) do
-    Enum.map(parse(field), fn
+  def message_path(field), do: message_steps(parse(field))
+
+  def message_steps(steps) do
+    Enum.map(steps, fn
       {:key, key} -> key
       :values -> "*"
       _ -> "[]"
