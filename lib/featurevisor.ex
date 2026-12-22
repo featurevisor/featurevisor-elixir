@@ -1647,6 +1647,9 @@ defmodule Featurevisor do
   defp module_api(instance, module) do
     %{
       get_revision: fn -> get_revision(instance) end,
+      # A count that grows when the datafile, the context, sticky values or the modules change,
+      # before any listener hears of it, for what a package keeps of an evaluation.
+      get_generation: fn -> Server.change_count(instance.table) end,
       on_diagnostic: fn handler, options ->
         options = normalize_options(options)
         id = make_ref()

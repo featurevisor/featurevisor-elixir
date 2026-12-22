@@ -19,8 +19,18 @@ Changes for anyone upgrading, in the SDK and in the schemas package. Update both
 - `Handle.from_form_data/2` reads a fraction for an `integer` field as the number, takes the raw body as text, ignores a name of more than 256 steps, and raises an `ArgumentError` that says what it takes for a map, which has lost the order of its names.
 - A `Decimal` validates as a number, and where two keys become the same text, such as `:name` and `"name"`, the text key wins. Any other struct is still a map of its fields.
 - What a validation remembers having reported, such as each schema key not found, holds at most 1,024 entries before it starts again.
+- Releases before this one do not know `blank`, so they accept an empty text for a required field whose schema says `blank: absent`. Setting `engines` on a target does not stop that, so upgrade every application that checks such a form before you rely on it.
 - A schema without a `hash` has what its rules say of it worked out once per datafile revision, where it was worked out on every validation.
 - Schema specs list differing constraints in a fixed order, and tell a target of schema "2" and a datafile without a target from one that does not deliver the schema.
+
+Aligned with JavaScript's package, new in this release. The schemas package is experimental, so these breaking changes of its names take JavaScript's, and the SDK itself does not change:
+
+- `FeaturevisorSchemas.ValidationError` is `FeaturevisorSchemas.Error`, and it has `flattened`, the issues by field, filled when it is raised, beside `schema` and `issues`.
+- `FeaturevisorSchemas.Constraints` is `FeaturevisorSchemas.FieldConstraints`.
+- `FeaturevisorSchemas.flatten/1` is `FeaturevisorSchemas.flatten_issues/1`, beside `order_issues/2`.
+
+- A form's `:messages` take the shape of a schema's `messages`: a key holding text or a function is an issue code, and a key holding a map is a field, written out, such as `"address.city"` or `"items[]"`, or nested, `%{address: %{city: ...}}`, and an item is `[]` at any index. Both word the same field.
+- `IssueCode` no longer lists `dependentRequired`, which JavaScript reports as `required`, so `IssueCode` and `RenderAs` name exactly the codes and kinds there are.
 
 API changes of the schemas package, new in this release:
 
@@ -55,33 +65,8 @@ Also new in the schemas package:
 - `version` is the schema's hash and a digest of what its rules read outside the value in the handle's context, not the context itself, so a context change nothing reads keeps it.
 - `get/3`, and a call's options, refuse an option they do not take with an `ArgumentError` that names the shape, since ignoring a misplaced context could turn a server's rules off.
 - A spec that lint refuses, which the execution protocol lists with `_test.refusal`, fails every one of its cases with one error for each refusal, in the form `source, path: message`, without building anything for it, and the other specs run as usual.
-- Schema specs of the CLI take `expectedExcluded`, and `expectedConstraints` may name `minItems` and `maxItems`.
-
-Aligned with JavaScript's package, new in this release. The schemas package is experimental, so these breaking changes of its names take JavaScript's, and the SDK itself does not change:
-
-- `FeaturevisorSchemas.ValidationError` is `FeaturevisorSchemas.Error`, and it has `flattened`, the issues by field, filled when it is raised, beside `schema` and `issues`.
-- `FeaturevisorSchemas.Constraints` is `FeaturevisorSchemas.FieldConstraints`.
-- `FeaturevisorSchemas.flatten/1` is `FeaturevisorSchemas.flatten_issues/1`, beside `order_issues/2`.
-
-- A form's `:messages` take the shape of a schema's `messages`: a key holding text or a function is an issue code, and a key holding a map is a field, written out, such as `"address.city"` or `"items[]"`, or nested, `%{address: %{city: ...}}`, and an item is `[]` at any index. Both word the same field.
-- `IssueCode` no longer lists `dependentRequired`, which JavaScript reports as `required`, so `IssueCode` and `RenderAs` name exactly the codes and kinds of the shared fixture. The fixture's issues JSON, raw form bodies, merged issues, far indexes, translations, same revision updates and codes run in the conformance test.
-
-- The README's Schemas part follows the JavaScript page's sections in its order, with one running example, the website's `signUp`, whose outputs the README test runs, the Params and `render_as` tables, the paragraph on an input left empty, the translation paragraph, the request's context on a server, the bounds in one place, and the diagnostics of a schema in one table. Its extra sections are named Values in other shapes, Patterns and When validation fails closed.
-
-Fixes in the schemas package, new in this release:
-
-- What a package keeps of the datafile, its schemas, what a schema says of itself without a hash, the diagnostics already told and what a handle describes, is keyed by a count of datafiles set, where it was keyed by revision or by the SDK's generation. Another datafile set with the same revision is read as it is, and a new context or sticky values no longer make a datafile's schemas again, which cost a large datafile tens of milliseconds on the read after each.
-- An instance that crashes or is dropped without `close` takes its schemas owner, table and kept schemas with it, where the owner stayed.
-- `Handle.from_form_data/2` reads invalid UTF-8 as the web does, with U+FFFD, so what it returns always encodes, and a body such as `a=1&&b` has no empty pair.
-- A view places a field far past the end of a list (more than 1,024 beyond it) on its own, where its index made a list as long.
-
-Faster, with the same answers:
-
-- Validation reads a value that is already plain, as JSON decodes to, without rebuilding it, counts text in code points only when its bytes do not settle `minLength` and `maxLength`, finds that an object's required keys are all there without working them out, and walks objects and lists without building lists of pairs.
-- Reading a value for `trim` and `blank`, matching a node's mutations, a view's copy of a schema, a handle's path text and the wording of an issue each do only what the value or the schema needs. A mutation's conditions are matched once for a node and a value in one validation, where reading and judging each matched them.
-- A handle keeps what it describes, for the process, until the datafile, the context or the sticky values change, so a view's fields no longer each describe their subtree from the root again for every member read.
-- The schemas of a datafile that is read often are kept in one persistent term, read without a copy, made again after a datafile update and erased by the instance's owner a few seconds later or when the instance closes.
-- A package's evaluation builds what conditions and reads need only when one asks, and a value found in an `enum` by exact match skips the deep comparison.
+- Schema specs of the CLI take `stickyFeatures`, `stickyVariables`, `expectedConstraints` and `expectedExcluded`, and `expectedConstraints` may name `minItems` and `maxItems`. A constraints path that names no field fails, and the rows of a schema that is itself a list are walked.
+- A module's API has `get_generation`, a number that grows when the datafile, the context, sticky values or the modules change, before any listener hears of it.
 
 New:
 
@@ -93,9 +78,28 @@ New:
 - An issue names the mutation that asked for its rule, and a mutation that adds one key to `required` is never named for the others.
 - A handle has `excluded?/1`, `payload/1`, `progress/1`, `dependents/2`, `version/1`, `hash/1`, `starting_values/3` and `from_form_data/2`, to render a form, show what is left, validate again at the right time, start a form from a saved record and read what a browser posts. `from_form_data/2` takes the `{name, text}` tuples `URI.query_decoder/1` gives, which keep the order a browser posted. `FeaturevisorSchemas.order_issues/2` puts issues in the order of the form, and it and `flatten_issues/1` take any map with a `path`, so a finding your server makes under a code of its own goes beside its field like the rest.
 - A field's handle given `:undefined` reads the field as absent.
-- Schema specs of the CLI take `stickyFeatures`, `stickyVariables` and `expectedConstraints`.
 - `progress` lists an object's fields in the order `required` lists them, then those `dependentRequired` brings, then what the fields hold by name, and a `required` issue brought by several keys names the first by name, in order of code points, as in every SDK.
 - `from_form_data` reads choices written as constants, such as `oneOf: [{const: 1}, {const: 2}]`, as the numbers or booleans they are, nullable or not, and a list that can be `null` by its name given several times. Both were read as text before, which the field's rules refused.
+
+Fixes in the schemas package, new in this release:
+
+- What a request sends can no longer decide how long a validation takes. A `oneOf` whose branches lead back to their own schema took twice as long with every level, and checks and mutations beside many failing rows, long field paths and large groups of fields took time that grew with the square of their size. A field path of more than 256 steps is validated on its own.
+- Validating every field of a view, or starting a form from many rows, reads the view's input once, not once per field.
+- A listener for `:datafile_set`, `:context_set` or a sticky event that your application registered before creating the schemas instance reads the new rules from a handle it holds.
+- Closing a schemas instance takes the listeners its subscriptions put on the Featurevisor instance off it.
+- What a package keeps of the datafile, its schemas, what a schema says of itself without a hash, the diagnostics already told and what a handle describes, is keyed by a count of datafiles set, where it was keyed by revision or by the SDK's generation. Another datafile set with the same revision is read as it is, and a new context or sticky values no longer make a datafile's schemas again, which cost a large datafile tens of milliseconds on the read after each.
+- An instance that crashes or is dropped without `close` takes its schemas owner, table and kept schemas with it, where the owner stayed.
+- An issue about a key or a value that is no UTF-8 encodes with Jason, with U+FFFD for each such byte, rather than raising.
+- `Handle.from_form_data/2` reads invalid UTF-8 as the web does, with U+FFFD, so what it returns always encodes, and a body such as `a=1&&b` has no empty pair.
+- A view places a field far past the end of a list (more than 1,024 beyond it) on its own, where its index made a list as long.
+
+Faster, with the same answers:
+
+- Validation reads a value that is already plain, as JSON decodes to, without rebuilding it, counts text in code points only when its bytes do not settle `minLength` and `maxLength`, finds that an object's required keys are all there without working them out, and walks objects and lists without building lists of pairs.
+- Reading a value for `trim` and `blank`, matching a node's mutations, a view's copy of a schema, a handle's path text and the wording of an issue each do only what the value or the schema needs. A mutation's conditions are matched once for a node and a value in one validation, where reading and judging each matched them.
+- A handle keeps what it describes, for the process, until the datafile, the context or the sticky values change, so a view's fields no longer each describe their subtree from the root again for every member read.
+- The schemas of a datafile that is read often are kept in one persistent term, read without a copy, made again after a datafile update and erased by the instance's owner a few seconds later or when the instance closes.
+- A package's evaluation builds what conditions and reads need only when one asks, and a value found in an `enum` by exact match skips the deep comparison.
 
 ## 2.3.0
 

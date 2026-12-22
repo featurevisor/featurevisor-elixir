@@ -102,7 +102,9 @@ defmodule FeaturevisorSchemas.Engine do
       # back the issues entries that read them.
       shapes: [],
       depth: 0,
-      following: []
+      following: [],
+      # What each branch of a oneOf inside a reference said of a value, by the value's path.
+      trials: %{}
     }
 
   # Where validation is in a value, given its path and the lookup of its messages in order. Inside
@@ -420,13 +422,9 @@ defmodule FeaturevisorSchemas.Engine do
   defp count_matches(node, branches, value, run, at) do
     {run, matches, taken} =
       Enum.reduce(branches, {run, 0, nil}, fn branch, {run, matches, taken} ->
-        # Each branch can exclude, trim or leave blank other fields than the next.
-        {read, reading} = read_for_branch(run, branch, value)
-        trial = %{run | issues: [], trial: true, failed: false, shapes: [], reading: reading}
-        trial = validate_node(branch, read, trial, at)
-        run = %{run | reading: trial.reading}
+        {failed, read, run} = try_branch(branch, value, run, at)
 
-        if trial.failed,
+        if failed,
           do: {run, matches, taken},
           else: {run, matches + 1, {branch, read}}
       end)
@@ -441,6 +439,62 @@ defmodule FeaturevisorSchemas.Engine do
 
       true ->
         run
+    end
+  end
+
+  # Whether a branch fails a value, and the value as it read it. Branches that lead to the same
+  # schema again, as a filter's or a tree's do, try what is inside the value once for each branch
+  # around it, twice as often with every level, so inside a reference a map or a list is tried once
+  # by each branch at a path, and answers the same from then on. A value has no identity, and a
+  # branch around this one can read it otherwise, so it is compared, as is what is beside it where
+  # the branch can read that.
+  defp try_branch(branch, value, %{depth: depth} = run, at)
+       when depth > 0 and (is_map(value) or is_list(value)) do
+    around = if looks_beside?(branch, run.store, 0), do: at.around
+    # A reference followed at this very value is one the branch cannot come back to.
+    followed = Enum.take_while(run.following, fn {_reference, level} -> level == at.depth end)
+    kept = Map.get(run.trials, at.path, [])
+
+    known =
+      Enum.find(kept, fn {tried, held, beside, deep, before, _failed, _read} ->
+        tried === branch and held === value and beside === around and deep == depth and
+          before === followed
+      end)
+
+    case known do
+      {_, _, _, _, _, failed, read} ->
+        {failed, read, run}
+
+      nil ->
+        {failed, read, run} = judge_branch(branch, value, run, at)
+        entry = {branch, value, around, depth, followed, failed, read}
+        kept = [entry | Map.get(run.trials, at.path, [])]
+        {failed, read, %{run | trials: Map.put(run.trials, at.path, kept)}}
+    end
+  end
+
+  defp try_branch(branch, value, run, at), do: judge_branch(branch, value, run, at)
+
+  defp judge_branch(branch, value, run, at) do
+    # Each branch can exclude, trim or leave blank other fields than the next.
+    {read, reading} = read_for_branch(run, branch, value)
+    trial = %{run | issues: [], trial: true, failed: false, shapes: [], reading: reading}
+    trial = validate_node(branch, read, trial, at)
+    {trial.failed, read, %{run | reading: trial.reading, trials: trial.trials}}
+  end
+
+  # Whether a branch can read what is beside its value, as a limit looked up by a field there
+  # does. A list's items sit beside what the list does.
+  defp looks_beside?(branch, store, depth) do
+    case resolve_node(branch, store) do
+      nil ->
+        false
+
+      node ->
+        Map.has_key?(node, "oneOf") or Map.has_key?(node, "mutations") or
+          Keywords.read_keywords(node) != [] or
+          (Map.has_key?(node, "items") and
+             (depth >= @max_reference_depth or looks_beside?(node["items"], store, depth + 1)))
     end
   end
 
@@ -1298,19 +1352,17 @@ defmodule FeaturevisorSchemas.Engine do
         report(run, at, "refineError", %{})
 
       {:ok, rules} ->
-        before = length(run.issues)
-        run = validate_derived(rules, value, run, at, safe?(node, matched))
-        {fresh, earlier} = Enum.split(run.issues, length(run.issues) - before)
+        # What the node reports is gathered on its own, so naming it costs what it reports, not
+        # what every node before it did.
+        earlier = run.issues
+        run = validate_derived(rules, value, %{run | issues: []}, at, safe?(node, matched))
 
-        if matched == [] do
-          run
-        else
-          %{
-            run
-            | issues:
-                Enum.map(fresh, &attribute(&1, node, rules, matched, at, run.store)) ++ earlier
-          }
-        end
+        fresh =
+          if matched == [],
+            do: run.issues,
+            else: Enum.map(run.issues, &attribute(&1, node, rules, matched, at, run.store))
+
+        %{run | issues: fresh ++ earlier}
     end
   end
 

@@ -497,6 +497,52 @@ defmodule FeaturevisorSchemas.ConformanceTest do
     end
   end
 
+  test "what a request can make a schema do is bounded" do
+    limits = @expected["limits"]
+
+    s =
+      FeaturevisorSchemas.create(
+        Featurevisor.create_featurevisor(datafile: limits["datafile"], log_level: :fatal)
+      )
+
+    for test_case <- limits["values"] do
+      value = nested(test_case["value"], test_case["under"], test_case["levels"])
+      handle = FeaturevisorSchemas.get(s, test_case["schema"])
+
+      same_issues!(issues_of(Handle.validate(handle, value)), test_case)
+    end
+
+    for test_case <- limits["names"] do
+      handle = FeaturevisorSchemas.get(s, test_case["schema"])
+      name = String.duplicate(test_case["repeat"], test_case["times"]) <> test_case["last"]
+      value = Handle.from_form_data(handle, [{name, "x"}])
+
+      assert depth_of(value, test_case["under"]) == test_case["depth"], inspect(test_case)
+    end
+
+    for test_case <- limits["fields"] do
+      handle = FeaturevisorSchemas.get(s, test_case["schema"])
+      view = Handle.with_input(handle, test_case["input"])
+      path = String.duplicate(test_case["repeat"], test_case["times"]) <> test_case["last"]
+      result = view |> Handle.field(path) |> Handle.validate(test_case["value"])
+
+      same_issues!(issues_of(result), test_case)
+
+      if Map.has_key?(test_case, "dependents"),
+        do: assert(Handle.dependents(view, path) == test_case["dependents"])
+    end
+  end
+
+  defp nested(value, _under, 0), do: value
+  defp nested(value, under, levels), do: nested(%{under => value}, under, levels - 1)
+
+  defp depth_of(value, under) do
+    case value do
+      %{^under => inner} -> 1 + depth_of(inner, under)
+      _ -> 0
+    end
+  end
+
   test "the last wording step is handed every issue" do
     for translation <- @expected["translations"] do
       translate = fn issue, _info ->
@@ -656,6 +702,38 @@ defmodule FeaturevisorSchemas.ConformanceTest do
 
       assert canonical(actual) == canonical(test_case["startingValues"]),
              "#{inspect(test_case["saved"])}\nactual: #{inspect(actual)}"
+    end
+  end
+
+  test "a merged datafile that changes a referenced schema reaches a handle kept from before" do
+    kept = @expected["keptRevisionMerged"]
+    f = Featurevisor.create_featurevisor(datafile: kept["first"], log_level: :fatal)
+    handle = f |> FeaturevisorSchemas.create() |> FeaturevisorSchemas.get(kept["schema"])
+
+    for state <- ["before", "after"] do
+      if state == "after", do: Featurevisor.set_datafile(f, kept["merge"])
+      expected = kept[state]
+
+      constraints =
+        for {path, value} <- Handle.field_constraints(handle), into: %{} do
+          {path, constraints_map(value)}
+        end
+
+      # A field with no limits is an empty map in the fixture and may be no member here.
+      limited = fn all -> Map.reject(all, fn {_, value} -> value == %{} end) end
+      assert canonical(limited.(constraints)) == canonical(limited.(expected["constraints"]))
+
+      for {value, case_} <- Enum.zip(kept["values"], expected["results"]) do
+        case Handle.validate(handle, value) do
+          {:ok, valid} ->
+            assert {valid, []} == {case_["value"], case_["issues"]}, state
+
+          {:error, issues} ->
+            assert Enum.map(issues, &{&1.code, &1.path}) ==
+                     Enum.map(case_["issues"], &{&1["code"], &1["path"]}),
+                   state
+        end
+      end
     end
   end
 

@@ -166,7 +166,8 @@ defmodule FeaturevisorSchemas.Reading do
       variant = Variants.variant_for(node, value, store) ->
         # Fields of a variant the value is not are left over from another choice, as an excluded one is.
         stray = Variants.stray_fields(node, value, store)
-        read_at(reading, variant, Map.drop(value, stray), depth)
+        own = if stray == [], do: value, else: Map.drop(value, stray)
+        read_at(reading, variant, own, depth)
 
       is_list(node["oneOf"]) ->
         one_of(reading, node, value, depth)

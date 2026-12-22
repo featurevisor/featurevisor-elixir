@@ -227,6 +227,13 @@ defmodule FeaturevisorSchemas.Handle do
   """
   @spec dependents(t(), String.t()) :: [String.t()]
   def dependents(handle, path) do
+    steps = Paths.parse(path)
+
+    # No form holds a field so deep.
+    if length(steps) > Paths.max_steps(), do: [], else: dependents_at(handle, steps)
+  end
+
+  defp dependents_at(handle, steps) do
     index =
       derive(
         handle,
@@ -235,7 +242,6 @@ defmodule FeaturevisorSchemas.Handle do
         false
       )
 
-    steps = Paths.parse(path)
     {read, indexes} = Views.canonical_read(steps)
 
     found = Map.get(index, read, [])
@@ -323,13 +329,13 @@ defmodule FeaturevisorSchemas.Handle do
     root = Store.entry(store, handle.key)
     view = handle.view
 
-    Store.read(store, handle.key, view && view.context, fn _context, match, read ->
+    Store.read(store, handle.key, view && view.context, fn context, match, read ->
       adjust = Views.adjuster(match)
 
       walk =
         if view,
           do: %{
-            value: values_of(handle, view, root, adjust),
+            value: values_of(handle, view, root, adjust, context),
             from: view.start,
             adjust: adjust
           }
@@ -709,9 +715,9 @@ defmodule FeaturevisorSchemas.Handle do
     if root == nil do
       {%{}, nil}
     else
-      Store.read(store, handle.key, view.context, fn _context, match, read ->
+      Store.read(store, handle.key, view.context, fn context, match, read ->
         adjust = Views.adjuster(match)
-        values = values_of(handle, view, root, adjust)
+        values = values_of(handle, view, root, adjust, context)
 
         case Store.locate(store, root, handle.steps, %{mpath: [], scopes: []}, %{
                value: values,
@@ -818,6 +824,9 @@ defmodule FeaturevisorSchemas.Handle do
       for event <- [:datafile_set, :context_set, :sticky_features_set, :sticky_variables_set],
           do: Featurevisor.on(store.instance, event, notify)
 
+    # Kept with the instance, so closing it takes the listeners off the Featurevisor instance.
+    :ets.insert(store.table, {{:stops, id}, stops})
+
     fn ->
       Enum.each(stops, & &1.())
       forget(store, id)
@@ -837,6 +846,7 @@ defmodule FeaturevisorSchemas.Handle do
 
   defp forget(store, id) do
     :ets.delete(store.table, id)
+    :ets.delete(store.table, {:stops, id})
     :ok
   rescue
     ArgumentError -> :ok
@@ -981,7 +991,7 @@ defmodule FeaturevisorSchemas.Handle do
                                                                                    _read ->
       input =
         if view && root,
-          do: values_of(handle, view, root, Views.adjuster(match)),
+          do: values_of(handle, view, root, Views.adjuster(match), context),
           else: nil
 
       %CheckInfo{input: input, context: context}
@@ -1027,15 +1037,47 @@ defmodule FeaturevisorSchemas.Handle do
     end
   end
 
-  # A view's values as its rules read them.
-  defp values_of(handle, view, root, adjust) do
+  # A view's values as its rules read them, for the fields that describe themselves from them.
+  defp values_of(handle, view, root, adjust, context) do
     store = store(handle)
 
     if Store.fact(store, handle.key, root, :input) do
-      {values, _} = read_view(handle, root, view.values, Reading.new(adjust, store))
-      values
+      for_view(handle, context, {:values, root}, fn ->
+        {values, _} = read_view(handle, root, view.values, Reading.new(adjust, store))
+        values
+      end)
     else
       view.values
+    end
+  end
+
+  # What is worked out from a view's own values, kept for the process, since every field of a form
+  # asks for the same: reading the input and judging its entries cost as much as the whole form.
+  # It holds for the same view, datafile, context and sticky values, and for the context the
+  # modules leave, and is bounded as what handles describe is. The kind carries the node it was
+  # made from, which can be older than the datafile's count.
+  @views_key {__MODULE__, :views}
+  @max_views 8
+
+  defp for_view(handle, context, kind, make) do
+    store = store(handle)
+    view = handle.view
+    token = {Store.generation(store), Store.context_version(store)}
+
+    key =
+      {store.table, handle.key, Enum.take(handle.steps, view.start), view, token, context, kind}
+
+    case Enum.find(Process.get(@views_key, []), fn {kept, _} -> kept === key end) do
+      {_, found} ->
+        found
+
+      nil ->
+        found = make.()
+
+        kept = alive(Process.get(@views_key, []))
+        Process.put(@views_key, Enum.take([{key, found} | kept], @max_views))
+
+        found
     end
   end
 
@@ -1066,10 +1108,32 @@ defmodule FeaturevisorSchemas.Handle do
       steps = handle.steps
       inside = if view, do: Enum.drop(steps, view.start), else: []
 
+      # A row far past the end of its list, or a path too long for any form, is judged alone
+      # rather than placed.
+      placeable = view != nil and Views.placeable?(view.values, inside)
+
+      given =
+        if view, do: if(placeable, do: Views.place(view.values, inside, value), else: view.values)
+
+      # The field's own value put back, so what was read of the view's values holds.
+      own = view != nil and given === view.values
+
       {values, reading} =
-        if view,
-          do: read_view(handle, root, Views.place(view.values, inside, value), run.reading),
-          else: {nil, run.reading}
+        cond do
+          view == nil ->
+            {nil, run.reading}
+
+          own and run.reading != nil ->
+            {values, reading} =
+              for_view(handle, run.sources.info.context, {:read, root}, fn ->
+                read_view(handle, root, given, run.reading)
+              end)
+
+            {values, %{reading | adjust: run.reading.adjust}}
+
+          true ->
+            read_view(handle, root, given, run.reading)
+        end
 
       walk =
         if view,
@@ -1083,7 +1147,7 @@ defmodule FeaturevisorSchemas.Handle do
         field ->
           # A path that names one place in a view has been read there. Any other is read alone.
           placed =
-            view != nil and Views.placeable?(view.values, inside) and
+            placeable and
               Enum.all?(inside, &match?({kind, _} when kind in [:key, :index], &1))
 
           {read, reading} =
@@ -1107,7 +1171,7 @@ defmodule FeaturevisorSchemas.Handle do
             value: read,
             input: if(root_view?(handle), do: values, else: read),
             list_title: field.list_title,
-            whole: whole_of(handle, root, placed, inside, values, run)
+            whole: whole_of(handle, root, placed, inside, values, own, run)
           }
 
           {located, %{run | reading: reading}}
@@ -1118,7 +1182,7 @@ defmodule FeaturevisorSchemas.Handle do
   # For a field of a view, the view's whole input, whose objects' entries about the field it runs:
   # where the view starts, the input with the field's value in its place, and the field's path
   # from the view's root. Only a schema with entries pays for it.
-  defp whole_of(handle, root, placed, inside, values, run) do
+  defp whole_of(handle, root, placed, inside, values, own, run) do
     store = store(handle)
 
     if placed and inside != [] and run.facts != nil and run.facts.entries do
@@ -1132,7 +1196,8 @@ defmodule FeaturevisorSchemas.Handle do
           node: start.node,
           value: values,
           at: Engine.position([], Messages.lookup(start.mpath, start.scopes)),
-          inside: Enum.map(inside, &Paths.part_value/1)
+          inside: Enum.map(inside, &Paths.part_value/1),
+          shared: own
         }
       end
     end
@@ -1141,18 +1206,37 @@ defmodule FeaturevisorSchemas.Handle do
   # The issues a field's own node cannot report: those the entries of the objects around it
   # report about the field, or a field inside it, judged on the view's whole input. Their paths
   # start at the field, as its own do.
-  defp entries_around(%{node: node, value: value, at: at, inside: inside}, run) do
-    around = %{
+  defp entries_around(handle, %{node: node, value: value, at: at, inside: inside} = whole, run) do
+    fresh = %{
       run
       | issues: [],
         failed: false,
         shapes: [],
         depth: 0,
         following: [],
-        entries_above: length(inside)
+        trials: %{}
     }
 
-    around = Engine.validate_node(node, value, around, at)
+    # Every field of a form asks for the same input, so where its entries report is found once,
+    # and only the fields they report about word them.
+    reported? =
+      not whole.shared or
+        Paths.tree_reaches?(
+          for_view(handle, run.sources.info.context, {:entries, node}, fn ->
+            noting = Engine.validate_node(node, value, %{fresh | translate: nil}, at)
+
+            for %{code: "refine", path: path} <- noting.issues,
+                reduce: nil,
+                do: (tree -> Paths.tree_add(tree, path))
+          end),
+          inside
+        )
+
+    if reported?, do: entries_at(node, value, at, inside, fresh, run), else: run
+  end
+
+  defp entries_at(node, value, at, inside, fresh, run) do
+    around = Engine.validate_node(node, value, %{fresh | entries_above: length(inside)}, at)
 
     Enum.reduce(Enum.reverse(around.issues), run, fn issue, run ->
       if issue.code == "refine" and Paths.at_or_inside?(issue.path, inside),
@@ -1234,7 +1318,7 @@ defmodule FeaturevisorSchemas.Handle do
 
     run =
       if located && not located.excluded && located.whole,
-        do: entries_around(located.whole, run),
+        do: entries_around(handle, located.whole, run),
         else: run
 
     # Last, once mutations have named their issues, the application's translate function words them.
@@ -1324,53 +1408,55 @@ defmodule FeaturevisorSchemas.Handle do
     # In a view from the root, a field's checks see the whole input with the value in its place,
     # as they would validating the schema, and the issues of the fields they read hold them back.
     read_issues =
-      if root_view?(handle),
+      if root_view?(handle) and Enum.any?(checks, &(&1.reads != [])),
         do: root_rule_issues(handle, located.input, context),
         else: rule_issues
+
+    refused = Enum.reduce(rule_issues, nil, &Paths.tree_add(&2, &1.path))
 
     info = %CheckInfo{input: located.input, context: run.sources.info.context}
 
     # The checks that reach one place run in the order given, and stop at the first that fails,
     # so a typo one finds is never sent to the service the next asks.
-    {issues, _failed} =
-      Enum.reduce(checks, {rule_issues, MapSet.new()}, fn check, {issues, failed} ->
+    {found, _failed} =
+      Enum.reduce(checks, {[], MapSet.new()}, fn check, {found, failed} ->
         # An issue in a field the check reads holds back every target.
         if Enum.any?(check.reads, fn read ->
              Enum.any?(read_issues, &Paths.matches_steps?(&1.path, read))
            end) do
-          {issues, failed}
+          {found, failed}
         else
           # A check sees what the rules do, so none runs for a field that is excluded or blank.
           targets = if located.excluded, do: [], else: expand(located.value, check.steps, [])
 
-          Enum.reduce(targets, {issues, failed}, fn {target_path, target}, {issues, failed} ->
+          Enum.reduce(targets, {found, failed}, fn {target_path, target}, {found, failed} ->
             cond do
-              Enum.any?(rule_issues, &Paths.at_or_inside?(&1.path, target_path)) ->
-                {issues, failed}
+              Paths.tree_reaches?(refused, target_path) ->
+                {found, failed}
 
               MapSet.member?(failed, target_path) ->
-                {issues, failed}
+                {found, failed}
 
               # A check runs only for a field the value's rules have now, so none runs in a
               # variant the context does not offer, as none runs behind a rule issue.
               not applies?(run, located, target_path) ->
-                {issues, failed}
+                {found, failed}
 
               true ->
                 case check_code(check, target, info, handle) do
                   nil ->
-                    {issues, failed}
+                    {found, failed}
 
                   {code, params} ->
-                    {issues ++ report_check(run, located, code, check, target_path, params),
-                     MapSet.put(failed, target_path)}
+                    reported = report_check(run, located, code, check, target_path, params)
+                    {Enum.reverse(reported, found), MapSet.put(failed, target_path)}
                 end
             end
           end)
         end
       end)
 
-    issues
+    rule_issues ++ Enum.reverse(found)
   end
 
   defp applies?(_run, _located, []), do: true
@@ -1603,9 +1689,9 @@ defmodule FeaturevisorSchemas.Handle do
         else: describe_plain(handle, root, facts, nil, nil, reads)
     else
       # A view's mutations match in the schema's evaluation, with the view's context.
-      Store.read(store, handle.key, view.context, fn _context, match, read ->
+      Store.read(store, handle.key, view.context, fn context, match, read ->
         adjust = Views.adjuster(match)
-        values = values_of(handle, view, root, adjust)
+        values = values_of(handle, view, root, adjust, context)
         walk = %{value: values, from: view.start, adjust: adjust}
 
         case Store.locate(store, root, handle.steps, %{mpath: [], scopes: []}, walk) do
@@ -1667,6 +1753,22 @@ defmodule FeaturevisorSchemas.Handle do
   @described_key {__MODULE__, :described}
   @max_described 32
 
+  # What this process keeps of an instance holds its inputs and schemas, so it goes when this
+  # process closes the instance, or with what it next works out once another one has.
+  @doc false
+  def forget_instance(table) do
+    for name <- [@views_key, @described_key], kept = Process.get(name) do
+      Process.put(name, Enum.reject(kept, &(table_of(&1) == table)))
+    end
+
+    :ok
+  end
+
+  defp alive(kept), do: Enum.filter(kept, &(:ets.info(table_of(&1), :owner) != :undefined))
+
+  # A view's entry is {key, found}, a description's {key, token, described}.
+  defp table_of(entry), do: entry |> elem(0) |> elem(0)
+
   defp described(store, handle, open) do
     token = {Store.generation(store), Store.context_version(store)}
     key = {store.table, handle.key, handle.steps, handle.view, open}
@@ -1683,7 +1785,7 @@ defmodule FeaturevisorSchemas.Handle do
 
           root ->
             described = describe(handle, root, Store.fact(store, handle.key, root, :values), open)
-            kept = List.keydelete(kept, key, 0)
+            kept = alive(List.keydelete(kept, key, 0))
 
             Process.put(
               @described_key,

@@ -18,7 +18,7 @@ defmodule FeaturevisorSchemas.FormData do
   @number ~r/\A[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\z/
   @max_safe_integer 9_007_199_254_740_991
   # The most steps a name can have, since a request chooses its names.
-  @max_steps 256
+  @max_steps FeaturevisorSchemas.Paths.max_steps()
   # Keys that lead to an object's prototype, which no name a form posts may reach.
   @unsafe_keys ["__proto__", "prototype", "constructor"]
 

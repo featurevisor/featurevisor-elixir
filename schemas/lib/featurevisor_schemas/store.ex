@@ -55,15 +55,27 @@ defmodule FeaturevisorSchemas.Owner do
   def handle_info({:DOWN, _ref, :process, _pid, _reason}, state), do: {:stop, :normal, state}
   def handle_info(_message, state), do: {:noreply, state}
 
+  # An instance that is closing, or gone, has no listeners left to take off.
+  defp unlisten(stop) do
+    stop.()
+  catch
+    :exit, _ -> :ok
+  end
+
   defp erase(state) do
     if state.timer, do: Process.cancel_timer(state.timer)
     Enum.each(state.stale, &:persistent_term.erase/1)
     %{state | stale: [], count: 0, timer: nil}
   end
 
-  # What the store kept in persistent terms for this table goes with it.
+  # What the store kept in persistent terms for this table goes with it, as do the listeners its
+  # subscriptions put on the Featurevisor instance.
   @impl true
   def terminate(_reason, state) do
+    for [stops] <- :ets.match(state.table, {{:stops, :_}, :"$1"}),
+        stop <- stops,
+        do: unlisten(stop)
+
     Enum.each(state.stale, &:persistent_term.erase/1)
     Enum.each(FeaturevisorSchemas.Store.kept(state.table), &:persistent_term.erase/1)
   end
@@ -75,7 +87,7 @@ defmodule FeaturevisorSchemas.Store do
   # What a Schemas instance reads through its Featurevisor instance: the module
   # API, the datafile's schemas by entry, and the owner's table.
 
-  alias FeaturevisorSchemas.{Derived, Engine, Messages, Reading, Values, Variants, Views}
+  alias FeaturevisorSchemas.{Derived, Engine, Messages, Paths, Reading, Values, Variants, Views}
 
   @section "schemas"
   # How many diagnostics a store remembers having told, before it tells them again.
@@ -177,6 +189,16 @@ defmodule FeaturevisorSchemas.Store do
   @doc false
   def generation(store) do
     case :ets.lookup(store.instance.table, :datafile_generation) do
+      [{_, count}] -> count
+      [] -> 0
+    end
+  rescue
+    ArgumentError -> :closed
+  end
+
+  # A count that moves when a datafile is set whose schemas differ from the ones before it.
+  defp schemas_generation(store) do
+    case :ets.lookup(store.instance.table, :schemas_generation) do
       [{_, count}] -> count
       [] -> 0
     end
@@ -501,19 +523,21 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
-  # What a schema's rules say of it, as a map by name: all of them at once, kept by the schema's
-  # hash, which covers the schemas it references, or for one without a hash by the datafile's
-  # revision, so a validation reads one entry of the table.
+  # What a schema's rules say of it, as a map by name: all of them at once, so a validation reads
+  # one entry of the table. Kept until any schema changes, since a merged datafile can change
+  # one this schema references and leave its hash as it was.
   def facts(store, key, root) do
-    token =
-      if is_binary(root["hash"]), do: root["hash"], else: {:datafile, generation(store)}
+    token = {:datafile, schemas_generation(store)}
 
     case :ets.lookup(store.table, {:facts, key}) do
       [{_, ^token, found}] ->
         found
 
       _ ->
-        found = Map.new(@facts, &{&1, work(&1, root, store)})
+        # The entry is read again, after the count: the caller's can be older than it, and what
+        # is worked out of an older one must never be kept under a newer count.
+        current = entry(store, key) || root
+        found = Map.new(@facts, &{&1, work(&1, current, store)})
         :ets.insert(store.table, {{:facts, key}, token, found})
         found
     end
@@ -550,41 +574,13 @@ defmodule FeaturevisorSchemas.Store do
   # Whether what a schema says or accepts follows the context, through what its rules read.
   defp work(:context, root, store), do: Views.follows_context?(root, store)
 
-  @context_events [:context_set, :sticky_features_set, :sticky_variables_set]
-
   # A number that changes when the SDK instance's context or sticky values do, which a view's
-  # conditions read. It counts from its first call, so an instance without a view never makes
-  # the SDK work out what changed.
+  # conditions read. The SDK counts before any listener hears of a change, so one registered
+  # before this instance reads what follows it too.
   def context_version(store) do
-    if :ets.insert_new(store.table, {:watching, nil}) do
-      stops =
-        for event <- @context_events do
-          table = store.table
-
-          Featurevisor.on(store.instance, event, fn _details ->
-            :ets.update_counter(table, :context_changes, 1, {:context_changes, 0})
-          end)
-        end
-
-      :ets.insert(store.table, {:stops, stops})
-    end
-
-    case :ets.lookup(store.table, :context_changes) do
-      [{_, count}] -> count
-      [] -> 0
-    end
+    store.api.get_generation.()
   rescue
     ArgumentError -> 0
-  end
-
-  # Stops counting changes of the context, once the instance closes.
-  def stop_watching(store) do
-    case :ets.lookup(store.table, :stops) do
-      [{_, stops}] -> Enum.each(stops, & &1.())
-      [] -> :ok
-    end
-  rescue
-    ArgumentError -> :ok
   end
 
   # What changes when the schema does, and for a schema whose rules read anything but the value, a
@@ -613,7 +609,8 @@ defmodule FeaturevisorSchemas.Store do
         made
 
       _ ->
-        reads = Views.outside_reads_of(root, store)
+        # Read again, after the count in the stamp, for the reason facts are.
+        reads = Views.outside_reads_of(entry(store, key) || root, store)
 
         answers =
           read(store, key, context, fn _context, match, read ->
@@ -659,7 +656,12 @@ defmodule FeaturevisorSchemas.Store do
   def locate(_store, root, [], start, walk), do: location(root, start, walk)
 
   def locate(store, root, steps, start, walk) do
-    initial = location(root, start, walk)
+    # The path of messages is kept newest first while walking, with its length, so a long path
+    # costs its length and not its square.
+    initial =
+      root
+      |> location(start, walk)
+      |> Map.merge(%{mpath: Enum.reverse(start.mpath), depth: length(start.mpath)})
 
     steps
     |> Enum.with_index()
@@ -693,6 +695,15 @@ defmodule FeaturevisorSchemas.Store do
           end
       end
     end)
+    |> case do
+      nil ->
+        nil
+
+      found ->
+        # No form holds a path so long, so its items take no title of a list around them.
+        title = if length(steps) > Paths.max_steps(), do: nil, else: found.list_title
+        %{found | mpath: Enum.reverse(found.mpath), list_title: title}
+    end
   end
 
   defp location(root, start, walk) do
@@ -740,7 +751,7 @@ defmodule FeaturevisorSchemas.Store do
       scopes =
         case Values.map(resolved, "messages") do
           nil -> location.scopes
-          messages -> location.scopes ++ [{messages, length(location.mpath)}]
+          messages -> location.scopes ++ [{messages, location.depth}]
         end
 
       location = %{location | scopes: scopes}
@@ -832,7 +843,8 @@ defmodule FeaturevisorSchemas.Store do
           %{
             location
             | node: node,
-              mpath: location.mpath ++ [key],
+              mpath: [key | location.mpath],
+              depth: location.depth + 1,
               list_title: nil,
               excluded: location.excluded or Values.child(node, "excluded") == true
           }
@@ -841,7 +853,8 @@ defmodule FeaturevisorSchemas.Store do
           %{
             location
             | node: values_node(resolved),
-              mpath: location.mpath ++ ["*"],
+              mpath: ["*" | location.mpath],
+              depth: location.depth + 1,
               list_title: nil
           }
 
@@ -879,7 +892,8 @@ defmodule FeaturevisorSchemas.Store do
         next = %{
           location
           | node: additional,
-            mpath: location.mpath ++ ["*"],
+            mpath: ["*" | location.mpath],
+            depth: location.depth + 1,
             list_title: nil,
             open: true
         }
@@ -896,7 +910,8 @@ defmodule FeaturevisorSchemas.Store do
       next = %{
         location
         | node: node,
-          mpath: location.mpath ++ ["[]"],
+          mpath: ["[]" | location.mpath],
+          depth: location.depth + 1,
           list_title: Engine.title_of(resolved, store) || location.list_title,
           open: location.open or step == :items
       }

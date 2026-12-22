@@ -1608,19 +1608,11 @@ defmodule Featurevisor.CLI.TestRunner do
       |> Enum.with_index()
       |> Enum.flat_map(fn {each, index} ->
         actual = Enum.at(found, index) || %{}
+        unnamed = actual == :unnamed
 
-        @constraint_members
-        |> Enum.filter(&Map.has_key?(each, &1))
-        |> Enum.flat_map(fn member ->
-          wanted = each[member]
-          got = Map.get(actual, member, if(member == "required", do: false, else: :undefined))
-
-          if same_constraint?(got, wanted),
-            do: [],
-            else: [
-              "       #{Jason.encode!(each["path"])} #{member}: expected #{Jason.encode!(wanted)}, found #{encode_found(got)}"
-            ]
-        end)
+        if unnamed,
+          do: ["       #{Jason.encode!(each["path"])} names no field"],
+          else: differing(each, actual)
       end)
 
     if lines == [],
@@ -1629,12 +1621,27 @@ defmodule Featurevisor.CLI.TestRunner do
         schema_error(
           "The constraints differ from expectedConstraints:\n" <> Enum.join(lines, "\n"),
           expected,
-          found
+          Enum.map(found, &if(&1 == :unnamed, do: %{}, else: &1))
         )
       ]
   end
 
   defp constraint_errors(_expected, _found), do: []
+
+  defp differing(each, actual) do
+    @constraint_members
+    |> Enum.filter(&Map.has_key?(each, &1))
+    |> Enum.flat_map(fn member ->
+      wanted = each[member]
+      got = Map.get(actual, member, if(member == "required", do: false, else: :undefined))
+
+      if same_constraint?(got, wanted),
+        do: [],
+        else: [
+          "       #{Jason.encode!(each["path"])} #{member}: expected #{Jason.encode!(wanted)}, found #{encode_found(got)}"
+        ]
+    end)
+  end
 
   defp same_constraint?(got, wanted) when is_number(got) and is_number(wanted), do: got == wanted
   defp same_constraint?(got, wanted), do: got === wanted
@@ -1677,6 +1684,7 @@ defmodule Featurevisor.CLI.TestRunner do
              validate_schema: 3,
              constraints_found: 3,
              constraints_at: 2,
+             names_field?: 3,
              excluded_found: 3,
              excluded_in: 4}
   defp validate_schema(schema, assertion, datafile) do
@@ -1716,10 +1724,47 @@ defmodule Featurevisor.CLI.TestRunner do
       |> FeaturevisorSchemas.get(schema)
       |> FeaturevisorSchemas.Handle.with_input(assertion["value"])
 
-    Enum.map(expected, &constraints_at(view, &1["path"]))
+    Enum.map(expected, fn %{"path" => path} ->
+      if not is_list(path) or names_field?(view, assertion["value"], path),
+        do: constraints_at(view, path),
+        else: :unnamed
+    end)
   end
 
   defp constraints_found(_schemas, _schema, _assertion), do: []
+
+  # Whether each step of a path leads somewhere, so a misspelt one does not read as a field with no
+  # constraints. Text is a key the value holds, a field the object lists, or a key whose values the
+  # schema describes. A number is a row the value holds, or any row of a list, since a form can add it.
+  defp names_field?(_view, _value, []), do: true
+
+  defp names_field?(view, value, [step | rest]) when is_integer(step) do
+    holds = is_list(value) and step >= 0 and step < length(value)
+
+    if holds or
+         (step >= 0 and FeaturevisorSchemas.Handle.render_as(view) in ["list", "multiselect"]),
+       do:
+         names_field?(
+           FeaturevisorSchemas.Handle.field(view, step),
+           if(holds, do: Enum.at(value, step)),
+           rest
+         ),
+       else: false
+  end
+
+  defp names_field?(view, value, [step | rest]) do
+    key = to_string(step)
+    next = FeaturevisorSchemas.Handle.child(view, key)
+
+    if (is_map(value) and Map.has_key?(value, key)) or
+         key in Enum.map(
+           FeaturevisorSchemas.Handle.fields(view),
+           &FeaturevisorSchemas.Handle.name/1
+         ) or
+         FeaturevisorSchemas.Handle.render_as(next) != nil,
+       do: names_field?(next, if(is_map(value), do: value[key]), rest),
+       else: false
+  end
 
   # The fields a view of the value leaves out, as `expectedExcluded` lists them: every field of each
   # object the value holds, the root included, and each key it holds besides, such as one of
@@ -1741,21 +1786,7 @@ defmodule Featurevisor.CLI.TestRunner do
     alias FeaturevisorSchemas.Handle
 
     cond do
-      is_map(value) or path == [] ->
-        names = handle |> Handle.fields() |> Enum.map(&Handle.name/1)
-        own = if is_map(value), do: value |> Map.keys() |> Enum.reject(&(&1 in names)), else: []
-
-        Enum.reduce(names ++ own, found, fn key, found ->
-          child = Handle.child(handle, key)
-          inside = if is_map(value), do: Map.get(value, key)
-
-          cond do
-            Handle.excluded?(child) -> [path ++ [key] | found]
-            is_map(inside) or is_list(inside) -> excluded_in(child, inside, path ++ [key], found)
-            true -> found
-          end
-        end)
-
+      # A schema that is itself a list has rows where an object has fields.
       is_list(value) and Handle.render_as(handle) == "list" ->
         value
         |> Enum.with_index()
@@ -1770,6 +1801,21 @@ defmodule Featurevisor.CLI.TestRunner do
 
           _row, found ->
             found
+        end)
+
+      is_map(value) or path == [] ->
+        names = handle |> Handle.fields() |> Enum.map(&Handle.name/1)
+        own = if is_map(value), do: value |> Map.keys() |> Enum.reject(&(&1 in names)), else: []
+
+        Enum.reduce(names ++ own, found, fn key, found ->
+          child = Handle.child(handle, key)
+          inside = if is_map(value), do: Map.get(value, key)
+
+          cond do
+            Handle.excluded?(child) -> [path ++ [key] | found]
+            is_map(inside) or is_list(inside) -> excluded_in(child, inside, path ++ [key], found)
+            true -> found
+          end
         end)
 
       true ->

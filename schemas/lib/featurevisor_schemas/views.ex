@@ -275,9 +275,16 @@ defmodule FeaturevisorSchemas.Views do
   # * name no one place.
   def place(_values, [], value), do: value
 
+  # A value put where the same one is held leaves the values themselves, so what was read of
+  # them can be told to still hold.
   def place(values, [{:key, key} | rest], value) do
     copy = if is_map(values), do: values, else: %{}
-    Map.put(copy, key, place(Map.get(copy, key, :undefined), rest, value))
+    held = Map.get(copy, key, :undefined)
+    next = place(held, rest, value)
+
+    if next === held and Map.has_key?(copy, key),
+      do: values,
+      else: Map.put(copy, key, next)
   end
 
   # Past the end of a list by more than this, nothing is placed, so an index from a request
@@ -292,28 +299,39 @@ defmodule FeaturevisorSchemas.Views do
     if index > size + @max_gap do
       values
     else
-      list =
-        if size <= index, do: list ++ List.duplicate(:undefined, index + 1 - size), else: list
+      held = Enum.at(list, index, :undefined)
+      next = place(held, rest, value)
 
-      List.replace_at(list, index, place(Enum.at(list, index), rest, value))
+      cond do
+        next === held and index < size and is_list(values) ->
+          values
+
+        size <= index ->
+          list ++ List.duplicate(:undefined, index - size) ++ [next]
+
+        true ->
+          List.replace_at(list, index, next)
+      end
     end
   end
 
   def place(values, _steps, _value), do: values
 
-  # Whether `place/3` puts a value at the steps, which it does not past a list's end by more
-  # than the gap.
-  def placeable?(_values, []), do: true
+  # Whether a value is put at the steps, which it is not past a list's end by more than the gap,
+  # nor deeper than any form holds.
+  def placeable?(values, steps), do: length(steps) <= Paths.max_steps() and within?(values, steps)
 
-  def placeable?(values, [{:key, key} | rest]),
-    do: placeable?(if(is_map(values), do: Map.get(values, key), else: nil), rest)
+  defp within?(_values, []), do: true
 
-  def placeable?(values, [{:index, index} | rest]) do
+  defp within?(values, [{:key, key} | rest]),
+    do: within?(if(is_map(values), do: Map.get(values, key), else: nil), rest)
+
+  defp within?(values, [{:index, index} | rest]) do
     list = if is_list(values), do: values, else: []
-    index <= length(list) + @max_gap and placeable?(Enum.at(list, index), rest)
+    index <= length(list) + @max_gap and within?(Enum.at(list, index), rest)
   end
 
-  def placeable?(_values, _steps), do: true
+  defp within?(_values, _steps), do: true
 
   # Conditions as a tree, since datafiles can carry them as JSON text, as features' are.
   # As the SDK reads it, white space may come first.
@@ -862,7 +880,7 @@ defmodule FeaturevisorSchemas.Views do
     state = visit_dependents(node, "", [], nil, store, state)
     state = optionals(state, node, "", [], store)
     # Entries judge no shape themselves, so one pass over what the rest can change is enough.
-    shaped = state.keys
+    shaped = Enum.reverse(state.keys)
     state = Enum.reduce(Enum.reverse(state.entries), state, &settle_entry(&1, &2, shaped))
     close_hides(state, -1)
   end
@@ -888,8 +906,13 @@ defmodule FeaturevisorSchemas.Views do
 
           state =
             if name && not always && holds_object?(child, store) do
-              fields = child |> own_fields(seen, store, []) |> Enum.map(&Paths.join_key(path, &1))
-              reads = inside(child, path, seen, store, [])
+              fields =
+                child
+                |> own_fields(seen, store, ordered())
+                |> listed()
+                |> Enum.map(&Paths.join_key(path, &1))
+
+              reads = child |> inside(path, seen, store, ordered()) |> listed()
 
               Enum.reduce(for(read <- reads, field <- fields, do: {read, field}), state, fn
                 {read, field}, state -> add(state, read, field)
@@ -938,9 +961,7 @@ defmodule FeaturevisorSchemas.Views do
               current["properties"]
               |> Map.keys()
               |> Enum.sort()
-              |> Enum.reduce(found, fn name, found ->
-                if name in found, do: found, else: found ++ [name]
-              end),
+              |> Enum.reduce(found, &note(&2, &1)),
             else: found
 
         if is_list(current["oneOf"]),
@@ -961,7 +982,7 @@ defmodule FeaturevisorSchemas.Views do
       _ ->
         Enum.reduce(children(current), found, fn {child, name, many}, found ->
           path = child_read(at, name, many)
-          found = if (name || many) && path not in found, do: found ++ [path], else: found
+          found = if name || many, do: note(found, path), else: found
           inside(child, path, seen, store, found)
         end)
     end
@@ -969,17 +990,28 @@ defmodule FeaturevisorSchemas.Views do
 
   defp inside(_current, _at, _seen, _store, found), do: found
 
+  # What is gathered in the order first met, told apart by a set, so a large group costs what it
+  # holds: {newest first, set}.
+  defp ordered, do: {[], MapSet.new()}
+
+  defp note({found, set} = ordered, item),
+    do: if(item in set, do: ordered, else: {[item | found], MapSet.put(set, item)})
+
+  defp listed({found, _set}), do: Enum.reverse(found)
+
   defp add(state, read, target) when target == "" or read == target, do: state
 
   defp add(state, read, target) do
     case state.index do
       %{^read => targets} ->
-        if target in targets,
-          do: state,
-          else: %{state | index: Map.put(state.index, read, targets ++ [target])}
+        %{state | index: %{state.index | read => note(targets, target)}}
 
       _ ->
-        %{state | keys: state.keys ++ [read], index: Map.put(state.index, read, [target])}
+        %{
+          state
+          | keys: [read | state.keys],
+            index: Map.put(state.index, read, note(ordered(), target))
+        }
     end
   end
 
@@ -987,7 +1019,9 @@ defmodule FeaturevisorSchemas.Views do
     state = Enum.reduce(reads, state, &add(&2, &1, target))
 
     Enum.reduce(shaped, state, fn changed, state ->
-      if Enum.any?(state.index[changed], &(&1 in reads)),
+      {_, targets} = state.index[changed]
+
+      if Enum.any?(reads, &(&1 in targets)),
         do: add(state, changed, target),
         else: state
     end)
@@ -995,20 +1029,21 @@ defmodule FeaturevisorSchemas.Views do
 
   # Rules read an excluded field as absent, so what decides that decides what they answer too,
   # through as many fields as exclude one another in turn.
-  defp close_hides(%{hides: []} = state, _before), do: state.index
+  defp close_hides(%{hides: []} = state, _before), do: index_of(state)
 
   defp close_hides(state, before) do
-    size = state.index |> Map.values() |> Enum.map(&length/1) |> Enum.sum()
+    size =
+      state.index |> Map.values() |> Enum.map(fn {_, set} -> MapSet.size(set) end) |> Enum.sum()
 
     if size == before do
-      state.index
+      index_of(state)
     else
       state =
         Enum.reduce(Enum.reverse(state.hides), state, fn %{by: by, field: field}, state ->
-          Enum.reduce(state.keys, state, fn read, state ->
+          Enum.reduce(Enum.reverse(state.keys), state, fn read, state ->
             if read == field or String.starts_with?(read, field <> ".") or
                  String.starts_with?(read, field <> "[]"),
-               do: Enum.reduce(state.index[read], state, &add(&2, by, &1)),
+               do: Enum.reduce(listed(state.index[read]), state, &add(&2, by, &1)),
                else: state
           end)
         end)
@@ -1016,6 +1051,9 @@ defmodule FeaturevisorSchemas.Views do
       close_hides(state, size)
     end
   end
+
+  defp index_of(state),
+    do: Map.new(state.index, fn {read, targets} -> {read, listed(targets)} end)
 
   defp visit_dependents(current, at, seen, owner, store, state) when is_map(current) do
     join = &join_dots(at, &1)

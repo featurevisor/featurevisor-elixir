@@ -175,5 +175,20 @@ defmodule FeaturevisorSchemas.Paths do
       end)
   end
 
+  # The longest path a form's fields have, so a path a request makes up costs nothing past it.
+  def max_steps, do: 256
+
+  # Paths kept as a tree, so asking whether any of many sits at or inside one costs its length.
+  def tree_add(tree, []), do: tree || %{}
+
+  def tree_add(tree, [part | rest]) do
+    tree = tree || %{}
+    Map.put(tree, part, tree_add(Map.get(tree, part), rest))
+  end
+
+  def tree_reaches?(nil, _path), do: false
+  def tree_reaches?(_tree, []), do: true
+  def tree_reaches?(tree, [part | rest]), do: tree_reaches?(Map.get(tree, part), rest)
+
   def steps_of(path), do: Enum.map(path, &if(is_integer(&1), do: {:index, &1}, else: {:key, &1}))
 end

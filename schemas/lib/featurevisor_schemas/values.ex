@@ -238,7 +238,26 @@ defmodule FeaturevisorSchemas.Values do
   def quote_text(text) do
     case Jason.encode(text) do
       {:ok, quoted} -> quoted
-      {:error, _} -> inspect(text)
+      {:error, _} -> Jason.encode!(utf8(text))
+    end
+  end
+
+  # A value with each byte that is no UTF-8 written as U+FFFD. A key or a value from a request can
+  # hold such bytes, which Jason refuses the whole response for.
+  def utf8(text) when is_binary(text),
+    do: if(String.valid?(text), do: text, else: text |> scrub() |> IO.iodata_to_binary())
+
+  def utf8(list) when is_list(list), do: Enum.map(list, &utf8/1)
+
+  def utf8(map) when is_map(map) and not is_struct(map),
+    do: Map.new(map, fn {key, value} -> {utf8(key), utf8(value)} end)
+
+  def utf8(value), do: value
+
+  defp scrub(bytes) do
+    case :unicode.characters_to_binary(bytes) do
+      valid when is_binary(valid) -> valid
+      {_, valid, <<_, rest::binary>>} -> [valid, "\uFFFD", scrub(rest)]
     end
   end
 

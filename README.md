@@ -684,6 +684,8 @@ s = FeaturevisorSchemas.create(f)
 
 It holds no copy of the schemas. Every call reads the datafile `f` has now, so a [new datafile](#update-the-datafile) applies at the next validation. Validate once `f` has its datafile, as you would evaluate flags. What it works out of a schema is kept until a datafile changes it, and it builds no code from text. It and its handles are plain terms, safe to keep in application state and share between processes.
 
+A process that describes fields or validates within a [view](#follow-the-values-typed-so-far) keeps what it last worked out, at most 32 descriptions and 8 views with their input, so the fields of a form do not work it out again. That matters for a process that lives long, such as a `GenServer` or a LiveView. Newer entries push older ones out, and all of them go with the process. `FeaturevisorSchemas.close/1` drops the calling process's at once. After another process closes the instance, or `f` itself is closed, a process drops them the next time it works out something it has not kept.
+
 A child instance has its own context, so create schemas from the parent and pass a child's context to each call.
 
 ### Validate a value
@@ -1254,7 +1256,8 @@ Each but the last fails the value closed, with the issue [Read the issues](#read
 A request cannot make validation do unbounded work, so these are bounded:
 
 - 1,024 missing keys and other diagnostics are remembered, and told again past that
-- 256 steps in a form data name, and any more are ignored
+- 256 steps in a form data name, and any more are ignored. A field path longer than that is validated on its own and has no dependents
+- once for each branch of a `oneOf` that judges a value, where the branches lead back to their own schema
 - 1,024 rows past the end of a list, for a field's index in a view, and an index further is judged on its own
 - 128 references deep in a value
 

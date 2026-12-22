@@ -153,9 +153,9 @@ defmodule FeaturevisorSchemas do
   @doc "Removes the module from the Featurevisor instance."
   @spec close(t()) :: :ok
   def close(%__MODULE__{store: store}) do
-    Store.stop_watching(store)
     store.remove.()
     Owner.stop(store.owner)
+    Handle.forget_instance(store.table)
     :ok
   end
 

@@ -38,10 +38,10 @@ end
 defimpl Jason.Encoder, for: FeaturevisorSchemas.Issue do
   def encode(issue, options) do
     members = [
-      message: issue.message,
-      path: issue.path,
+      message: FeaturevisorSchemas.Values.utf8(issue.message),
+      path: FeaturevisorSchemas.Values.utf8(issue.path),
       code: issue.code,
-      params: issue.params,
+      params: FeaturevisorSchemas.Values.utf8(issue.params),
       schema: issue.schema
     ]
 
@@ -105,7 +105,10 @@ defimpl Jason.Encoder, for: FeaturevisorSchemas.FlattenedIssues do
   def encode(flattened, options),
     do:
       Jason.Encode.keyword(
-        [formErrors: flattened.form_errors, fieldErrors: flattened.field_errors],
+        [
+          formErrors: FeaturevisorSchemas.Values.utf8(flattened.form_errors),
+          fieldErrors: FeaturevisorSchemas.Values.utf8(flattened.field_errors)
+        ],
         options
       )
 end
