@@ -1723,7 +1723,8 @@ defmodule Featurevisor do
             context: evaluated.context,
             match: fn conditions, readers ->
               match_in_evaluation(instance, conditions, evaluated, readers, type, key)
-            end
+            end,
+            read: fn source -> read_in_evaluation(instance, source, evaluated, type, key) end
           })
         end)
       end)
@@ -1803,7 +1804,12 @@ defmodule Featurevisor do
             scope = %Featurevisor.PackageEvaluationScope{
               context: evaluated.context,
               match: fn conditions, readers ->
-                match_or_fail(conditions, evaluated, readers, type, key, failed)
+                or_fail(failed, fn ->
+                  Featurevisor.PackageConditions.match(conditions, evaluated, readers, type, key)
+                end)
+              end,
+              read: fn source ->
+                or_fail(failed, fn -> Conditions.read_value(source, evaluated) end)
               end
             }
 
@@ -1873,11 +1879,13 @@ defmodule Featurevisor do
     }
   end
 
-  defp match_or_fail(conditions, evaluated, readers, type, key, failed) do
+  # Runs a condition or a read, keeping the first failure for this evaluation, which every
+  # later one raises again.
+  defp or_fail(failed, fun) do
     case Process.get(failed) do
       nil ->
         try do
-          Featurevisor.PackageConditions.match(conditions, evaluated, readers, type, key)
+          fun.()
         catch
           kind, reason ->
             Process.put(failed, {kind, reason, __STACKTRACE__})
@@ -1997,6 +2005,19 @@ defmodule Featurevisor do
       error = Exception.normalize(kind, reason, __STACKTRACE__)
       package_evaluation_failed(instance, type, key, "matchConditions failed", error)
       false
+  end
+
+  defp read_in_evaluation(instance, source, evaluated, type, key) do
+    Conditions.read_value(source, evaluated)
+  rescue
+    error ->
+      package_evaluation_failed(instance, type, key, "read failed", error)
+      :error
+  catch
+    kind, reason ->
+      error = Exception.normalize(kind, reason, __STACKTRACE__)
+      package_evaluation_failed(instance, type, key, "read failed", error)
+      :error
   end
 
   # Reported by the instance, as evaluate's failures are, so every diagnostic subscriber

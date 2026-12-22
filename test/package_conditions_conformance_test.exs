@@ -6,7 +6,7 @@ defmodule Featurevisor.PackageConditionsConformanceTest do
 
   test "is the version this runner knows" do
     assert @fixture["kind"] == "featurevisor.sdk-package-conditions"
-    assert @fixture["schemaVersion"] == 2
+    assert @fixture["schemaVersion"] == 3
     assert @fixture["cases"] != []
 
     names = Enum.map(@fixture["cases"], & &1["name"])
@@ -24,6 +24,66 @@ defmodule Featurevisor.PackageConditionsConformanceTest do
       # keys are passed as they are, and calls change an object, so they run as written alone.
       if is_nil(@test_case["calls"]) and (is_map(conditions) or is_list(conditions)),
         do: run(@test_case, Jason.encode!(conditions))
+    end
+  end
+
+  for read <- @fixture["reads"] do
+    @read read
+    test "reads #{@read["name"]}" do
+      parent = self()
+      ref = make_ref()
+
+      f =
+        Featurevisor.create_featurevisor(
+          datafile: @fixture["datafile"],
+          context: @fixture["context"],
+          log_level: :warn,
+          on_diagnostic: &send(parent, {ref, &1})
+        )
+
+      case @read["module"] do
+        %{"context" => added} ->
+          Featurevisor.add_module(f, %Featurevisor.Module{
+            name: "context",
+            before_evaluation: fn options ->
+              Map.update!(options, :context, &Map.merge(&1, added))
+            end
+          })
+
+        nil ->
+          :ok
+      end
+
+      Featurevisor.add_module(f, %Featurevisor.Module{
+        name: "package",
+        setup: fn api -> send(parent, {:api, ref, api}) end
+      })
+
+      assert_receive {:api, ^ref, api}
+      request = %{type: "schema", key: "subject", context: @read["context"] || %{}}
+
+      read = fn ->
+        api.read.(request, &Featurevisor.PackageEvaluationScope.read(&1, @read["source"]))
+      end
+
+      value = read.()
+      codes = for {^ref, diagnostic} <- drain(), do: diagnostic.code
+      assert codes == (@read["diagnostics"] || [])
+
+      if @read["missing"],
+        do: assert(value == :error),
+        else: assert(value == {:ok, @read["expected"]})
+
+      assert read.() == value
+      Featurevisor.close(f)
+    end
+  end
+
+  defp drain do
+    receive do
+      message -> [message | drain()]
+    after
+      0 -> []
     end
   end
 
