@@ -707,9 +707,24 @@ defmodule FeaturevisorSchemas.Store do
       excluded: false,
       read_only: false,
       list_title: Map.get(start, :list_title),
-      open: walk == nil or Map.get(walk, :open, false) == true
+      open: walk == nil or Map.get(walk, :open, false) == true,
+      indexed: walk && Map.get(walk, :indexed)
     }
   end
+
+  # A value's lists as tuples of each item and what is inside it, for a walk that looks up many
+  # rows, so each is found without going through the rows before it. Nil where no list is inside.
+  def indexed(list) when is_list(list),
+    do: {:items, list |> Enum.map(&{&1, indexed(&1)}) |> List.to_tuple()}
+
+  def indexed(map) when is_map(map) and not is_struct(map) do
+    held =
+      for {key, item} <- map, inside = indexed(item), inside != nil, into: %{}, do: {key, inside}
+
+    if held == %{}, do: nil, else: held
+  end
+
+  def indexed(_value), do: nil
 
   defp has_field?(node, key),
     do: is_map(node["properties"]) and Map.has_key?(node["properties"], key)
@@ -843,7 +858,12 @@ defmodule FeaturevisorSchemas.Store do
 
         {:cont,
          if(in_view,
-           do: %{next | around: location.value, value: Values.own(location.value, key)},
+           do: %{
+             next
+             | around: location.value,
+               value: Values.own(location.value, key),
+               indexed: if(is_map(location.indexed), do: Map.get(location.indexed, key))
+           },
            else: next
          )}
     end
@@ -881,13 +901,19 @@ defmodule FeaturevisorSchemas.Store do
           open: location.open or step == :items
       }
 
-      value =
-        case {step, location.value} do
-          {{:index, index}, list} when is_list(list) -> item_at(list, index)
-          _ -> :undefined
+      {value, indexed} =
+        case {step, location} do
+          {{:index, index}, %{indexed: {:items, items}}} when index < tuple_size(items) ->
+            elem(items, index)
+
+          {{:index, index}, %{value: list, indexed: nil}} when is_list(list) ->
+            {item_at(list, index), nil}
+
+          _ ->
+            {:undefined, nil}
         end
 
-      {:cont, if(in_view, do: %{next | value: value}, else: next)}
+      {:cont, if(in_view, do: %{next | value: value, indexed: indexed}, else: next)}
     else
       {:halt, nil}
     end

@@ -422,7 +422,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
     assert messages.(Map.merge(written, nested)) == expected
   end
 
-  describe "checks in code, as JavaScript's round 1 has them" do
+  describe "checks in code" do
     @returns %{
       "hash" => "r1",
       "type" => "object",

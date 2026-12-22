@@ -29,13 +29,15 @@ defmodule FeaturevisorSchemas.FormData do
   # first, what adjusts a node by a value, where the last reading's rows sit, and what keywords
   # read. Answers {value, rows}, the rows for reading again.
   def read(node, data, store, walk) do
+    last = %{value: walk.value, from: 0, adjust: walk.adjust, indexed: Store.indexed(walk.value)}
+
     find = fn steps ->
       case Store.locate(
              store,
              node,
              placed_steps(steps, walk.rows),
              %{mpath: [], scopes: []},
-             %{value: walk.value, from: 0, adjust: walk.adjust}
+             last
            ) do
         nil -> nil
         found -> %{found | node: described(found.node, walk.read, found.around)}
