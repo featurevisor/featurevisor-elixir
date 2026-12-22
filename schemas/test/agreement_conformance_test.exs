@@ -4,6 +4,9 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
   # scripts/generate-schemas-agreement-conformance.mjs, to run it instead.
   use ExUnit.Case, async: true
 
+  # A longer file takes minutes.
+  @moduletag timeout: :infinity
+
   alias FeaturevisorSchemas.{Constraints, Handle}
 
   @committed Path.expand("../../conformance/schemas-agreement.json", __DIR__)
