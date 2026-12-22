@@ -7,7 +7,7 @@ defmodule FeaturevisorSchemas do
 
       case FeaturevisorSchemas.validate(schemas, "signUp", params) do
         {:ok, params} -> create_account(params)
-        {:error, issues} -> render_errors(FeaturevisorSchemas.flatten(issues))
+        {:error, issues} -> render_errors(FeaturevisorSchemas.flatten_issues(issues))
       end
 
   It holds no copy of the schemas: every call reads the current datafile, so a
@@ -113,7 +113,7 @@ defmodule FeaturevisorSchemas do
   def validate(schemas, key, value, options \\ []),
     do: schemas |> get(key) |> Handle.validate(value, options)
 
-  @doc "The value when it passes, or raises `FeaturevisorSchemas.ValidationError` with the issues."
+  @doc "The value when it passes, or raises `FeaturevisorSchemas.Error` with the issues."
   @spec validate!(t(), String.t(), term(), keyword()) :: term()
   def validate!(schemas, key, value, options \\ []),
     do: schemas |> get(key) |> Handle.validate!(value, options)
@@ -147,10 +147,10 @@ defmodule FeaturevisorSchemas do
   `path` and a `message`, so a finding your server makes, such as `FeaturevisorSchemas.Issue.new/3`,
   goes beside its field like the rest.
   """
-  @spec flatten([
+  @spec flatten_issues([
           %{required(:path) => [String.t() | integer()], required(:message) => String.t()}
         ]) :: FeaturevisorSchemas.FlattenedIssues.t()
-  def flatten(issues) do
+  def flatten_issues(issues) do
     {form, fields} =
       Enum.reduce(issues, {[], %{}}, fn
         %{path: [], message: message}, {form, fields} ->
@@ -174,7 +174,7 @@ defmodule FeaturevisorSchemas do
   it does. Give it the handle `FeaturevisorSchemas.Handle.with_input/3` makes for the value,
   when mutations or a choice bring some of the fields. Issues at one place keep the order they
   came in. Validation itself promises no order, since each platform walks a value in its own.
-  It takes any map with a `path`, as `flatten/1` does.
+  It takes any map with a `path`, as `flatten_issues/1` does.
   """
   @spec order_issues(
           [%{required(:path) => [String.t() | integer()], optional(atom()) => term()}],

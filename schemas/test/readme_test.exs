@@ -4,7 +4,7 @@ defmodule FeaturevisorSchemas.ReadmeTest do
   # the README shows is what the package answers. Each snippet must be in the README word for word.
   use ExUnit.Case, async: true
 
-  alias FeaturevisorSchemas.{Constraints, Handle, Option, Progress}
+  alias FeaturevisorSchemas.{FieldConstraints, Handle, Option, Progress}
 
   @readme File.read!(Path.expand("../../README.md", __DIR__))
   @datafile Path.expand("fixtures/sign-up-datafile.json", __DIR__)
@@ -44,14 +44,14 @@ defmodule FeaturevisorSchemas.ReadmeTest do
            }
 
     assert %{form_errors: [], field_errors: %{"displayName" => ["Use at least 2 characters"]}} =
-             run("FeaturevisorSchemas.flatten(issues)", issues: [issue])
+             run("FeaturevisorSchemas.flatten_issues(issues)", issues: [issue])
 
     assert FeaturevisorSchemas.keys(s) == ["address", "signUp"]
 
     assert {:error, [%{code: "schemaNotFound"}]} =
              FeaturevisorSchemas.validate(s, "singUp", @value)
 
-    assert_raise FeaturevisorSchemas.ValidationError, fn ->
+    assert_raise FeaturevisorSchemas.Error, fn ->
       FeaturevisorSchemas.validate!(s, "signUp", @value)
     end
   end
@@ -60,15 +60,19 @@ defmodule FeaturevisorSchemas.ReadmeTest do
     constraints = Handle.field_constraints(sign_up)
     assert constraints["email"].required
     assert %{required: true, min_length: 2, max_length: 40} = constraints["displayName"]
-    assert %Constraints{min_length: 8, required: false} = constraints["password"]
+    assert %FieldConstraints{min_length: 8, required: false} = constraints["password"]
     assert constraints["invites"].multiple
 
     displayed =
       run(~s{sign_up |> Handle.field("displayName") |> Handle.constraints()}, sign_up: sign_up)
 
-    assert %Constraints{required: true, min_length: 2, max_length: 40} = displayed
+    assert %FieldConstraints{required: true, min_length: 2, max_length: 40} = displayed
 
-    assert Constraints.attributes(displayed) == %{required: true, minlength: 2, maxlength: 40}
+    assert FieldConstraints.attributes(displayed) == %{
+             required: true,
+             minlength: 2,
+             maxlength: 40
+           }
 
     country = Handle.field(sign_up, "country")
 

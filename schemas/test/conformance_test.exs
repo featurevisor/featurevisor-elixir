@@ -3,7 +3,7 @@ defmodule FeaturevisorSchemas.ConformanceTest do
   # passes, and the JavaScript package's answers on a datafile the CLI built.
   use ExUnit.Case, async: true
 
-  alias FeaturevisorSchemas.{Constraints, Handle, Issue}
+  alias FeaturevisorSchemas.{FieldConstraints, Handle, Issue}
 
   @fixture "../conformance/schemas-validation.json" |> File.read!() |> Jason.decode!()
   # conformance/schemas-datafile.json: a datafile the CLI built, with conditions as JSON text, and
@@ -150,7 +150,7 @@ defmodule FeaturevisorSchemas.ConformanceTest do
     end
   end
 
-  defp constraints_map(%Constraints{} = value) do
+  defp constraints_map(%FieldConstraints{} = value) do
     %{
       "required" => value.required || nil,
       "minLength" => value.min_length,
@@ -347,7 +347,7 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       assert issues |> Enum.map(&canonical(json(&1))) |> Enum.sort() ==
                test_case["issues"] |> Enum.map(&canonical/1) |> Enum.sort()
 
-      assert sorted_messages(json(FeaturevisorSchemas.flatten(issues))) ==
+      assert sorted_messages(json(FeaturevisorSchemas.flatten_issues(issues))) ==
                sorted_messages(test_case["flattened"])
     end
   end
@@ -367,7 +367,7 @@ defmodule FeaturevisorSchemas.ConformanceTest do
 
       assert Enum.map(ordered, &[&1.path, &1.code]) == merged["ordered"]
 
-      assert sorted_messages(json(FeaturevisorSchemas.flatten(ordered))) ==
+      assert sorted_messages(json(FeaturevisorSchemas.flatten_issues(ordered))) ==
                sorted_messages(merged["flattened"])
     end
   end

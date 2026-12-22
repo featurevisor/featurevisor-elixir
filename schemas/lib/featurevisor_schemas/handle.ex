@@ -9,6 +9,7 @@ defmodule FeaturevisorSchemas.Handle do
     CheckInfo,
     Derived,
     Engine,
+    Error,
     FormData,
     Issue,
     MessageInfo,
@@ -18,7 +19,6 @@ defmodule FeaturevisorSchemas.Handle do
     Progress,
     Reading,
     Store,
-    ValidationError,
     Values,
     Views
   }
@@ -96,12 +96,12 @@ defmodule FeaturevisorSchemas.Handle do
   defp plain(:undefined), do: :undefined
   defp plain(value), do: Values.plain(value)
 
-  @doc "The value when it passes, or raises `FeaturevisorSchemas.ValidationError` with the issues."
+  @doc "The value when it passes, or raises `FeaturevisorSchemas.Error` with the issues."
   @spec validate!(t(), term(), keyword()) :: term()
   def validate!(handle, value, options \\ []) do
     case validate(handle, value, options) do
       {:ok, value} -> value
-      {:error, issues} -> raise ValidationError, schema: handle.key, issues: issues
+      {:error, issues} -> raise Error, schema: handle.key, issues: issues
     end
   end
 
@@ -321,10 +321,10 @@ defmodule FeaturevisorSchemas.Handle do
   def fields(handle), do: Enum.map(field_keys(handle), &child(handle, &1))
 
   @doc "The HTML validation attributes its rules imply, with required from the object it sits in."
-  @spec constraints(t()) :: FeaturevisorSchemas.Constraints.t()
+  @spec constraints(t()) :: FeaturevisorSchemas.FieldConstraints.t()
   def constraints(handle),
     do:
-      derive(handle, %FeaturevisorSchemas.Constraints{}, fn described ->
+      derive(handle, %FeaturevisorSchemas.FieldConstraints{}, fn described ->
         Derived.constraints(
           node_of(described),
           described != nil and described.required,
@@ -333,7 +333,7 @@ defmodule FeaturevisorSchemas.Handle do
       end)
 
   @doc "An object's fields' constraints by dot path, such as `address.city`."
-  @spec field_constraints(t()) :: %{String.t() => FeaturevisorSchemas.Constraints.t()}
+  @spec field_constraints(t()) :: %{String.t() => FeaturevisorSchemas.FieldConstraints.t()}
   def field_constraints(handle),
     do:
       derive(handle, %{}, fn described ->

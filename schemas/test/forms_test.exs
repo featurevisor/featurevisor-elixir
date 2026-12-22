@@ -297,7 +297,7 @@ defmodule FeaturevisorSchemas.FormsTest do
     assert %{
              form_errors: ["Sign ups are closed"],
              field_errors: %{"name" => ["That name is taken"], "tags.1" => ["Not a tag"]}
-           } = FeaturevisorSchemas.flatten([taken, closed, row])
+           } = FeaturevisorSchemas.flatten_issues([taken, closed, row])
   end
 
   test "a version changes with the schema and with what its rules read" do

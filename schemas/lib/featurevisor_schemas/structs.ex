@@ -20,7 +20,7 @@ defmodule FeaturevisorSchemas.Issue do
 
   @doc """
   An issue of your own, from a path, a code and a message, such as one your server finds that
-  a schema cannot, for `FeaturevisorSchemas.flatten/1` and `FeaturevisorSchemas.order_issues/2`.
+  a schema cannot, for `FeaturevisorSchemas.flatten_issues/1` and `FeaturevisorSchemas.order_issues/2`.
   Its schema is empty and its params are empty.
 
       FeaturevisorSchemas.Issue.new(["email"], "taken", "That email is registered")
@@ -57,9 +57,24 @@ defimpl String.Chars, for: FeaturevisorSchemas.Issue do
     do: "#{FeaturevisorSchemas.Issue.field(issue)}: #{issue.message} (#{issue.code})"
 end
 
-defmodule FeaturevisorSchemas.ValidationError do
-  @moduledoc "Raised by `FeaturevisorSchemas.validate!/4` when a value fails, with the issues found."
-  defexception [:schema, issues: []]
+defmodule FeaturevisorSchemas.Error do
+  @moduledoc """
+  Raised by `FeaturevisorSchemas.validate!/4` when a value fails: the `schema` validated, its
+  `issues`, and `flattened`, the issues by field as `FeaturevisorSchemas.flatten_issues/1` gives
+  them, so one handler answers every bad request.
+  """
+  defexception [:schema, :flattened, issues: []]
+
+  @impl true
+  def exception(fields) do
+    fields = Map.new(fields)
+    issues = Map.get(fields, :issues, [])
+
+    struct!(
+      __MODULE__,
+      Map.put_new_lazy(fields, :flattened, fn -> FeaturevisorSchemas.flatten_issues(issues) end)
+    )
+  end
 
   @impl true
   def message(%{schema: schema, issues: issues}) do
@@ -74,7 +89,7 @@ end
 
 defmodule FeaturevisorSchemas.FlattenedIssues do
   @moduledoc """
-  Issues' messages grouped by field, as `FeaturevisorSchemas.flatten/1` returns them. It matches
+  Issues' messages grouped by field, as `FeaturevisorSchemas.flatten_issues/1` returns them. It matches
   `%{form_errors: _, field_errors: _}`, and encodes with Jason as JavaScript's
   `{"formErrors": [...], "fieldErrors": {...}}`.
   """
@@ -95,7 +110,7 @@ defimpl Jason.Encoder, for: FeaturevisorSchemas.FlattenedIssues do
       )
 end
 
-defmodule FeaturevisorSchemas.Constraints do
+defmodule FeaturevisorSchemas.FieldConstraints do
   @moduledoc """
   The HTML validation attributes a field's rules imply, nil where the rules set none. It encodes
   with Jason as JavaScript's `FieldConstraints`: `required`, `minLength`, `maxLength`, `min`,
@@ -149,9 +164,9 @@ defmodule FeaturevisorSchemas.Constraints do
   end
 end
 
-defimpl Jason.Encoder, for: FeaturevisorSchemas.Constraints do
+defimpl Jason.Encoder, for: FeaturevisorSchemas.FieldConstraints do
   def encode(constraints, options),
-    do: Jason.Encode.keyword(FeaturevisorSchemas.Constraints.members(constraints), options)
+    do: Jason.Encode.keyword(FeaturevisorSchemas.FieldConstraints.members(constraints), options)
 end
 
 defmodule FeaturevisorSchemas.Progress do

@@ -7,7 +7,7 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
   # A longer file takes minutes.
   @moduletag timeout: :infinity
 
-  alias FeaturevisorSchemas.{Constraints, Handle}
+  alias FeaturevisorSchemas.{FieldConstraints, Handle}
 
   @committed Path.expand("../../conformance/schemas-agreement.json", __DIR__)
   @external_resource @committed
@@ -32,7 +32,7 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
   defp canonical(value) when is_number(value), do: inspect(value / 1)
   defp canonical(value), do: Jason.encode!(value)
 
-  defp constraints_map(%Constraints{} = value) do
+  defp constraints_map(%FieldConstraints{} = value) do
     %{
       "required" => value.required || nil,
       "minLength" => value.min_length,

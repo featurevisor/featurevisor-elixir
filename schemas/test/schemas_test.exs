@@ -2,7 +2,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
   # What is the Elixir package's own: values, results, messages, checks in code, patterns, lifecycle and processes.
   use ExUnit.Case, async: true
 
-  alias FeaturevisorSchemas.{CheckInfo, Handle, Option, OptionSource, Refinement, ValidationError}
+  alias FeaturevisorSchemas.{CheckInfo, Error, Handle, Option, OptionSource, Refinement}
 
   @schemas %{
     "signUp" => %{
@@ -187,14 +187,16 @@ defmodule FeaturevisorSchemas.SchemasTest do
     assert FeaturevisorSchemas.validate!(schemas, "signUp", @valid) == @valid
 
     error =
-      assert_raise ValidationError, fn ->
+      assert_raise Error, fn ->
         FeaturevisorSchemas.validate!(schemas, "signUp", %{"password" => "x"})
       end
 
     assert error.schema == "signUp"
     assert Exception.message(error) == "signUp: 2 issues. Username is required."
 
-    flattened = FeaturevisorSchemas.flatten(error.issues)
+    # The error carries the issues by field, filled when it is raised.
+    flattened = error.flattened
+    assert flattened == FeaturevisorSchemas.flatten_issues(error.issues)
 
     assert flattened.field_errors["password"] == [
              ~s|Value at "password" must be at least 8 characters long (got 1).|
@@ -231,7 +233,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
              }
            } =
              [taken | issues]
-             |> FeaturevisorSchemas.flatten()
+             |> FeaturevisorSchemas.flatten_issues()
              |> Jason.encode!()
              |> Jason.decode!()
 

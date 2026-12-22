@@ -3,7 +3,7 @@ defmodule FeaturevisorSchemas.Derived do
 
   # What a handle derives from its node: constraints, choices, what a field renders as, field order and annotations.
 
-  alias FeaturevisorSchemas.{Constraints, Engine, Option, Values}
+  alias FeaturevisorSchemas.{Engine, FieldConstraints, Option, Values}
 
   @max_depth 64
 
@@ -90,17 +90,17 @@ defmodule FeaturevisorSchemas.Derived do
 
     case rules && rules["type"] do
       "string" ->
-        %Constraints{
+        %FieldConstraints{
           required: required,
           min_length: Values.number(rules, "minLength"),
           max_length: Values.number(rules, "maxLength")
         }
 
       type when type in ["integer", "number"] ->
-        %Constraints{required: required} |> struct(range_of(rules))
+        %FieldConstraints{required: required} |> struct(range_of(rules))
 
       type ->
-        %Constraints{required: required, multiple: type == "array"}
+        %FieldConstraints{required: required, multiple: type == "array"}
     end
   end
 
