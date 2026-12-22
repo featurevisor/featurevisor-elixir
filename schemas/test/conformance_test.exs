@@ -360,8 +360,10 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       handle = FeaturevisorSchemas.get(schemas_for(), form["schema"])
       data = Enum.map(form["data"], fn [name, text] -> {name, text} end)
 
-      assert canonical(Handle.from_form_data(handle, data)) == canonical(form["value"]),
-             inspect(form["data"])
+      actual = Handle.from_form_data(handle, data)
+
+      assert canonical(actual) == canonical(form["value"]),
+             "#{inspect(form["data"])}\nactual: #{inspect(actual)}\nwanted: #{inspect(form["value"])}"
 
       assert canonical(Handle.from_form_data(handle, form["body"])) == canonical(form["value"]),
              inspect(form["body"])
@@ -534,6 +536,169 @@ defmodule FeaturevisorSchemas.ConformanceTest do
              |> Enum.map(&canonical(json(&1))) ==
                Enum.map(update["issues"], &canonical/1)
     end
+  end
+
+  # The instance and handles for a datafile of the fixture's own, in a context.
+  defp by_value_schemas(context \\ %{}) do
+    FeaturevisorSchemas.create(
+      Featurevisor.create_featurevisor(
+        datafile: @expected["byValue"]["datafile"],
+        context: context,
+        log_level: :fatal
+      )
+    )
+  end
+
+  test "form data is read by the value, and what it reads validates as the fixture says" do
+    schemas = by_value_schemas()
+
+    for test_case <- @expected["byValue"]["forms"] do
+      handle = FeaturevisorSchemas.get(schemas, test_case["schema"])
+
+      handle =
+        if Map.has_key?(test_case, "input"),
+          do: Handle.with_input(handle, test_case["input"]),
+          else: handle
+
+      value = Handle.from_form_data(handle, test_case["body"])
+
+      assert canonical(value) == canonical(test_case["value"]),
+             "#{test_case["body"]}\nactual: #{inspect(value)}\nwanted: #{inspect(test_case["value"])}"
+
+      same_issues!(handle |> Handle.validate(value) |> issues_of(), test_case)
+    end
+  end
+
+  test "handles are described by the value, as JavaScript describes them" do
+    differences =
+      for test_case <- @expected["byValue"]["fields"],
+          schemas = by_value_schemas(test_case["context"]),
+          handle = FeaturevisorSchemas.get(schemas, test_case["schema"]),
+          handle =
+            if(Map.has_key?(test_case, "input"),
+              do: Handle.with_input(handle, test_case["input"]),
+              else: handle
+            ),
+          field =
+            if(test_case["field"] == "",
+              do: handle,
+              else: Handle.field(handle, test_case["field"])
+            ),
+          {member, actual, wanted} <- described_by_value(field, test_case),
+          canonical(actual) != canonical(wanted),
+          do:
+            "#{inspect(test_case["schema"])} #{inspect(test_case["field"])} #{member}\n  actual: #{inspect(actual, limit: :infinity)}\n  wanted: #{inspect(wanted, limit: :infinity)}"
+
+    assert differences == []
+  end
+
+  defp described_by_value(field, test_case) do
+    {constraints, _options} =
+      if Handle.render_as(field) == "object" do
+        {Map.new(Handle.field_constraints(field), fn {path, value} ->
+           {path, constraints_map(value)}
+         end), nil}
+      else
+        {constraints_map(Handle.constraints(field)), nil}
+      end
+
+    dependents =
+      Map.new(Handle.reads(field), fn read ->
+        {read, field |> Handle.dependents(read) |> Enum.sort()}
+      end)
+
+    progress = Handle.progress(field)
+
+    base = [
+      {"path", Handle.path(field), test_case["path"]},
+      {"renderAs", Handle.render_as(field), test_case["renderAs"]},
+      {"constraints", constraints, test_case["constraints"]},
+      {"annotations", Handle.annotations(field), test_case["annotations"]},
+      {"reads", Enum.sort(Handle.reads(field)), Enum.sort(test_case["reads"])},
+      {"dependents", dependents,
+       Map.new(test_case["dependents"], fn {read, list} -> {read, Enum.sort(list)} end)},
+      {"progress.required", progress.required, test_case["progress"]["required"]},
+      {"progress.missing", progress.missing, test_case["progress"]["missing"]}
+    ]
+
+    if Map.has_key?(test_case, "value") do
+      issues =
+        field
+        |> Handle.validate(test_case["value"])
+        |> issues_of()
+        |> Enum.map(&canonical(json(&1)))
+        |> Enum.sort()
+
+      base ++ [{"issues", issues, test_case["issues"] |> Enum.map(&canonical/1) |> Enum.sort()}]
+    else
+      base
+    end
+  end
+
+  test "a form starts by the value, and a saved optional object that holds nothing starts as none" do
+    schemas = by_value_schemas()
+
+    for test_case <- @expected["byValue"]["starts"] do
+      handle = FeaturevisorSchemas.get(schemas, test_case["schema"])
+      actual = Handle.starting_values(handle, test_case["saved"])
+
+      assert canonical(actual) == canonical(test_case["startingValues"]),
+             "#{inspect(test_case["saved"])}\nactual: #{inspect(actual)}"
+    end
+  end
+
+  test "a datafile that keeps its revision changes what the rules read, and a version follows" do
+    kept = @expected["keptRevision"]
+    [first | _] = kept["steps"]
+
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: first["datafile"],
+        context: kept["context"],
+        log_level: :fatal
+      )
+
+    handle = f |> FeaturevisorSchemas.create() |> FeaturevisorSchemas.get(kept["schema"])
+
+    # The version before the first step is the first datafile's own.
+    {_, differences} =
+      Enum.reduce(kept["steps"], {Handle.version(handle), []}, fn step, {before, found} ->
+        Featurevisor.set_datafile(f, step["datafile"])
+        now = Handle.version(handle)
+
+        constraints =
+          Map.new(Handle.field_constraints(handle), fn {path, value} ->
+            {path, constraints_map(value)}
+          end)
+
+        found =
+          cond do
+            now != before != step["versionChanged"] ->
+              [{"version", before, now, step["versionChanged"]} | found]
+
+            canonical(constraints) != canonical(step["constraints"]) ->
+              [{"constraints", constraints, step["constraints"]} | found]
+
+            true ->
+              found
+          end
+
+        issues =
+          handle
+          |> Handle.validate(kept["value"])
+          |> issues_of()
+          |> Enum.map(&canonical(json(&1)))
+          |> Enum.sort()
+
+        found =
+          if issues == step["issues"] |> Enum.map(&canonical/1) |> Enum.sort(),
+            do: found,
+            else: [{"issues", issues, step["issues"]} | found]
+
+        {now, found}
+      end)
+
+    assert differences == []
   end
 
   test "the constants name exactly the codes and kinds JavaScript has" do
