@@ -39,7 +39,7 @@ defmodule Featurevisor.SupportedTest do
         group && map_size(record) == 1 -> find(record[group], readers)
         group -> unknown_key(record, [group])
         reader -> leaf(record, [reader | ~w(operator value valueFrom regexFlags)], readers)
-        true -> "comparison " <> Enum.map_join(Map.keys(record), ",", &text/1)
+        true -> "comparison " <> Enum.map_join(Enum.sort(Map.keys(record)), ",", &text/1)
       end
     end
 
@@ -51,7 +51,7 @@ defmodule Featurevisor.SupportedTest do
     end
 
     defp unknown_key(record, known) do
-      case Enum.find(Map.keys(record), &(&1 not in known)) do
+      case Enum.find(Enum.sort(Map.keys(record)), &(&1 not in known)) do
         nil -> nil
         key -> "key " <> text(key)
       end
@@ -87,7 +87,9 @@ defmodule Featurevisor.SupportedTest do
             false
         end
 
-      if fits, do: nil, else: "valueFrom " <> Enum.map_join(Map.keys(read), ",", &text/1)
+      if fits,
+        do: nil,
+        else: "valueFrom " <> Enum.map_join(Enum.sort(Map.keys(read)), ",", &text/1)
     end
 
     defp source(_read, _readers), do: "valueFrom "

@@ -102,7 +102,7 @@ defmodule Featurevisor.Supported do
   defp record_found(record, nil, readers) do
     case reader_key(record, readers) do
       nil ->
-        "comparison " <> Enum.map_join(Map.keys(record), ",", &key_text/1)
+        "comparison " <> (record |> Map.keys() |> Enum.sort() |> Enum.map_join(",", &key_text/1))
 
       # A reader named as one of a leaf's own keys, such as value, counts once.
       own ->
@@ -143,7 +143,8 @@ defmodule Featurevisor.Supported do
   defp other(map, own, key), do: if(key != own and is_map_key(map, key), do: 1, else: 0)
 
   defp key_found(record, kind) do
-    case Enum.find(Map.keys(record), &(not known_key?(kind, &1))) do
+    # In order of code points, which is the order of the bytes of UTF-8 text, so every SDK names the same key.
+    case record |> Map.keys() |> Enum.sort() |> Enum.find(&(not known_key?(kind, &1))) do
       nil -> nil
       key -> "key #{key_text(key)}"
     end
@@ -213,7 +214,9 @@ defmodule Featurevisor.Supported do
           end
       end
 
-    if fits, do: nil, else: "valueFrom " <> Enum.map_join(Map.keys(read), ",", &key_text/1)
+    if fits,
+      do: nil,
+      else: "valueFrom " <> Enum.map_join(Enum.sort(Map.keys(read)), ",", &key_text/1)
   end
 
   defp source_found(_read, _readers), do: "valueFrom "
