@@ -896,7 +896,7 @@ Handle.payload(view)
 # %{"accountType" => "personal", "displayName" => "Ada", "email" => "user-1@example.com"}
 ```
 
-`payload` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft. Outside a view it is `nil`.
+`payload` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft. It is `nil` outside a view, for a field the input leaves out, and for an input of `nil` itself, as Elixir has one `nil` for JavaScript's `undefined` and `null`. Where those differ for you, read the input you gave.
 
 To send or store a value, use what `validate` answers with, which leaves out the same and passed every rule. Nothing checks an excluded field, and a request can hold anything in one, so never store the body itself.
 

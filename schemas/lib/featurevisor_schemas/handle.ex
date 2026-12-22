@@ -256,7 +256,8 @@ defmodule FeaturevisorSchemas.Handle do
   excluded or blank, and with text trimmed where the rules say, such as for a draft. Nothing
   else changes, and the input itself never does. What `validate/3` answers with is this,
   judged too. A field's is its part of that, or nil for one that is not there, and so is
-  every handle outside a view.
+  every handle outside a view. An input of nil answers nil too, so where absent and null
+  differ, read the input itself.
   """
   @spec payload(t()) :: term()
   def payload(handle) do
