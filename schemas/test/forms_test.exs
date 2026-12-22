@@ -271,6 +271,21 @@ defmodule FeaturevisorSchemas.FormsTest do
     assert FeaturevisorSchemas.order_issues([], view) == []
   end
 
+  test "issues a server made itself are placed as validation's are" do
+    account = handle("account")
+    view = Handle.with_input(account, %{})
+    taken = %{path: ["name"], message: "That name is taken", code: "taken"}
+    closed = %{path: [], message: "Sign ups are closed", code: "closed"}
+    row = %{path: ["tags", 1], message: "Not a tag", code: "tag"}
+
+    assert FeaturevisorSchemas.order_issues([row, taken, closed], view) == [closed, taken, row]
+
+    assert FeaturevisorSchemas.flatten([taken, closed, row]) == %{
+             form_errors: ["Sign ups are closed"],
+             field_errors: %{"name" => ["That name is taken"], "tags.1" => ["Not a tag"]}
+           }
+  end
+
   test "a version changes with the schema and with what its rules read" do
     {f, schemas} = schemas()
     account = FeaturevisorSchemas.get(schemas, "account")

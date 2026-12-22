@@ -142,19 +142,23 @@ defmodule FeaturevisorSchemas do
 
   @doc """
   Issues' messages grouped by field, in the shape of Zod's flattenError:
-  `%{form_errors: [...], field_errors: %{"items.0.name" => [...]}}`.
+  `%{form_errors: [...], field_errors: %{"items.0.name" => [...]}}`. It takes any map with a
+  `path` and a `message`, so a finding your server makes, under a code of its own, goes
+  beside its field like the rest.
   """
-  @spec flatten([Issue.t()]) :: %{
+  @spec flatten([
+          %{required(:path) => [String.t() | integer()], required(:message) => String.t()}
+        ]) :: %{
           form_errors: [String.t()],
           field_errors: %{String.t() => [String.t()]}
         }
   def flatten(issues) do
     Enum.reduce(issues, %{form_errors: [], field_errors: %{}}, fn
-      %Issue{path: []} = issue, flattened ->
+      %{path: []} = issue, flattened ->
         %{flattened | form_errors: flattened.form_errors ++ [issue.message]}
 
       issue, flattened ->
-        field = Issue.field(issue)
+        field = Enum.map_join(issue.path, ".", &to_string/1)
 
         %{
           flattened
@@ -171,8 +175,12 @@ defmodule FeaturevisorSchemas do
   it does. Give it the handle `FeaturevisorSchemas.Handle.with_input/3` makes for the value,
   when mutations or a choice bring some of the fields. Issues at one place keep the order they
   came in. Validation itself promises no order, since each platform walks a value in its own.
+  It takes any map with a `path`, as `flatten/1` does.
   """
-  @spec order_issues([Issue.t()], Handle.t()) :: [Issue.t()]
+  @spec order_issues(
+          [%{required(:path) => [String.t() | integer()], optional(atom()) => term()}],
+          Handle.t()
+        ) :: [map()]
   def order_issues(issues, %Handle{} = handle) do
     issues
     |> Enum.with_index()

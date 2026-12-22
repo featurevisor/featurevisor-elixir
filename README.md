@@ -751,7 +751,7 @@ view = Handle.with_input(sign_up, value)
 # the issue about "email", whichever order validation found them in
 ```
 
-Issues about the whole value come first, then each object's fields in their order, depth first, rows by index, and keys the schema does not describe last. Issues at one place keep the order they came in.
+Issues about the whole value come first, then each object's fields in their order, depth first, rows by index, and keys the schema does not describe last. Issues at one place keep the order they came in. Both `flatten` and `order_issues` take any map with a `path`, and `flatten` a `message` too, so a finding your server makes under a code of its own goes beside its field like the rest.
 
 ### Get a handle
 
