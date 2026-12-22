@@ -100,26 +100,46 @@ defmodule FeaturevisorSchemas.Engine do
       following: []
     }
 
+  # Where validation is in a value, given its path and the lookup of its messages in order. Inside
+  # the engine both are kept the other way round, newest step first, with the depth beside the
+  # path, so going into a field or an item costs one cell and a value that passes builds no path.
   def position(path, lookup, around \\ :undefined),
-    do: %{path: path, lookup: lookup, around: around}
-
-  defp child_position(at, part, mpath_part, around),
     do: %{
-      path: at.path ++ [part],
-      lookup: Messages.lookup(at.lookup.mpath ++ [mpath_part], at.lookup.scopes),
+      path: Enum.reverse(path),
+      depth: length(path),
+      lookup: %{lookup | mpath: Enum.reverse(lookup.mpath)},
       around: around
     }
 
-  def report(run, %{path: path, lookup: found}, code, params, own \\ nil) do
+  defp child_position(at, part, mpath_part, around),
+    do: %{
+      path: [part | at.path],
+      depth: at.depth + 1,
+      lookup: %{at.lookup | mpath: [mpath_part | at.lookup.mpath], title: nil, own: nil},
+      around: around
+    }
+
+  # The position in the order a path is written, for an issue.
+  defp written(at), do: Enum.reverse(at.path)
+
+  defp written_lookup(at), do: %{at.lookup | mpath: Enum.reverse(at.lookup.mpath)}
+
+  # Where a key the object has no field for sits, worded by the object's messages, without a
+  # title of its own.
+  defp untitled(at), do: %{written_lookup(at) | title: nil, own: nil}
+
+  def report(run, %{path: reversed, lookup: found}, code, params, own \\ nil) do
     run = %{
       run
       | failed: true,
-        shapes: if(code in @shape_codes, do: [path | run.shapes], else: run.shapes)
+        shapes: if(code in @shape_codes, do: [reversed | run.shapes], else: run.shapes)
     }
 
     if run.trial do
       run
     else
+      path = Enum.reverse(reversed)
+      found = %{found | mpath: Enum.reverse(found.mpath)}
       # The field's title, so a message can say {title} is required.
       params = if found.title, do: Map.put(params, "title", found.title), else: params
       message = Messages.choose(code, params, path, found, run.sources, own)
@@ -650,8 +670,9 @@ defmodule FeaturevisorSchemas.Engine do
         if Map.has_key?(value, key) or Values.child(field, "excluded") == true do
           run
         else
-          found = %{at.lookup | mpath: at.lookup.mpath ++ [key]}
-          report_missing(run, at.path ++ [key], key, found, field, dependent_on)
+          found = written_lookup(at)
+          found = %{found | mpath: found.mpath ++ [key]}
+          report_missing(run, written(at) ++ [key], key, found, field, dependent_on)
         end
       end)
 
@@ -669,14 +690,19 @@ defmodule FeaturevisorSchemas.Engine do
         # Anything but true or a schema, false included, takes no key beyond properties.
         properties || additional != :absent ->
           # An extra key has no field of its own, so the object that rejects it words its issue, without a title.
-          found = Messages.lookup(at.lookup.mpath, at.lookup.scopes)
-          report(run, position(at.path ++ [key], found), "additionalProperties", %{"key" => key})
+          report(
+            run,
+            position(written(at) ++ [key], untitled(at)),
+            "additionalProperties",
+            %{
+              "key" => key
+            }
+          )
 
         not Values.primitive?(child) ->
           # Without properties or additionalProperties, an object is flat.
-          found = Messages.lookup(at.lookup.mpath, at.lookup.scopes)
           params = %{"type" => "primitive", "received" => Values.kind_of(child)}
-          report(run, position(at.path ++ [key], found), "type", params)
+          report(run, position(written(at) ++ [key], untitled(at)), "type", params)
 
         true ->
           run
@@ -764,7 +790,7 @@ defmodule FeaturevisorSchemas.Engine do
   # at the same depth is the same value, and fails at once, rather than after as many steps as
   # its branches multiply to.
   defp validate_reference(node, reference, value, run, at) do
-    level = {reference, length(at.path)}
+    level = {reference, at.depth}
 
     if run.depth >= @max_reference_depth or level in run.following do
       Store.reference_too_deep(run.store, run.schema)
@@ -1120,8 +1146,7 @@ defmodule FeaturevisorSchemas.Engine do
     {rule, whole} =
       if issue.code == "refine",
         do: {nil, false},
-        else:
-          rule_of(rules, Enum.drop(issue.path, length(at.path)), issue.code, issue.params, store)
+        else: rule_of(rules, Enum.drop(issue.path, at.depth), issue.code, issue.params, store)
 
     claimed =
       matched
@@ -1166,12 +1191,17 @@ defmodule FeaturevisorSchemas.Engine do
     run = validate_rules(node, value, run, at, reads)
 
     if is_map(value) do
-      depth = length(at.path)
+      depth = at.depth
 
       found =
         run.shapes
         |> Enum.take(length(run.shapes) - before)
-        |> Enum.map(&(&1 |> Enum.drop(depth) |> Enum.map(fn part -> to_string(part) end)))
+        |> Enum.map(
+          &(&1
+            |> Enum.reverse()
+            |> Enum.drop(depth)
+            |> Enum.map(fn part -> to_string(part) end))
+        )
 
       reader = input_reader(value)
 
@@ -1222,7 +1252,7 @@ defmodule FeaturevisorSchemas.Engine do
 
     title = if parts == [], do: at.lookup.title, else: title_of(field, run.store)
     own = if is_binary(entry["message"]), do: entry["message"]
-    found = Messages.lookup(at.lookup.mpath ++ parts, scopes, title, own)
+    found = Messages.lookup(Enum.reverse(at.lookup.mpath) ++ parts, scopes, title, own)
 
     # The entry's own params, read only now that it reports, never over refine or title.
     params =
@@ -1233,7 +1263,7 @@ defmodule FeaturevisorSchemas.Engine do
 
     report(
       run,
-      position(at.path ++ parts, found),
+      position(written(at) ++ parts, found),
       "refine",
       Map.put(params, "refine", entry["key"])
     )

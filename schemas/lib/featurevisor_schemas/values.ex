@@ -256,6 +256,8 @@ defmodule FeaturevisorSchemas.Values do
   # How deep a value is read as text to find a repeat. Deeper than any schema reads, two
   # values are the same, so a hostile one cannot run memory out.
   @max_text_depth 1024
+  # The whole numbers a double counts exactly, which are the same number written either way.
+  @exact 9_007_199_254_740_992
 
   # A value as text that two values share when they are the same: numbers by value, objects in
   # any key order.
@@ -277,6 +279,10 @@ defmodule FeaturevisorSchemas.Values do
   end
 
   def text_of(value, _depth) when is_binary(value), do: quote_text(value)
+  # A whole number a double counts exactly is its digits, which is most of what lists hold.
+  def text_of(value, _depth) when is_integer(value) and value >= -@exact and value <= @exact,
+    do: Integer.to_string(value)
+
   def text_of(value, _depth) when is_number(value), do: number_text(binary64(value))
   def text_of(value, _depth), do: stringify(value)
 end
