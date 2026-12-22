@@ -31,6 +31,13 @@ API changes of the schemas package, new in this release:
 - `Handle.searchable?/1` is `Handle.can_search?/1`, with no alias, and `Constraints.step` is typed as a number like `min` and `max`.
 - A schema key the datafile does not have leaves nothing behind per key beyond the bounded record of diagnostics already told.
 
+Fixes in the schemas package, new in this release:
+
+- What a package keeps of the datafile, its schemas, what a schema says of itself without a hash, the diagnostics already told and what a handle describes, is keyed by a count of datafiles set, where it was keyed by revision or by the SDK's generation. Another datafile set with the same revision is read as it is, and a new context or sticky values no longer make a datafile's schemas again, which cost a large datafile tens of milliseconds on the read after each.
+- An instance that crashes or is dropped without `close` takes its schemas owner, table and kept schemas with it, where the owner stayed.
+- `Handle.from_form_data/2` reads invalid UTF-8 as the web does, with U+FFFD, so what it returns always encodes, and a body such as `a=1&&b` has no empty pair.
+- A view places a field far past the end of a list (more than 1,024 beyond it) on its own, where its index made a list as long.
+
 Faster, with the same answers:
 
 - Validation reads a value that is already plain, as JSON decodes to, without rebuilding it, counts text in code points only when its bytes do not settle `minLength` and `maxLength`, finds that an object's required keys are all there without working them out, and walks objects and lists without building lists of pairs.

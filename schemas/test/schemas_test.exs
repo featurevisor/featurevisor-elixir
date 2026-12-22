@@ -312,6 +312,64 @@ defmodule FeaturevisorSchemas.SchemasTest do
     assert length(kept) == 32
   end
 
+  test "a new context rebuilds nothing kept of the datafile, and a datafile does" do
+    f = instance()
+    schemas = FeaturevisorSchemas.create(f)
+    table = FeaturevisorSchemas.store(schemas).table
+
+    kept = fn ->
+      :persistent_term.get()
+      |> Enum.filter(&match?({{FeaturevisorSchemas.Store, ^table, _generation}, _}, &1))
+      |> Enum.map(fn {{_, _, generation}, _} -> generation end)
+    end
+
+    for _ <- 1..70, do: FeaturevisorSchemas.validate(schemas, "signUp", @valid)
+    [generation] = kept.()
+
+    for n <- 1..5 do
+      Featurevisor.set_context(f, %{"round" => n})
+      for _ <- 1..70, do: FeaturevisorSchemas.validate(schemas, "signUp", @valid)
+    end
+
+    assert kept.() == [generation]
+
+    Featurevisor.set_datafile(f, datafile("2", @schemas))
+    for _ <- 1..70, do: FeaturevisorSchemas.validate(schemas, "signUp", @valid)
+    assert generation not in kept.() or length(kept.()) == 2
+  end
+
+  test "an instance that dies takes its owner, table and kept schemas with it" do
+    f = instance()
+    schemas = FeaturevisorSchemas.create(f)
+    %{owner: owner, table: table} = FeaturevisorSchemas.store(schemas)
+    for _ <- 1..70, do: FeaturevisorSchemas.validate(schemas, "signUp", @valid)
+
+    terms = fn ->
+      Enum.count(:persistent_term.get(), &match?({{FeaturevisorSchemas.Store, ^table, _}, _}, &1))
+    end
+
+    assert terms.() == 1
+    reference = Process.monitor(owner)
+    Process.exit(Map.fetch!(f, :pid), :kill)
+    assert_receive {:DOWN, ^reference, :process, ^owner, _reason}, 2_000
+    assert :ets.info(table) == :undefined
+    assert terms.() == 0
+  end
+
+  test "facts of a schema without a hash follow a datafile set with the same revision" do
+    f = instance(%{"loose" => %{"type" => "string", "minLength" => 2}})
+    schemas = FeaturevisorSchemas.create(f)
+
+    assert {:ok, "  ab "} = FeaturevisorSchemas.validate(schemas, "loose", "  ab ")
+
+    Featurevisor.set_datafile(
+      f,
+      datafile("1", %{"loose" => %{"type" => "string", "trim" => true, "minLength" => 2}})
+    )
+
+    assert {:ok, "ab"} = FeaturevisorSchemas.validate(schemas, "loose", "  ab ")
+  end
+
   test "words issues from the form, the application and the translator" do
     f = instance()
 
@@ -865,7 +923,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
   end
 
   test "caches each pattern once, failures too, and stays within its limit" do
-    {:ok, owner} = FeaturevisorSchemas.Owner.start()
+    {:ok, owner} = FeaturevisorSchemas.Owner.start(self())
     table = FeaturevisorSchemas.Owner.table(owner)
     alias FeaturevisorSchemas.Patterns
 

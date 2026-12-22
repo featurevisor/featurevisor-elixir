@@ -40,7 +40,7 @@ defmodule FeaturevisorSchemas do
   @spec create(Featurevisor.t(), keyword() | map()) :: t()
   def create(featurevisor, options \\ []) do
     options = Map.new(options)
-    {:ok, owner} = Owner.start()
+    {:ok, owner} = Owner.start(featurevisor.pid)
     ref = make_ref()
 
     # Only one module on an instance can hold the package's name, so later instances register unnamed.

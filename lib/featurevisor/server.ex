@@ -178,6 +178,11 @@ defmodule Featurevisor.Server do
     snapshot = Map.delete(snapshot, :normalization_update)
     publish(state.table, snapshot)
 
+    # A count that moves only when the datafile does, which the generation, moving on every
+    # update of context, sticky values and modules, cannot tell, for what a package keeps of it.
+    if datafile_changed,
+      do: :ets.update_counter(state.table, :datafile_generation, 1, {:datafile_generation, 0})
+
     # An observer that failed is reported again for the next datafile.
     if datafile_changed, do: forget_observer_failures(state.table, snapshot.regex_cache)
 

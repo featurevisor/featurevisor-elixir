@@ -124,6 +124,44 @@ defmodule FeaturevisorSchemas.Values do
     if plain === item and tail === rest, do: list, else: [plain | tail]
   end
 
+  # Text with each invalid part of its UTF-8 replaced by U+FFFD, a maximal run of bytes that
+  # begins a sequence counting once, as the web reads text. Valid text is returned as it is.
+  def valid_text(text) do
+    if String.valid?(text), do: text, else: scrub(text, [])
+  end
+
+  defp scrub(<<>>, done), do: done |> Enum.reverse() |> IO.iodata_to_binary()
+  defp scrub(<<char::utf8, rest::binary>>, done), do: scrub(rest, [<<char::utf8>> | done])
+
+  defp scrub(<<lead, rest::binary>>, done) do
+    {_taken, rest} = invalid_run(lead, rest)
+    scrub(rest, ["\uFFFD" | done])
+  end
+
+  # What follows a lead byte that no valid sequence completes: the continuation bytes that
+  # could still have been part of one.
+  defp invalid_run(lead, rest) do
+    {bounds, count} =
+      cond do
+        lead in 0xC2..0xDF -> {{0x80, 0xBF}, 1}
+        lead == 0xE0 -> {{0xA0, 0xBF}, 2}
+        lead == 0xED -> {{0x80, 0x9F}, 2}
+        lead in 0xE1..0xEF -> {{0x80, 0xBF}, 2}
+        lead == 0xF0 -> {{0x90, 0xBF}, 3}
+        lead in 0xF1..0xF3 -> {{0x80, 0xBF}, 3}
+        lead == 0xF4 -> {{0x80, 0x8F}, 3}
+        true -> {nil, 0}
+      end
+
+    take_continuations(rest, bounds, count, 0)
+  end
+
+  defp take_continuations(<<byte, rest::binary>>, {low, high}, count, taken)
+       when count > 0 and byte >= low and byte <= high,
+       do: take_continuations(rest, {0x80, 0xBF}, count - 1, taken + 1)
+
+  defp take_continuations(rest, _bounds, _count, taken), do: {taken, rest}
+
   # The length of a string in code points, as the rules count it. String.length counts graphemes.
   # An invalid byte counts as one character.
   def length_of(text), do: count_characters(text, 0)

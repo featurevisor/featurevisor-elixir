@@ -6,7 +6,9 @@ defmodule FeaturevisorSchemas.Owner do
   # they outlive the process that created the instance. The module's close
   # stops it, when the Schemas instance or the Featurevisor instance closes.
 
-  def start, do: GenServer.start(__MODULE__, nil)
+  # Stops with the instance it serves, however that ends, so a crashed instance leaves no
+  # owner, table or kept schemas behind.
+  def start(instance), do: GenServer.start(__MODULE__, instance)
 
   def table(pid), do: GenServer.call(pid, :table)
 
@@ -23,7 +25,8 @@ defmodule FeaturevisorSchemas.Owner do
   @erase_over 512
 
   @impl true
-  def init(nil) do
+  def init(instance) do
+    Process.monitor(instance)
     table = :ets.new(__MODULE__, [:set, :public, read_concurrency: true, write_concurrency: true])
     {:ok, %{table: table, stale: [], count: 0, timer: nil}}
   end
@@ -49,6 +52,8 @@ defmodule FeaturevisorSchemas.Owner do
 
   @impl true
   def handle_info(:erase, state), do: {:noreply, erase(state)}
+  def handle_info({:DOWN, _ref, :process, _pid, _reason}, state), do: {:stop, :normal, state}
+  def handle_info(_message, state), do: {:noreply, state}
 
   defp erase(state) do
     if state.timer, do: Process.cancel_timer(state.timer)
@@ -80,8 +85,8 @@ defmodule FeaturevisorSchemas.Store do
 
   # A schema as the datafile holds it. Reading one out of the SDK's tables copies it, which costs
   # more than validating a small value, so the schemas of the datafile are kept in one persistent
-  # term, which is read without a copy, made on the first read after the SDK's generation moves,
-  # which any update of the datafile does. The term of the generation before is erased by the
+  # term, which is read without a copy, made on the first read after the SDK's count of datafiles set moves, which
+  # a new context or new sticky values never do. The term of the generation before is erased by the
   # owner process, off the validating process's path, and with the instance. Only the datafile's
   # own schemas are in it, so a key it lacks costs nothing. A generation that is read only a few
   # times, such as one a datafile that changes all the time leaves behind, is not worth a term,
@@ -166,9 +171,15 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
+  # A count that moves when a datafile is set and for nothing else, so a new context, sticky
+  # values or a module never make what is kept of the datafile again. :closed for an instance
+  # that is gone.
   @doc false
   def generation(store) do
-    :ets.lookup_element(store.instance.table, :generation, 2)
+    case :ets.lookup(store.instance.table, :datafile_generation) do
+      [{_, count}] -> count
+      [] -> 0
+    end
   rescue
     ArgumentError -> :closed
   end
@@ -278,18 +289,19 @@ defmodule FeaturevisorSchemas.Store do
   # What a keyword or an entry's param reads outside the schema, as valueFrom reads: {:ok, value} or :error.
   defp reader(scope), do: &Featurevisor.PackageEvaluationScope.read(scope, &1)
 
-  # Whether a diagnostic is new for the datafile of the current revision, which
-  # forgets what was reported for an earlier one.
+  # Whether a diagnostic is new for the datafile last set, which forgets what was reported for
+  # an earlier one. The count of datafiles set tells them apart, where a revision does not when
+  # another datafile is set with the same one.
   defp once?(store, id) do
-    revision = store.api.get_revision.()
+    datafile = generation(store)
 
-    case :ets.lookup(store.table, :revision) do
-      [{:revision, ^revision}] ->
+    case :ets.lookup(store.table, :datafile) do
+      [{:datafile, ^datafile}] ->
         :ok
 
       _ ->
         forget_reported(store.table)
-        :ets.insert(store.table, {:revision, revision})
+        :ets.insert(store.table, {:datafile, datafile})
     end
 
     if :ets.insert_new(store.table, {{:reported, id}}) do
@@ -448,7 +460,7 @@ defmodule FeaturevisorSchemas.Store do
   # revision, so a validation reads one entry of the table.
   def facts(store, key, root) do
     token =
-      if is_binary(root["hash"]), do: root["hash"], else: {:revision, store.api.get_revision.()}
+      if is_binary(root["hash"]), do: root["hash"], else: {:datafile, generation(store)}
 
     case :ets.lookup(store.table, {:facts, key}) do
       [{_, ^token, found}] ->

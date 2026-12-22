@@ -342,6 +342,34 @@ defmodule FeaturevisorSchemas.FormsTest do
     assert Handle.render_as(Handle.field(dates, "day")) == "date"
   end
 
+  test "form data reads invalid UTF-8 as the web does, and an empty piece is no pair" do
+    plain = handle("plain")
+
+    # One U+FFFD for a lead byte whose sequence is cut short, as URLSearchParams reads it.
+    assert %{"name" => "\uFFFD("} = Handle.from_form_data(plain, "name=%C3%28")
+    assert %{"name" => "a\uFFFDb"} = Handle.from_form_data(plain, "name=a%E2%82b")
+    assert %{"name" => "\uFFFD\uFFFD"} = Handle.from_form_data(plain, "name=%FF%C0")
+    assert %{"name" => "\uFFFD"} = Handle.from_form_data(plain, [{"name", <<0xE2, 0x82>>}])
+
+    assert {:ok, _} = Jason.encode(Handle.from_form_data(plain, "name=%C3%28"))
+    assert %{"name" => "ok"} = Handle.from_form_data(plain, "&&name=ok&&")
+  end
+
+  test "a field far past the end of a list in a view takes no time or memory for its index" do
+    # The largest index a path reads is nine digits, which placed would be a list of a billion.
+    account = handle("account")
+    view = Handle.with_input(account, %{"tags" => ["a"]})
+    field = Handle.field(view, "tags.900000000")
+
+    {microseconds, result} = :timer.tc(fn -> Handle.validate(field, "x") end)
+    assert result == {:ok, "x"}
+    assert {:error, [%{code: "type"}]} = Handle.validate(field, 5)
+    assert microseconds < 1_000_000
+
+    # Close to the end, it is placed as before.
+    assert {:ok, "x"} = Handle.validate(Handle.field(view, "tags.3"), "x")
+  end
+
   test "repeats in a long list are found in one pass" do
     unique = handle("unique")
     # Work is counted in reductions, which a loaded machine does not change, where time it
@@ -456,7 +484,7 @@ defmodule FeaturevisorSchemas.FormsTest do
     hashless = FeaturevisorSchemas.get(schemas, "hashless")
 
     Handle.validate(hashless, %{"name" => "a"})
-    assert [{_, {:revision, _}, %{clean: true}}] = :ets.lookup(store.table, {:facts, "hashless"})
+    assert [{_, {:datafile, _}, %{clean: true}}] = :ets.lookup(store.table, {:facts, "hashless"})
     Featurevisor.close(f)
   end
 

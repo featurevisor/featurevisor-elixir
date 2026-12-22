@@ -244,18 +244,40 @@ defmodule FeaturevisorSchemas.Views do
     Map.put(copy, key, place(Map.get(copy, key, :undefined), rest, value))
   end
 
+  # Past the end of a list by more than this, nothing is placed, so an index from a request
+  # cannot make a validation take time or memory in proportion to it. The field is judged on
+  # its own value, as one outside a view is.
+  @max_gap 1_024
+
   def place(values, [{:index, index} | rest], value) do
     list = if is_list(values), do: values, else: []
+    size = length(list)
 
-    list =
-      if length(list) <= index,
-        do: list ++ List.duplicate(:undefined, index + 1 - length(list)),
-        else: list
+    if index > size + @max_gap do
+      values
+    else
+      list =
+        if size <= index, do: list ++ List.duplicate(:undefined, index + 1 - size), else: list
 
-    List.replace_at(list, index, place(Enum.at(list, index), rest, value))
+      List.replace_at(list, index, place(Enum.at(list, index), rest, value))
+    end
   end
 
   def place(values, _steps, _value), do: values
+
+  # Whether `place/3` puts a value at the steps, which it does not past a list's end by more
+  # than the gap.
+  def placeable?(_values, []), do: true
+
+  def placeable?(values, [{:key, key} | rest]),
+    do: placeable?(if(is_map(values), do: Map.get(values, key), else: nil), rest)
+
+  def placeable?(values, [{:index, index} | rest]) do
+    list = if is_list(values), do: values, else: []
+    index <= length(list) + @max_gap and placeable?(Enum.at(list, index), rest)
+  end
+
+  def placeable?(_values, _steps), do: true
 
   # Conditions as a tree, since datafiles can carry them as JSON text, as features' are.
   # As the SDK reads it, white space may come first.

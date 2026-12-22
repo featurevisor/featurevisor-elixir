@@ -486,8 +486,11 @@ defmodule FeaturevisorSchemas.Handle do
   Names with brackets that a framework already parsed into nested maps are no input for it.
   """
   @spec from_form_data(t(), [{String.t(), String.t()}] | String.t()) :: term()
-  def from_form_data(handle, body) when is_binary(body),
-    do: from_form_data(handle, body |> URI.query_decoder() |> Enum.to_list())
+  def from_form_data(handle, body) when is_binary(body) do
+    # An empty piece, as in `a=1&&b`, is no pair, as `URLSearchParams` reads it.
+    pieces = body |> String.split("&") |> Enum.reject(&(&1 == ""))
+    from_form_data(handle, pieces |> Enum.join("&") |> URI.query_decoder() |> Enum.to_list())
+  end
 
   def from_form_data(handle, data) do
     unless is_list(data) and
@@ -498,6 +501,11 @@ defmodule FeaturevisorSchemas.Handle do
               "A map, such as conn.params, has lost the order of its names and its brackets. " <>
               "Got: #{inspect(data, limit: 3)}"
     end
+
+    # Text that is not UTF-8 reads as `URLSearchParams` reads it, with U+FFFD for each invalid
+    # part, so what comes back always encodes.
+    data =
+      Enum.map(data, fn {name, text} -> {Values.valid_text(name), Values.valid_text(text)} end)
 
     # The data says which variant it is, whatever a view's values do.
     store = store(handle)
@@ -826,7 +834,8 @@ defmodule FeaturevisorSchemas.Handle do
         field ->
           # A path that names one place in a view has been read there. Any other is read alone.
           placed =
-            view != nil and Enum.all?(inside, &match?({kind, _} when kind in [:key, :index], &1))
+            view != nil and Views.placeable?(view.values, inside) and
+              Enum.all?(inside, &match?({kind, _} when kind in [:key, :index], &1))
 
           {read, reading} =
             cond do
