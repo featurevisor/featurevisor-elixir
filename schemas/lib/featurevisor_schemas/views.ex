@@ -5,6 +5,8 @@ defmodule FeaturevisorSchemas.Views do
 
   alias FeaturevisorSchemas.{Derived, Engine, Keywords, Paths, Reading, Values, Variants}
 
+  @max_reference_depth Values.max_reference_depth()
+
   # The schemas a node of a view came through, whose references resolve_tree put it in place of.
   @inlined "\u0000inlined"
 
@@ -274,6 +276,10 @@ defmodule FeaturevisorSchemas.Views do
   # A copy of values with a value at a path, so the fields around it read as they will. [] and
   # * name no one place.
   def place(_values, [], value), do: value
+
+  # A field with no value is no key of its object, so nothing reads it as present.
+  def place(values, [{:key, key}], :undefined),
+    do: Map.delete(if(is_map(values), do: values, else: %{}), key)
 
   # A value put where the same one is held leaves the values themselves, so what was read of
   # them can be told to still hold.
@@ -955,14 +961,12 @@ defmodule FeaturevisorSchemas.Views do
           else: own_fields(Engine.reference_of(current, store), [key | seen], store, found)
 
       _ ->
-        found =
-          if is_map(current["properties"]),
-            do:
-              current["properties"]
-              |> Map.keys()
-              |> Enum.sort()
-              |> Enum.reduce(found, &note(&2, &1)),
-            else: found
+        # A key `required` lists alone decides whether the object is there, as a property does.
+        names =
+          Map.keys(Values.map(current, "properties") || %{}) ++
+            if(is_list(current["required"]), do: current["required"], else: [])
+
+        found = names |> Enum.sort() |> Enum.reduce(found, &note(&2, &1))
 
         if is_list(current["oneOf"]),
           do: Enum.reduce(current["oneOf"], found, &own_fields(&1, seen, store, &2)),
@@ -1202,65 +1206,50 @@ defmodule FeaturevisorSchemas.Views do
     end
   end
 
-  # A path as reads_of writes it, with [] for every index, and the indexes it held in order.
+  # A path as reads_of writes it, with [] for every index.
   def canonical_read(steps) do
-    {path, indexes} =
-      Enum.reduce(steps, {"", []}, fn
-        {:key, key}, {path, indexes} -> {Paths.join_key(path, key), indexes}
-        :values, {path, indexes} -> {join_read(path, "*"), indexes}
-        :items, {path, indexes} -> {path <> "[]", indexes}
-        {:index, index}, {path, indexes} -> {path <> "[]", indexes ++ [index]}
-      end)
-
-    {path, indexes}
-  end
-
-  # A dependent's path for a form library, with the indexes of the field that changed where
-  # the two share a list, so a row's dependents are that row's: items[].price for items.2.room
-  # is items.2.price. A list they do not share keeps [].
-  def place_indexes(dependent, changed, indexes) do
-    [first | rest] = String.split(dependent, "[]")
-    changed_parts = String.split(changed, "[]")
-    parts = [first | rest]
-
-    parts
-    |> Enum.with_index()
-    |> Enum.drop(1)
-    |> Enum.reduce_while(first, fn {part, list}, out ->
-      shared =
-        list - 1 < length(indexes) and
-          Enum.join(Enum.take(parts, list), "[]") ==
-            Enum.join(Enum.take(changed_parts, list), "[]")
-
-      if shared do
-        {:cont,
-         if(out == "", do: "", else: out <> ".") <>
-           Integer.to_string(Enum.at(indexes, list - 1)) <> part}
-      else
-        {:halt, {:done, out <> "[]" <> Enum.join(Enum.drop(parts, list), "[]")}}
-      end
+    steps
+    |> Enum.map(fn
+      {:index, _index} -> :items
+      step -> step
     end)
-    |> case do
-      {:done, text} -> text
-      text -> text
-    end
+    |> Paths.format()
   end
+
+  # A dependent's path for a form library, by the row and the key of the field that changed where
+  # the two share a list or an open object, so a row's dependents are that row's: items[].price
+  # for items.2.room is items.2.price, and labels.*.note for labels.nl.text is labels.nl.note.
+  # What they do not share keeps [] and *. `read` is what the change was found by.
+  def place_dependent(dependent, read, changed),
+    do: dependent |> Paths.parse() |> placed(Paths.parse(read), changed) |> Paths.format()
+
+  defp placed([step | rest], [step | read], [given | changed]),
+    do: [given | placed(rest, read, changed)]
+
+  defp placed(rest, _read, _changed), do: rest
 
   # The fields required now in a value, by dots with each row's index, with each node's
-  # matching mutations applied for the value at it, inside the objects and rows the value
-  # holds, and those of them without a value: %{required, missing}.
+  # matching mutations applied for the value at it, inside the objects, open keys and rows the
+  # value holds, and those of them without a value: %{required, missing}.
   def progress_of(node, value, adjust, store, read \\ nil) do
     Process.put({__MODULE__, :progress_read}, read)
 
     try do
-      {required, missing} = progress(node, "", value, [], adjust, store, {[], []})
+      {required, missing} = progress(node, "", value, {0, []}, adjust, store, {[], []})
       %{required: Enum.reverse(required), missing: Enum.reverse(missing)}
     after
       Process.delete({__MODULE__, :progress_read})
     end
   end
 
-  defp progress(current, at, value, seen, adjust, store, found) do
+  # `depth` counts the steps into the value, and `seen` the schemas followed at this place in it,
+  # which going deeper starts again, so a schema that holds itself counts at every depth, as far
+  # as validating follows one.
+  defp progress(_current, _at, _value, {depth, _seen}, _adjust, _store, found)
+       when depth > @max_reference_depth,
+       do: found
+
+  defp progress(current, at, value, {depth, seen}, adjust, store, found) do
     resolved = adjust.(current, value)
 
     case follow_progress(resolved, value, seen, adjust, store) do
@@ -1269,14 +1258,15 @@ defmodule FeaturevisorSchemas.Views do
 
       {resolved, followed} ->
         case inner_branch(resolved, value, store) do
-          nil -> progress_of_node(resolved, at, value, followed, adjust, store, found)
-          branch -> progress(branch, at, value, followed, adjust, store, found)
+          nil ->
+            progress_of_node(resolved, at, value, {depth, followed}, adjust, store, found)
+
+          branch ->
+            progress(branch, at, value, {depth, followed}, adjust, store, found)
         end
     end
   end
 
-  # Whether a value is one of a field's choices now, or the field has none. A list of choices
-  # is, while one of its items still is.
   # The choices it has now, such as those a lookup by another field gives.
   defp choices_now(field, around) do
     read = Process.get({__MODULE__, :progress_read})
@@ -1286,6 +1276,8 @@ defmodule FeaturevisorSchemas.Views do
       else: field
   end
 
+  # Whether a value is one of a field's choices now, or the field has none. A list of choices
+  # is, while one of its items still is.
   defp choice?(field, value, store) do
     case Derived.options(field, store) do
       [] ->
@@ -1334,11 +1326,13 @@ defmodule FeaturevisorSchemas.Views do
 
   defp inner_branch(_resolved, _value, _store), do: nil
 
-  defp progress_of_node(resolved, _at, _value, _followed, _adjust, _store, found)
+  defp progress_of_node(resolved, _at, _value, _spot, _adjust, _store, found)
        when not is_map(resolved),
        do: found
 
-  defp progress_of_node(resolved, at, value, followed, adjust, store, found) do
+  defp progress_of_node(resolved, at, value, {depth, followed}, adjust, store, found) do
+    deeper = {depth + 1, []}
+
     cond do
       is_list(value) ->
         if Map.has_key?(resolved, "items"),
@@ -1346,67 +1340,78 @@ defmodule FeaturevisorSchemas.Views do
             value
             |> Enum.with_index()
             |> Enum.reduce(found, fn {item, index}, found ->
-              progress(
-                resolved["items"],
-                join_read(at, Integer.to_string(index)),
-                item,
-                followed,
-                adjust,
-                store,
-                found
-              )
+              path = join_read(at, Integer.to_string(index))
+              progress(resolved["items"], path, item, deeper, adjust, store, found)
             end),
           else: found
 
       is_map(value) ->
-        properties = Values.map(resolved, "properties")
-
+        properties = Values.map(resolved, "properties") || %{}
         keys = Engine.required_keys(resolved, value)
+        found = required_fields(properties, keys, at, value, store, found)
 
+        # In name order, which every SDK can follow whatever its maps keep. A required object
+        # nothing was entered for counts what it asks for, and asks a schema that holds itself
+        # no second time.
         found =
-          Enum.reduce(keys, found, fn {name, _trigger}, {required, missing} = found ->
-            field = Values.child(properties, name)
+          properties
+          |> Map.keys()
+          |> Enum.sort()
+          |> Enum.reduce(found, fn name, found ->
+            field = properties[name]
+            path = Paths.join_key(at, name)
 
-            # An object is no field to fill: its own required fields are, below.
-            if Values.child(field, "excluded") == true or Reading.holds_object?(field, store) do
-              found
-            else
-              path = Paths.join_key(at, name)
-              given = Map.get(value, name, :undefined)
+            case Map.get(value, name, :undefined) do
+              :undefined ->
+                if List.keymember?(keys, name, 0) and Values.child(field, "excluded") != true and
+                     Reading.holds_object?(field, store),
+                   do: progress(field, path, %{}, {depth + 1, followed}, adjust, store, found),
+                   else: found
 
-              {[path | required],
-               if(
-                 given == :undefined or given == [] or
-                   not choice?(choices_now(field, value), given, store),
-                 do: [path | missing],
-                 else: missing
-               )}
+              child ->
+                progress(field, path, child, deeper, adjust, store, found)
             end
           end)
 
-        # In name order, which every SDK can follow whatever its maps keep. A required object
-        # nothing was entered for counts what it asks for.
-        (properties || %{})
-        |> Map.keys()
-        |> Enum.sort()
-        |> Enum.reduce(found, fn name, found ->
-          field = properties[name]
+        field = resolved["additionalProperties"]
 
-          case Map.fetch(value, name) do
-            {:ok, child} ->
-              progress(field, Paths.join_key(at, name), child, followed, adjust, store, found)
-
-            :error ->
-              if List.keymember?(keys, name, 0) and Values.child(field, "excluded") != true and
-                   Reading.holds_object?(field, store),
-                 do:
-                   progress(field, Paths.join_key(at, name), %{}, followed, adjust, store, found),
-                 else: found
-          end
-        end)
+        if is_map(field) do
+          value
+          |> Map.keys()
+          |> Enum.reject(&Map.has_key?(properties, &1))
+          |> Enum.sort()
+          |> Enum.reduce(found, fn name, found ->
+            path = Paths.join_key(at, name)
+            progress(field, path, Map.fetch!(value, name), deeper, adjust, store, found)
+          end)
+        else
+          found
+        end
 
       true ->
         found
     end
+  end
+
+  defp required_fields(properties, keys, at, value, store, found) do
+    Enum.reduce(keys, found, fn {name, _trigger}, {required, missing} = found ->
+      field = Values.child(properties, name)
+
+      # An object is no field to fill: its own required fields are, below.
+      if Values.child(field, "excluded") == true or Reading.holds_object?(field, store) do
+        found
+      else
+        path = Paths.join_key(at, name)
+        given = Map.get(value, name, :undefined)
+
+        {[path | required],
+         if(
+           given == :undefined or given == [] or
+             not choice?(choices_now(field, value), given, store),
+           do: [path | missing],
+           else: missing
+         )}
+      end
+    end)
   end
 end

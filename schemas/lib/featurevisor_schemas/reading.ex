@@ -23,7 +23,7 @@ defmodule FeaturevisorSchemas.Reading do
 
   alias FeaturevisorSchemas.{Derived, Engine, Values, Variants, Views}
 
-  @max_reference_depth 128
+  @max_reference_depth Values.max_reference_depth()
 
   # With keep_excluded, an excluded field's value is read as any other, for judging whether a
   # value holds anything before what does not apply is left out.
@@ -242,27 +242,50 @@ defmodule FeaturevisorSchemas.Reading do
   defp fields(reading, node, value, depth) do
     properties = Values.map(node, "properties")
 
-    :maps.fold(
-      fn key, given, {copy, reading} ->
-        {field, own} = field_of(properties, node, key)
+    {read, reading} =
+      :maps.fold(
+        fn key, given, {copy, reading} ->
+          field = field_of(properties, node, key)
 
-        if is_map(field),
-          do: field(reading, {node, value}, {field, own}, key, given, copy, depth),
-          else: {copy, reading}
-      end,
-      {value, reading},
-      value
-    )
+          if is_map(field),
+            do: field(reading, field, key, given, copy, depth),
+            else: {copy, reading}
+        end,
+        {value, reading},
+        value
+      )
+
+    # An optional object left with no values, as a form's untouched group is, is not there.
+    empty =
+      for {key, each} <- read,
+          each == %{},
+          properties != nil and holds_object?(properties[key], reading.store),
+          do: key
+
+    if empty == [],
+      do: {read, reading},
+      else: {Map.drop(read, not_asked_for(node, read, Map.drop(read, empty), empty)), reading}
+  end
+
+  # Of the keys whose own object holds nothing, those that nothing asks for, given what is held
+  # without them. One that is asked for is there, and so can bring others.
+  defp not_asked_for(node, read, held, empty) do
+    required = Engine.required_keys(node, held)
+
+    case Enum.split_with(empty, &List.keymember?(required, &1, 0)) do
+      {[], left} -> left
+      {asked, left} -> not_asked_for(node, read, Map.merge(held, Map.take(read, asked)), left)
+    end
   end
 
   defp field_of(properties, node, key) do
     case properties && :maps.find(key, properties) do
-      {:ok, field} -> {field, true}
-      _ -> {Map.get(node, "additionalProperties"), false}
+      {:ok, field} -> field
+      _ -> Map.get(node, "additionalProperties")
     end
   end
 
-  defp field(reading, {node, value}, {field, own}, key, given, copy, depth) do
+  defp field(reading, field, key, given, copy, depth) do
     absent =
       (excluded?(field) and not reading.keep_excluded) or
         (blank?(given) and
@@ -273,13 +296,7 @@ defmodule FeaturevisorSchemas.Reading do
     else
       {found, reading} = read_at(reading, field, given, depth)
 
-      # An optional object left with no values, as a form's untouched group is, is not there.
-      if own and found == %{} and holds_object?(field, reading.store) and
-           not List.keymember?(Engine.required_keys(node, value), key, 0) do
-        {Map.delete(copy, key), reading}
-      else
-        {if(found == given, do: copy, else: Map.put(copy, key, found)), reading}
-      end
+      {if(found == given, do: copy, else: Map.put(copy, key, found)), reading}
     end
   end
 
@@ -291,7 +308,7 @@ defmodule FeaturevisorSchemas.Reading do
         false
 
       node ->
-        Derived.object_node?(node) or Variants.variants_of(node, store) != nil or
+        Derived.object_node?(node) or
           Derived.object_node?(Derived.non_null_branch(node, store))
     end
   end

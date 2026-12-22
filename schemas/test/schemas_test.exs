@@ -1316,4 +1316,305 @@ defmodule FeaturevisorSchemas.SchemasTest do
 
     assert Enum.all?(results)
   end
+
+  defp form(schemas) do
+    datafile = %{"schemaVersion" => "4", "revision" => "1", "segments" => %{}, "features" => %{}}
+
+    [datafile: Jason.encode!(Map.put(datafile, "schemas", schemas)), log_level: :fatal]
+    |> Featurevisor.create_featurevisor()
+    |> FeaturevisorSchemas.create()
+  end
+
+  defp object(properties, more \\ %{}),
+    do: Map.merge(%{"type" => "object", "properties" => properties}, more)
+
+  defp text, do: %{"type" => "string"}
+
+  defp messages({:error, issues}), do: Enum.map(issues, & &1.message)
+  defp messages({:ok, _value}), do: []
+
+  defp noted do
+    object(%{"text" => text(), "note" => text()}, %{
+      "mutations" => [
+        %{
+          "key" => "noted",
+          "conditions" => [%{"input" => "text", "operator" => "exists"}],
+          "operations" => [
+            %{"op" => "set", "path" => ["properties", "note", "minLength"], "value" => 2}
+          ]
+        }
+      ]
+    })
+  end
+
+  test "the dependents of a value of an open object are those of the same key" do
+    titles = object(%{"en" => text()}, %{"additionalProperties" => noted()})
+
+    rows = %{
+      "type" => "array",
+      "items" => %{"type" => "object", "additionalProperties" => noted()}
+    }
+
+    page =
+      FeaturevisorSchemas.get(
+        form(%{"page" => object(%{"titles" => titles, "rows" => rows})}),
+        "page"
+      )
+
+    assert Handle.dependents(page, "titles.nl.text") == ["titles.nl.note", "titles.en"]
+
+    assert Handle.dependents(page, ~s(titles["nl.be"].text)) ==
+             [~s(titles["nl.be"].note), "titles.en"]
+
+    assert Handle.dependents(page, "rows.1.nl.text") == ["rows.1.nl.note"]
+    assert Handle.dependents(page, "titles.en.text") == []
+  end
+
+  test "dependents follow a new datafile, also where only a referenced schema has changed" do
+    schemas = fn reads ->
+      %{
+        "page" => %{
+          "hash" => "p",
+          "type" => "object",
+          "properties" => %{"home" => %{"schema" => "address"}},
+          "required" => ["home"]
+        },
+        "address" => %{
+          "hash" => "a",
+          "type" => "object",
+          "properties" => Map.new(["country", "city", "zip"], &{&1, %{"type" => "string"}}),
+          "mutations" => [
+            %{
+              "key" => "zip",
+              "conditions" => [%{"input" => reads, "operator" => "exists"}],
+              "operations" => [
+                %{"op" => "set", "path" => ["properties", "zip", "maxLength"], "value" => 4}
+              ]
+            }
+          ]
+        }
+      }
+    end
+
+    f = Featurevisor.create_featurevisor(datafile: datafile("1", schemas.("country")))
+    page = f |> FeaturevisorSchemas.create() |> FeaturevisorSchemas.get("page")
+    home = Handle.field(page, "home")
+
+    assert Handle.dependents(page, "home.country") == ["home.zip"]
+    assert Handle.dependents(page, "home.city") == []
+    assert Handle.dependents(home, "country") == ["zip"]
+
+    Featurevisor.set_datafile(f, datafile("1", schemas.("city")))
+
+    assert Handle.dependents(page, "home.country") == []
+    assert Handle.dependents(page, "home.city") == ["home.zip"]
+    assert Handle.dependents(home, "city") == ["zip"]
+
+    Featurevisor.set_datafile(f, datafile("2", %{}), true)
+    assert Handle.dependents(page, "home.city") == []
+  end
+
+  test "the keys an open object requires without listing are among its dependents" do
+    titles =
+      object(%{"en" => text()}, %{"additionalProperties" => text(), "required" => ["nl"]})
+
+    page = FeaturevisorSchemas.get(form(%{"page" => object(%{"titles" => titles})}), "page")
+
+    assert Handle.dependents(page, "titles.en") == ["titles.nl"]
+    assert Handle.dependents(page, "titles.de") == ["titles.en", "titles.nl"]
+  end
+
+  test "progress counts inside the values of an open object, after its fields, by name" do
+    label = object(%{"text" => text()}, %{"required" => ["text"]})
+
+    titles =
+      object(%{"en" => label}, %{"additionalProperties" => label, "required" => ["en", "fr"]})
+
+    handle = FeaturevisorSchemas.get(form(%{"titles" => titles}), "titles")
+    input = %{"nl" => %{"text" => "Thuis"}, "de" => %{}, "en" => %{}}
+    progress = Handle.progress(Handle.with_input(handle, input))
+
+    assert progress.required == ["fr", "en.text", "de.text", "nl.text"]
+    assert progress.missing == ["fr", "en.text", "de.text"]
+  end
+
+  test "progress counts a schema that holds itself at every depth the value reaches" do
+    replies = %{"type" => "array", "items" => %{"schema" => "comment"}}
+    comment = object(%{"text" => text(), "replies" => replies}, %{"required" => ["text"]})
+
+    chain =
+      object(%{"name" => text(), "next" => %{"schema" => "chain"}}, %{
+        "required" => ["name", "next"]
+      })
+
+    s = form(%{"comment" => comment, "chain" => chain})
+
+    value = %{
+      "text" => "Hello",
+      "replies" => [%{"replies" => [%{"text" => "Hi", "replies" => [%{}]}]}]
+    }
+
+    assert Handle.progress(Handle.with_input(FeaturevisorSchemas.get(s, "comment"), value)).missing ==
+             ["replies.0.text", "replies.0.replies.0.replies.0.text"]
+
+    asked = Handle.with_input(FeaturevisorSchemas.get(s, "chain"), %{"next" => %{"name" => "b"}})
+    assert Handle.progress(asked).missing == ["name"]
+  end
+
+  test "every issue about an item or a value of an open object has its title and key" do
+    whole = fn message ->
+      conditions = [%{"input" => "by", "operator" => "equals", "value" => "entry"}]
+      entry = %{"key" => "entry", "conditions" => conditions, "message" => message}
+      object(%{"by" => text()}, %{"issues" => [entry]})
+    end
+
+    rows = %{
+      "type" => "array",
+      "annotations" => %{"title" => "Rows"},
+      "items" => whole.("{title}, entry")
+    }
+
+    labels = %{"type" => "object", "additionalProperties" => whole.("{key}, entry")}
+
+    refine =
+      for {key, path, message} <- [
+            {"row", "rows[]", "{title}, check"},
+            {"label", "labels.*", "{key}, check"}
+          ],
+          do: %Refinement{key: key, path: path, message: message, check: fn _, _ -> false end}
+
+    s = form(%{"form" => object(%{"rows" => rows, "labels" => labels})})
+
+    handle =
+      FeaturevisorSchemas.get(s, "form",
+        refine: refine,
+        messages: %{
+          "rows[]" => %{"type" => "{title}, rule"},
+          "labels.*" => %{"type" => "{key}, rule"}
+        }
+      )
+
+    given = %{
+      "rows" => [1, %{"by" => "entry"}, %{}],
+      "labels" => %{"nl" => 1, "a.b" => %{"by" => "entry"}, "de" => %{}}
+    }
+
+    assert Enum.sort(messages(Handle.validate(handle, given))) == [
+             "Rows, check",
+             "Rows, entry",
+             "Rows, rule",
+             "a.b, entry",
+             "de, check",
+             "nl, rule"
+           ]
+
+    view = Handle.with_input(handle, given)
+
+    for {path, own, message} <- [
+          {"rows.0", 1, "Rows, rule"},
+          {"rows.1", %{"by" => "entry"}, "Rows, entry"},
+          {"rows.2", %{}, "Rows, check"},
+          {"labels.nl", 1, "nl, rule"},
+          {~s(labels["a.b"]), %{"by" => "entry"}, "a.b, entry"},
+          {"labels.de", %{}, "de, check"}
+        ] do
+      assert messages(Handle.validate(Handle.field(view, path), own)) == [message], path
+    end
+  end
+
+  test "a group nobody filled in asks for no other, and one that is asked for does" do
+    group = fn field -> object(%{field => text()}, %{"required" => [field]}) end
+
+    form =
+      object(
+        %{
+          "code" => %{"type" => "string", "blank" => "absent"},
+          "billing" => group.("name"),
+          "shipping" => group.("street"),
+          "contact" => group.("phone")
+        },
+        %{
+          "dependentRequired" => %{
+            "code" => ["shipping"],
+            "billing" => ["shipping"],
+            "shipping" => ["contact"]
+          }
+        }
+      )
+
+    handle = FeaturevisorSchemas.get(form(%{"f" => form}), "f")
+    untouched = %{"billing" => %{}, "shipping" => %{}, "contact" => %{}}
+
+    assert Handle.validate(handle, untouched) == {:ok, %{}}
+    assert Handle.validate(handle, Map.put(untouched, "code", " ")) == {:ok, %{}}
+
+    {:error, issues} =
+      Handle.validate(handle, %{untouched | "billing" => %{"name" => "Ada"}})
+
+    assert Enum.sort(Enum.map(issues, &FeaturevisorSchemas.Issue.field/1)) ==
+             ["contact.phone", "shipping.street"]
+  end
+
+  test "a key added to an open object is still there when the form opens again" do
+    page = object(%{"title" => %{"type" => "string", "blank" => "absent"}})
+    pages = %{"type" => "object", "additionalProperties" => page}
+    form = object(%{"cover" => page, "pages" => pages})
+    handle = FeaturevisorSchemas.get(form(%{"f" => form}), "f")
+    saved = %{"en" => %{"title" => "Hello"}, "nl" => %{"title" => ""}}
+
+    assert Handle.starting_values(handle, %{"cover" => %{"title" => ""}, "pages" => saved}) ==
+             %{"pages" => saved}
+
+    assert Handle.starting_values(handle, %{"pages" => %{"nl" => %{}}}) ==
+             %{"pages" => %{"nl" => %{}}}
+  end
+
+  test "a field alone in an optional object that is empty or absent is not required" do
+    at = object(%{"city" => text()}, %{"required" => ["city"]})
+    handle = FeaturevisorSchemas.get(form(%{"a" => object(%{"at" => at})}), "a")
+
+    for input <- [%{}, %{"at" => %{}}] do
+      field = Handle.field(Handle.with_input(handle, input), "at.city")
+      assert Handle.validate(field, :undefined) == {:ok, :undefined}, inspect(input)
+    end
+  end
+
+  test "a required key of an open object that holds an empty object is not missing" do
+    open = %{
+      "type" => "object",
+      "additionalProperties" => %{"type" => "object"},
+      "required" => ["nl"]
+    }
+
+    handle = FeaturevisorSchemas.get(form(%{"c" => object(%{"o" => open})}), "c")
+
+    assert Handle.progress(Handle.with_input(handle, %{"o" => %{"nl" => %{}}})).missing == []
+  end
+
+  test "variants can be told apart by schemas that hold their constants" do
+    branch = fn method, field ->
+      object(%{"method" => method, field => text()}, %{"required" => ["method", field]})
+    end
+
+    card = %{"schema" => "card", "messages" => %{"enum" => "Pay by card or bank."}}
+    pay = %{"oneOf" => [branch.(card, "token"), branch.(%{"schema" => "bank"}, "iban")]}
+
+    order =
+      form(%{
+        "order" => object(%{"pay" => pay}),
+        "card" => %{"type" => "string", "const" => "card"},
+        "bank" => %{"type" => "string", "const" => "bank"}
+      })
+      |> FeaturevisorSchemas.get("order")
+
+    said = fn value -> messages(Handle.validate(order, %{"pay" => value})) end
+
+    assert said.(%{"method" => "card", "token" => "t"}) == []
+    assert said.(%{"method" => "bank", "iban" => "i"}) == []
+    assert said.(%{"method" => "bank"}) == [~s(Value at "pay.iban" is required.)]
+    assert said.(%{"method" => "cash"}) == ["Pay by card or bank."]
+
+    assert Enum.map(Handle.options(Handle.field(order, "pay.method")), & &1.value) ==
+             ["card", "bank"]
+  end
 end

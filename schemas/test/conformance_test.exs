@@ -60,6 +60,100 @@ defmodule FeaturevisorSchemas.ConformanceTest do
     assert @expected["schemaVersion"] == 1
   end
 
+  # Issues in the order they came, but for those of an open object's values, which are put in
+  # the order of their keys: an Elixir map keeps none, so checks run over its keys in name order.
+  defp by_open_key(issues),
+    do: issues |> Enum.sort_by(&to_string(&1["params"]["key"])) |> Enum.map(&canonical/1)
+
+  # The checks and option sources a case writes as data, each telling `parent` what it was asked.
+  defp check_options(test_case, parent) do
+    ask = fn key, value -> send(parent, {:asked, [key, value]}) end
+
+    refine =
+      for check <- Map.get(test_case, "refine", []) do
+        %FeaturevisorSchemas.Refinement{
+          key: check["key"],
+          path: check["path"],
+          reads: Map.get(check, "reads", []),
+          message: check["message"],
+          check: fn value, _info ->
+            ask.(check["key"], value)
+
+            case check["answer"] do
+              %{"params" => params} -> {:invalid, params}
+              answer -> answer
+            end
+          end
+        }
+      end
+
+    option_sources =
+      for source <- Map.get(test_case, "optionSources", []) do
+        %FeaturevisorSchemas.OptionSource{
+          key: source["key"],
+          path: source["path"],
+          reads: Map.get(source, "reads", []),
+          message: source["message"],
+          lookup: fn value, _info ->
+            ask.(source["key"], value)
+            if source["finds"], do: {:ok, %{}}, else: :error
+          end
+        }
+      end
+
+    [refine: refine, option_sources: option_sources]
+  end
+
+  defp asked(found) do
+    receive do
+      {:asked, each} -> asked([canonical(each) | found])
+    after
+      0 -> Enum.sort(found)
+    end
+  end
+
+  test "checks and lookups are asked as JavaScript asks them" do
+    checks = @expected["checks"]
+
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: Jason.encode!(checks["datafile"]),
+        log_level: :fatal
+      )
+
+    schemas = FeaturevisorSchemas.create(f)
+
+    for test_case <- checks["cases"] do
+      form =
+        FeaturevisorSchemas.get(schemas, test_case["schema"], check_options(test_case, self()))
+
+      handle =
+        if Map.has_key?(test_case, "input"),
+          do: Handle.with_input(form, test_case["input"]),
+          else: form
+
+      handle =
+        if Map.has_key?(test_case, "field"),
+          do: Handle.field(handle, test_case["field"]),
+          else: handle
+
+      issues =
+        handle
+        |> Handle.validate(test_case["value"])
+        |> issues_of()
+        |> Enum.map(&(&1 |> Jason.encode!() |> Jason.decode!()))
+
+      label = canonical(test_case)
+      assert by_open_key(issues) == by_open_key(test_case["issues"]), label
+      assert asked([]) == test_case["asked"] |> Enum.map(&canonical/1) |> Enum.sort(), label
+
+      for {path, wanted} <- test_case["dependents"],
+          do: assert(Handle.dependents(form, path) == wanted, label)
+    end
+
+    Featurevisor.close(f)
+  end
+
   test "every validation case" do
     failures =
       for test_case <- @fixture["cases"],

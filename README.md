@@ -822,10 +822,10 @@ A handle reads the current datafile whenever it is used, so one kept for the lif
 | `excluded?`                                         | Whether the field [does not apply](#leave-out-what-does-not-apply) now                                     |
 | `payload`                                           | With an input, that input [as the rules read it](#leave-out-what-does-not-apply)                           |
 | `progress`                                          | The fields required now, and those [without a value](#show-what-is-left)                                   |
-| `reads`                                             | The fields its rules' conditions read                                                                      |
+| `reads`                                             | The fields its rules and checks in code read                                                               |
 | `dependents(handle, path)`                          | The fields to [validate again](#validate-again-at-the-right-time) when one changes                         |
 | `version`                                           | Text that changes when the same value could [validate otherwise](#validate-again-at-the-right-time)        |
-| `subscribe(handle, listener)`                       | A call when a [new datafile](#listen-for-changes) changes the schema                                       |
+| `subscribe(handle, listener)`                       | A call when `version` [changes](#listen-for-changes)                                                       |
 | `hash`                                              | Text the build writes, which changes with the schema or what its conditions read                           |
 | `key`, `path`, `name`                               | The schema's key, and the field's path and own name                                                        |
 
@@ -942,7 +942,7 @@ An object the object around it does not require, and nothing was saved for, is l
 
 ### Follow the values typed so far
 
-A handle's constraints and choices describe the schema's own rules, with the mutations that always apply. `Handle.with_input/3` gives the same handle with an input, such as a form's values, and the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied. A tax ID then shows as required once a business account is chosen, before anything is sent:
+A handle's constraints and choices describe the schema's own rules. `Handle.with_input/3` gives the same handle with an input, such as a form's values, and the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match it applied. A tax ID then shows as required once a business account is chosen, before anything is sent:
 
 ```elixir
 values = %{
@@ -957,7 +957,7 @@ values = %{
 # true
 ```
 
-A handle outside a view applies the mutations whose conditions read no input, answered with the instance's context, so a rollout's or a country's rules show without one. Those that read the input apply only in a view.
+Without an input, a handle applies only the mutations whose conditions read none, answered with the instance's context, so a rollout's or a country's rules show without one. Those that read the input apply only in a view.
 
 Every function follows the input, at every depth: `constraints`, `options`, `render_as`, `annotations`, `fields` and `field`. Make one where you render rather than keeping one. A view follows the instance's context too, so after `Featurevisor.set_context(f, %{"plan" => "paid"})` its constraints give the display name `max_length: 80`, from the `longerNames` mutation. `Handle.reads/1` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `["accountType", "country", "confirmEmail", "email", "displayName", "invites[].admin"]`. On the schema's handle it lists what a [check in code](#check-in-code) or an option source names in its `reads` too.
 
@@ -1015,7 +1015,7 @@ A field inside an optional object, at any depth, has that object's own fields am
 
 A change to a field also changes what it sits in, and a change to a group or a list changes everything inside it. So a check that reads `lines` is a dependent of `lines.0.qty`, and a rule that asks whether `other` exists is one of `other.city`, since filling the city in is what makes the group exist. A form that saves a whole group, or removes a row, needs the fields that read what is inside too. `Handle.dependents/2` gives what reads the path itself, then what reads around it, the nearest group first, then what reads a field inside it, then what checks in code read there. It leaves out the fields at or inside the path, since validating the path covers them. For `invites.0`, the unique email check above still gives `invites[].email`, since it names the other rows, and a dependent such as `invites.0.name` is left out.
 
-The rules can change while a form is open too. `Handle.version/1` is the schema's hash and, when its rules read anything but the value, a digest of what they read answers in the handle's context, so it changes with a datafile that changes the schema, and with a context or sticky value only when one of those answers does, such as a limit your application fetched late. A language switch nothing reads keeps it, a datafile set with the same revision that changes a segment, flag or variable the rules read changes it, and it holds no attribute's value in clear. `Handle.subscribe/2` calls back whenever the version changes, a context or sticky change included. Validate again when it does, or listen with `Handle.subscribe/2`, which calls back for each of them:
+The rules can change while a form is open too. `Handle.version/1` is the schema's hash and, when its rules read anything but the value, a digest of what they read answers in the handle's context, so it changes with a datafile that changes the schema, and with a context or sticky value only when one of those answers does, such as a limit your application fetched late. A language switch nothing reads keeps it, a datafile set with the same revision that changes a segment, flag or variable the rules read changes it, and it holds no attribute's value in clear. `Handle.subscribe/2` calls back whenever the version changes, a context or sticky change included, so validate again then:
 
 ```elixir
 before = Handle.version(sign_up)
@@ -1252,7 +1252,7 @@ A schema that fails values closed says why with an `:error` [diagnostic](#diagno
 | `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know, or conditions with a construct the SDK does not read, with `keyword: "conditions"` and the construct in `details`                                                         |
 | `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `:debug`                                                                     |
 
-Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it, and `schema_read_skipped` every time, so telemetry can count what passed without its limit. `schema_check_error` has `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string, in its `details`.
+Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it, and `schema_read_skipped` every time, so telemetry can count what passed without its limit. `schema_pattern_unsupported` holds only the `pattern` and is reported once for each pattern. `schema_check_error` has `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string, in its `details`.
 
 A request cannot make validation do unbounded work, so these are bounded:
 

@@ -100,10 +100,16 @@ defmodule FeaturevisorSchemas.Variants do
         end)
 
       own = if is_map(shared), do: shared, else: %{}
-      first = fields_of(hd(branches).node)
 
-      first
-      |> Map.get(key, %{})
+      # Followed, since a reference left in would lead to the first branch's constant for every branch.
+      first = Map.get(fields_of(hd(branches).node), key, %{})
+      rules = Engine.follow_node(first, store) || %{}
+
+      messages =
+        Map.merge(Values.map(rules, "messages") || %{}, Values.map(first, "messages") || %{})
+
+      rules
+      |> then(&if(messages == %{}, do: &1, else: Map.put(&1, "messages", messages)))
       |> Map.merge(own)
       |> Map.merge(%{
         "enum" => Enum.map(branches, & &1.value),
@@ -180,7 +186,7 @@ defmodule FeaturevisorSchemas.Variants do
 
     case branch["mutations"] do
       mutations when is_list(mutations) ->
-        shared = Map.put(settled, "required", listed([key], node["required"]))
+        shared = listed([key], node["required"])
 
         Map.put(settled, "mutations", Enum.map(mutations, &beside_mutation(&1, node, shared)))
 
@@ -198,29 +204,29 @@ defmodule FeaturevisorSchemas.Variants do
     end
   end
 
-  defp beside_mutation(mutation, node, shared) when is_map(mutation) do
+  defp beside_mutation(mutation, node, required) when is_map(mutation) do
     case mutation["operations"] do
       operations when is_list(operations) ->
-        Map.put(mutation, "operations", Enum.map(operations, &beside(&1, node, shared)))
+        Map.put(mutation, "operations", Enum.map(operations, &beside(&1, node, required)))
 
       _ ->
         mutation
     end
   end
 
-  defp beside_mutation(mutation, _node, _shared), do: mutation
+  defp beside_mutation(mutation, _node, _required), do: mutation
 
   # A branch's operation on the variant it is part of. One that sets or removes a whole list or
   # map of the branch's, such as its required, leaves what the node shares in place, and says
   # which keys are its own.
-  defp beside(%{"op" => op, "path" => [keyword]} = operation, node, shared)
+  defp beside(%{"op" => op, "path" => [keyword]} = operation, node, required)
        when op in ["set", "remove"] and keyword in ["required", "properties", "dependentRequired"] do
     value = operation["value"]
 
     case keyword do
       "required" ->
         own = if is_list(value), do: value, else: []
-        %{"op" => "set", "path" => [keyword], "value" => shared["required"] ++ own, "own" => own}
+        %{"op" => "set", "path" => [keyword], "value" => required ++ own, "own" => own}
 
       _ ->
         %{
@@ -233,7 +239,7 @@ defmodule FeaturevisorSchemas.Variants do
     end
   end
 
-  defp beside(operation, _node, _shared), do: operation
+  defp beside(operation, _node, _required), do: operation
 
   # A node with variants as one object for a value: its shared fields with those of the variant
   # the value says it is, and with none of any variant before it says. Nil for a node without variants.
@@ -244,19 +250,15 @@ defmodule FeaturevisorSchemas.Variants do
     end
   end
 
-  # The first variant that has a field, for a path in a schema that no value has chosen a variant of.
+  # The first variant that has a field the variants do not share, for a path no value has chosen
+  # one for.
   def variant_with(node, key, store) do
     case variants_of(node, store) do
       nil ->
         nil
 
-      %{branches: branches, key: own} = variants ->
-        shared = key == own or Map.has_key?(fields_of(node), key)
-
-        index =
-          if shared,
-            do: -1,
-            else: Enum.find_index(branches, &Map.has_key?(fields_of(&1.node), key)) || -1
+      %{branches: branches} = variants ->
+        index = Enum.find_index(branches, &Map.has_key?(fields_of(&1.node), key)) || -1
 
         settle(node, variants, index, store)
     end

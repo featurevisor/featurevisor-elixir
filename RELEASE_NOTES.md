@@ -54,8 +54,9 @@ Also new in the schemas package:
 - A field's handle from a view runs the `issues` entries of the objects around it whose `path` is the field or lies inside it, judged on the view's whole input with the value in the field's place. `with_input` on a field of a view keeps the view's whole input and places the value at the field, and a field a view starts at is never excluded by what is around it.
 - A handle outside a view applies the mutations whose conditions read no input, answered with the instance's context.
 - `from_form_data/3` takes `context:` and, where the schema has mutations, reads again under a view of what it read, up to ten times. Rows come in index order from 0 and every row posted stays, an empty item named by its index is an empty string, an `integer` reads a sign and digits and a `number` a decimal, names through `__proto__`, `prototype` or `constructor` are left out, and a key quoted in brackets is one key.
-- `starting_values` never starts an object its parent does not require from defaults alone, and reading treats an optional object that holds no value once read as absent. A field inside such an object has the object's own fields among its dependents.
+- `starting_values` never starts an object its parent does not require from defaults alone, and reading treats an optional object that holds no value once read as absent. It asks for no other through `dependentRequired`, and `starting_values` keeps a key added to an open object, whatever it holds. A field inside such an object has the object's own fields among its dependents.
 - A required key of an open object is worded by its own key in `messages` and its values by `"*"`, in whole validation and in a field's handle alike, and a form's messages win.
+- `dependents` and `progress` follow the keys of an open object, `progress` counts a schema that holds itself at every depth the value reaches, and rules, `issues` entries and checks name a list's item and an open object's value alike, in a whole value and in a field's handle.
 - `progress` counts fields that take a value, never an object, an empty list is missing, and a value that is no longer a choice is missing.
 - `FieldConstraints` has `min_items` and `max_items` for a list, and an item without a title takes its list's in its issues and `params["title"]`.
 - An `enum` issue of a list of consts names the mutation that changed one of its branches.
@@ -71,7 +72,7 @@ Also new in the schemas package:
 New:
 
 - A package's evaluation reads values with `Featurevisor.PackageEvaluationScope.read/2`, the attribute, global variable or feature's variable a condition's `valueFrom` reads, in the same session and with the entry as what asked. It answers `{:ok, value}`, with `{:ok, nil}` for a null, or `:error` for none. A read that fails fails the whole of `evaluate` and only itself in `read`.
-- Schemas judge `oneOf` variants, objects told apart by one field, as one object for a value. The field is required, an unknown choice is an `enum` issue, and the fields of other variants are left out.
+- Schemas judge `oneOf` variants, objects told apart by one field, as one object for a value. The field is required, an unknown choice is an `enum` issue, and the fields of other variants are left out. The constant that tells them apart can sit in a schema a field references, such as `method: { "schema": "card" }`.
 - A mutation's path can go on past a `schema` reference and changes that use of the schema alone.
 - Limits, lengths, counts and an `enum` can be read from an attribute, a variable or a table, with `ifMissing` saying what to do without a value, and so can a field's `default` and an issues entry's `params`.
 - New rules `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` and `dependentRequired`, with issue codes of the same names, and `"date"` from `Handle.render_as/1` for `format: date`.

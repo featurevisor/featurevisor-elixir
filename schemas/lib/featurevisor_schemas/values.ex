@@ -6,6 +6,12 @@ defmodule FeaturevisorSchemas.Values do
 
   @max_depth 256
 
+  # The most references a validation follows inside one another, which limits how
+  # deep a value can nest through them: a tree whose nodes each reference the tree's
+  # schema can be 128 levels deep. A loop of references at one value, which lint
+  # rejects, reaches the limit too. Past it, every walk fails closed.
+  def max_reference_depth, do: 128
+
   def kind_of(nil), do: "null"
   def kind_of(value) when is_boolean(value), do: "boolean"
   def kind_of(value) when is_binary(value), do: "string"
@@ -14,7 +20,6 @@ defmodule FeaturevisorSchemas.Values do
   def kind_of(value) when is_map(value), do: "object"
   def kind_of(_value), do: "undefined"
 
-  # A number with no fraction, so 2.0 is an integer, as in JavaScript.
   # A number as JavaScript reads it, a double, so integers above 2^53 compare as JavaScript compares
   # them. An integer beyond any double stays as it is.
   def binary64(value) when is_integer(value) do
@@ -25,6 +30,7 @@ defmodule FeaturevisorSchemas.Values do
 
   def binary64(value), do: value
 
+  # A number with no fraction, so 2.0 is an integer, as in JavaScript.
   def integer?(value) when is_integer(value), do: true
   def integer?(value) when is_float(value), do: value == Float.round(value)
   def integer?(_value), do: false

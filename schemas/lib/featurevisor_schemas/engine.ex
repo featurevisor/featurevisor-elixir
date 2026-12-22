@@ -21,11 +21,7 @@ defmodule FeaturevisorSchemas.Engine do
   # Issues after which an object's issues could not trust the values they compare, format among
   # them, since the operators that read timestamps and versions cannot compare a value that is neither.
   @shape_codes ~w(type required enum const additionalProperties oneOf schemaNotFound format)
-  # The most references a validation follows inside one another, which limits how
-  # deep a value can nest through them: a tree whose nodes each reference the tree's
-  # schema can be 128 levels deep. A loop of references at one value, which lint
-  # rejects, reaches the limit too. Past it, the walk fails closed.
-  @max_reference_depth 128
+  @max_reference_depth Values.max_reference_depth()
   # Where a reference keeps what mutations of the nodes around it change for this use of the
   # schema. A mutated node alone has it, never a datafile.
   @overrides "\u0000overrides"
@@ -1496,9 +1492,17 @@ defmodule FeaturevisorSchemas.Engine do
         params -> entry_params(params, value, run.read)
       end
 
+    reported_at = position(written(at) ++ parts, found)
+
+    # An entry about a whole value of an open object names it by its key, as the value's rules do.
+    reported_at =
+      if parts == [],
+        do: Map.put(reported_at, :value_key, Map.get(at, :value_key)),
+        else: reported_at
+
     report(
       run,
-      position(written(at) ++ parts, found),
+      reported_at,
       "refine",
       Map.put(params, "refine", entry["key"])
     )

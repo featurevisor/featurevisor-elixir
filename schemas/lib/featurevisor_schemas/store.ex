@@ -382,7 +382,7 @@ defmodule FeaturevisorSchemas.Store do
         store,
         :error,
         "schema_reference_depth",
-        "Schema #{Values.quote_text(schema)} fails the value closed, since its references nest more than 128 deep in the value, or come back to it at the same value.",
+        "Schema #{Values.quote_text(schema)} fails the value closed, since its references nest more than #{Values.max_reference_depth()} deep in the value, or come back to it at the same value.",
         %{schemaKey: schema}
       )
     end
@@ -524,25 +524,39 @@ defmodule FeaturevisorSchemas.Store do
   end
 
   # What a schema's rules say of it, as a map by name: all of them at once, so a validation reads
-  # one entry of the table. Kept until any schema changes, since a merged datafile can change
-  # one this schema references and leave its hash as it was.
+  # one entry of the table.
   def facts(store, key, root) do
+    remembered(store, {:facts, key}, key, root, fn root ->
+      Map.new(@facts, &{&1, work(&1, root, store)})
+    end)
+  end
+
+  # The fields to validate again when another changes, for a whole schema. A form asks at every
+  # change of a field, and nothing else does, so it is worked out when first asked for.
+  def dependents(store, key, root) do
+    remembered(store, {:dependents, key}, key, root, fn root ->
+      Views.dependents_of(locate(store, root, []).node, store)
+    end)
+  end
+
+  # What is worked out of a schema, kept until any schema changes, since a merged datafile can
+  # change one this schema references and leave its hash as it was.
+  defp remembered(store, name, key, root, make) do
     token = {:datafile, schemas_generation(store)}
 
-    case :ets.lookup(store.table, {:facts, key}) do
+    case :ets.lookup(store.table, name) do
       [{_, ^token, found}] ->
         found
 
       _ ->
         # The entry is read again, after the count: the caller's can be older than it, and what
         # is worked out of an older one must never be kept under a newer count.
-        current = entry(store, key) || root
-        found = Map.new(@facts, &{&1, work(&1, current, store)})
-        :ets.insert(store.table, {{:facts, key}, token, found})
+        found = make.(entry(store, key) || root)
+        :ets.insert(store.table, {name, token, found})
         found
     end
   rescue
-    ArgumentError -> Map.new(@facts, &{&1, work(&1, root, store)})
+    ArgumentError -> make.(root)
   end
 
   # Whether a schema can read a value otherwise than as given: an excluded field, a blank one or trimmed text.
@@ -645,6 +659,22 @@ defmodule FeaturevisorSchemas.Store do
   # Where the root sits in no steps: its node and the messages around it.
   @string_items %{"type" => "string"}
 
+  # A path with each key that only an open object's values describe as a step to all of them,
+  # which is how the paths of what rules read name one. A path the schema does not describe is as
+  # it was.
+  def with_open_keys(store, root, steps) do
+    case root && locate(store, root, steps) do
+      %{mpath: mpath} ->
+        Enum.zip_with(steps, mpath, fn
+          {:key, _key}, "*" -> :values
+          step, _part -> step
+        end)
+
+      _ ->
+        steps
+    end
+  end
+
   # Follows a path from a node, through references, properties, array items and the values an
   # open object allows. It stops at oneOf, and gives nil for a path the schema does not
   # describe. In a view, each node on the way, and each schema it references, has its matching
@@ -745,7 +775,7 @@ defmodule FeaturevisorSchemas.Store do
   # A node that leads back to where it started, through a nullable branch or a reference, names
   # no field, so a walk goes no further than a value can nest.
   defp resolve_step(store, resolved, step, location, adjust, in_view, seen, depth) do
-    if not is_map(resolved) or depth > 128 do
+    if not is_map(resolved) or depth > Values.max_reference_depth() do
       nil
     else
       scopes =

@@ -26,7 +26,7 @@ defmodule FeaturevisorSchemas.Handle do
   # How often defaults are read again under what they gave. Two that depend on each other never settle.
   @max_starting_rounds 10
   # The most schemas a form starts through, one inside another.
-  @max_reference_depth 128
+  @max_reference_depth Values.max_reference_depth()
 
   defstruct [:schemas, :key, :view, options: %{}, form: %{}, steps: []]
 
@@ -213,9 +213,9 @@ defmodule FeaturevisorSchemas.Handle do
     owners = (handle.options[:option_sources] || []) ++ (handle.options[:refine] || [])
 
     for owner <- owners,
-        target = owner.path |> Paths.parse() |> Views.canonical_read() |> elem(0),
+        target = owner.path |> Paths.parse() |> Views.canonical_read(),
         read <- owner.reads || [] do
-      {read |> Paths.parse() |> Views.canonical_read() |> elem(0), target}
+      {read |> Paths.parse() |> Views.canonical_read(), target}
     end
   end
 
@@ -234,19 +234,10 @@ defmodule FeaturevisorSchemas.Handle do
   end
 
   defp dependents_at(handle, steps) do
-    index =
-      derive(
-        handle,
-        %{},
-        fn _described -> Views.dependents_of(written(handle), store(handle)) end,
-        false
-      )
-
-    {read, indexes} = Views.canonical_read(steps)
-
-    found = Map.get(index, read, [])
-
-    placed = Enum.map(found, &Views.place_indexes(&1, read, indexes))
+    index = derive(handle, %{}, fn _described -> dependents_index(handle) end, false)
+    general = Store.with_open_keys(store(handle), written(handle), steps)
+    read = Views.canonical_read(general)
+    placed = Enum.map(Map.get(index, read, []), &Views.place_dependent(&1, read, steps))
 
     # What a check in code or an option source reads makes its field one to validate again. A check
     # reads every row its reads name, so its field stays every row's, and one that reads its own
@@ -263,9 +254,9 @@ defmodule FeaturevisorSchemas.Handle do
     # looked up, not the whole index.
     around =
       for n <- (length(steps) - 1)..1//-1,
-          key = steps |> Enum.take(n) |> Views.canonical_read() |> elem(0),
+          key = general |> Enum.take(n) |> Views.canonical_read(),
           dependent <-
-            Enum.map(Map.get(index, key, []), &Views.place_indexes(&1, key, indexes)) ++
+            Enum.map(Map.get(index, key, []), &Views.place_dependent(&1, key, steps)) ++
               for(
                 {^key, target} <- checks,
                 target != key or String.contains?(target, "[]"),
@@ -285,7 +276,7 @@ defmodule FeaturevisorSchemas.Handle do
       for key <- Map.keys(index) |> Enum.sort(),
           within.(key),
           dependent <- index[key],
-          do: Views.place_indexes(dependent, key, indexes)
+          do: Views.place_dependent(dependent, key, steps)
 
     inner =
       inner ++
@@ -300,6 +291,13 @@ defmodule FeaturevisorSchemas.Handle do
 
     Enum.uniq(placed ++ checked ++ Enum.filter(around, outside) ++ Enum.filter(inner, outside))
   end
+
+  defp dependents_index(%__MODULE__{steps: []} = handle) do
+    store = store(handle)
+    Store.dependents(store, handle.key, Store.entry(store, handle.key))
+  end
+
+  defp dependents_index(handle), do: Views.dependents_of(written(handle), store(handle))
 
   # The node as the datafile holds it, whose every mutation and issue says what its rules read.
   defp written(handle) do
@@ -564,10 +562,11 @@ defmodule FeaturevisorSchemas.Handle do
 
     own =
       Enum.reduce(keys, %{}, fn key, values ->
-        keep(handle, values, key, Values.own(given, key), above, written)
+        keep(handle, values, key, Values.own(given, key), {above, written}, true)
       end)
 
-    # Any other key is one the schema allows, or one it would refuse the whole form for.
+    # Any other key is one the schema allows, or one it would refuse the whole form for. Somebody
+    # added it, so it stays whatever it holds.
     values =
       if is_map(given) and Derived.allows_other_keys?(node, store),
         do:
@@ -575,21 +574,23 @@ defmodule FeaturevisorSchemas.Handle do
           |> Map.keys()
           |> Enum.reject(&(&1 in keys))
           |> Enum.reduce(own, fn key, values ->
-            keep(handle, values, key, given[key], above, written)
+            keep(handle, values, key, given[key], {above, written}, false)
           end),
         else: own
 
     if is_map(given) or (not optional and map_size(values) > 0), do: values, else: :undefined
   end
 
-  defp keep(handle, values, key, value, above, written) do
+  # `listed` is whether the key is one `properties` lists, which alone can be left out as an
+  # untouched group.
+  defp keep(handle, values, key, value, {above, written}, listed) do
     # An object nothing was saved for starts only where the object around it requires it.
     found =
       if is_nil(value) do
         :undefined
       else
         field = child(handle, key)
-        optional = not constraints(field).required
+        optional = listed and not constraints(field).required
 
         # An optional object saved with no value, as a form keeps an untouched group, starts as
         # one nothing was saved for, as validating reads it as absent.
@@ -1171,6 +1172,7 @@ defmodule FeaturevisorSchemas.Handle do
             value: read,
             input: if(root_view?(handle), do: values, else: read),
             list_title: field.list_title,
+            open_key: open_key(steps, field.mpath),
             whole: whole_of(handle, root, placed, inside, values, own, run)
           }
 
@@ -1249,6 +1251,11 @@ defmodule FeaturevisorSchemas.Handle do
     end)
   end
 
+  # The key of an open object's value, where the steps end at one.
+  defp open_key(steps, mpath) do
+    with {:key, key} <- List.last(steps), "*" <- List.last(mpath), do: key, else: (_ -> nil)
+  end
+
   # An item without a title of its own takes its list's, which a field's handle for it reads here.
   defp item_title(field, store),
     do: if(Engine.title_of(field.node, store) == nil, do: field.list_title)
@@ -1302,16 +1309,7 @@ defmodule FeaturevisorSchemas.Handle do
           at = Engine.position([], located.lookup, located.around)
 
           # A value of an open object carries its key in its issues, as validating the whole value does.
-          at =
-            case List.last(handle.steps) do
-              {:key, key} when is_binary(key) ->
-                if List.last(located.lookup.mpath) == "*",
-                  do: Map.put(at, :value_key, key),
-                  else: at
-
-              _ ->
-                at
-            end
+          at = Map.put(at, :value_key, located.open_key)
 
           Engine.validate_node(located.node, located.value, run, at)
       end
@@ -1598,20 +1596,18 @@ defmodule FeaturevisorSchemas.Handle do
     start = Map.put(located.lookup, :list_title, located.list_title)
     walk = %{value: located.value, from: 0, adjust: Views.adjuster(run.match)}
 
-    lookup =
-      case Store.locate(store, located.node, Paths.steps_of(path), start, walk) do
+    steps = Paths.steps_of(path)
+
+    {lookup, open_key} =
+      case Store.locate(store, located.node, steps, start, walk) do
         nil ->
-          Messages.lookup(
-            located.lookup.mpath ++ Enum.map(path, &to_string/1),
-            located.lookup.scopes
-          )
+          mpath = located.lookup.mpath ++ Enum.map(path, &to_string/1)
+          {Messages.lookup(mpath, located.lookup.scopes), nil}
 
         field ->
-          Messages.lookup(
-            field.mpath,
-            field.scopes,
-            Engine.title_of(field.node, store) || field.list_title
-          )
+          title = Engine.title_of(field.node, store) || field.list_title
+          open_key = if path == [], do: located.open_key, else: open_key(steps, field.mpath)
+          {Messages.lookup(field.mpath, field.scopes, title), open_key}
       end
 
     # What a refinement that failed gave for its message, never over `refine` or `title`.
@@ -1628,7 +1624,8 @@ defmodule FeaturevisorSchemas.Handle do
     own = if code == "refineError", do: nil, else: check.message
     reporting = %{run | issues: []}
 
-    reported = Engine.report(reporting, Engine.position(path, lookup), code, params, own)
+    at = Map.put(Engine.position(path, lookup), :value_key, open_key)
+    reported = Engine.report(reporting, at, code, params, own)
     Engine.translate(reported, length(reported.issues)).issues
   end
 

@@ -370,7 +370,7 @@ defmodule FeaturevisorSchemas.FormData do
   defp rules_for(node, value, store, adjust, depth) do
     current = adjust.(node, value)
 
-    if is_map(current) and depth <= 128 do
+    if is_map(current) and depth <= Values.max_reference_depth() do
       next =
         if is_binary(current["schema"]),
           do: Engine.reference_of(current, store),
