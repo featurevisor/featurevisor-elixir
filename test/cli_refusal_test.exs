@@ -67,8 +67,29 @@ defmodule Featurevisor.CLIRefusalTest do
       %{"path" => [], "message" => "The spec is refused"}
     ]
 
+    # The first case has refusals of its own, and the second none, so it has the spec's.
+    refused = spec("refused", "tests/segments/paidMatrix.spec.yml", %{"refusal" => refusal})
+
+    own = [
+      %{
+        "path" => ["assertions", 0, "description"],
+        "message" => "Unknown matrix value \"row.plan\""
+      }
+    ]
+
+    refused =
+      refused
+      |> put_in(["assertions", Access.at(0), "_case", "refusal"], own)
+      |> update_in(["assertions"], fn [first] ->
+        [
+          first,
+          put_in(first, ["_case", "id"], "second")
+          |> update_in(["_case"], &Map.delete(&1, "refusal"))
+        ]
+      end)
+
     tests = [
-      spec("refused", "tests/segments/paidMatrix.spec.yml", %{"refusal" => refusal}),
+      refused,
       put_in(
         spec("fine", "tests/segments/fine.spec.yml"),
         ["assertions", Access.at(0), "description"],
@@ -95,14 +116,21 @@ defmodule Featurevisor.CLIRefusalTest do
 
     report = Jason.decode!(output)
     assert report["passed"] == false
-    assert report["summary"]["entityAssertions"] == %{"failed" => 1, "passed" => 1}
+    assert report["summary"]["entityAssertions"] == %{"failed" => 2, "passed" => 1}
 
     refused =
       Enum.find(report["results"], &(&1["source"] == "tests/segments/paidMatrix.spec.yml"))
 
     assert refused["passed"] == false
 
-    assert Enum.map(hd(refused["cases"])["errors"], & &1["message"]) == [
+    [first, second] = refused["cases"]
+
+    # A case has the refusals of its own, and the spec's where it has none.
+    assert Enum.map(first["errors"], & &1["message"]) == [
+             "tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value \"row.plan\""
+           ]
+
+    assert Enum.map(second["errors"], & &1["message"]) == [
              "tests/segments/paidMatrix.spec.yml, assertions.0.description: Unknown matrix value \"row.plan\"",
              "tests/segments/paidMatrix.spec.yml: The spec is refused"
            ]

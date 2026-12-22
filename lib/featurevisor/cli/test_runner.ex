@@ -37,7 +37,8 @@ defmodule Featurevisor.CLI.TestRunner do
   @lists_schema_specs {__MODULE__, :lists_schema_specs}
   # The schemas package, which the featurevisor app does not depend on: its own CLI
   # bundles it, so it is looked for at run time.
-  @compile {:no_warn_undefined, [FeaturevisorSchemas, FeaturevisorSchemas.Handle]}
+  @compile {:no_warn_undefined,
+            [FeaturevisorSchemas, FeaturevisorSchemas.Handle, FeaturevisorSchemas.Paths]}
 
   defp validate_patterns(options) do
     Enum.reduce_while(
@@ -395,7 +396,15 @@ defmodule Featurevisor.CLI.TestRunner do
             "context" => if(is_map(assertion["context"]), do: assertion["context"], else: %{}),
             "matrixValues" => case_metadata.matrix_values,
             "passed" => false,
-            "errors" => Enum.map(refusal, &%{"message" => &1}),
+            # The refusals of the case's own, or the spec's where it has none.
+            "errors" =>
+              Enum.map(
+                case refusal_messages(metadata.source, assertion["_case"]["refusal"]) do
+                  [] -> refusal
+                  own -> own
+                end,
+                &%{"message" => &1}
+              ),
             "rerun" => %{"command" => "./featurevisor", "args" => rerun_args}
           }
         end
@@ -1804,18 +1813,21 @@ defmodule Featurevisor.CLI.TestRunner do
     if is_integer(last) do
       %{}
     else
+      # A field is reached by walking keys and indexes, never by joining them with dots.
       parent =
-        if length(path) > 1,
-          do:
-            FeaturevisorSchemas.Handle.field(
-              view,
-              path |> Enum.drop(-1) |> Enum.map_join(".", &to_string/1)
-            ),
-          else: view
+        path
+        |> Enum.drop(-1)
+        |> Enum.reduce(view, fn
+          part, handle when is_integer(part) -> FeaturevisorSchemas.Handle.field(handle, part)
+          part, handle -> FeaturevisorSchemas.Handle.child(handle, to_string(part))
+        end)
 
       with "object" <- FeaturevisorSchemas.Handle.render_as(parent),
            {:ok, found} <-
-             Map.fetch(FeaturevisorSchemas.Handle.field_constraints(parent), to_string(last)) do
+             Map.fetch(
+               FeaturevisorSchemas.Handle.field_constraints(parent),
+               FeaturevisorSchemas.Paths.join_key("", to_string(last))
+             ) do
         constraints_map(found)
       else
         _ -> %{}
