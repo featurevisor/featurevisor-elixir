@@ -493,7 +493,7 @@ defmodule Featurevisor.Conditions do
 
       case DateTime.from_iso8601(normalized) do
         {:ok, date, _offset} -> bounded_date(date)
-        error -> error
+        _ -> :error
       end
     else
       :error
