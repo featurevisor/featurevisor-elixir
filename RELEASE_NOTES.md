@@ -31,6 +31,24 @@ API changes of the schemas package, new in this release:
 - `Handle.searchable?/1` is `Handle.can_search?/1`, with no alias, and `FieldConstraints.step` is typed as a number like `min` and `max`.
 - A schema key the datafile does not have leaves nothing behind per key beyond the bounded record of diagnostics already told.
 
+Round 1 of the schemas tutorial loop, new in this release:
+
+- A module's API has `find_unsupported_condition/2`, the first construct in conditions the SDK does not know, in words, or `nil`. It is an addition, and nothing else in the SDK changes. A schema node whose mutations' or issues' conditions hold such a construct fails the value with `refineError` and `schema_keyword_unsupported` with `keyword: "conditions"` and the `construct`, where such conditions did not match.
+- A mutation whose operation reaches nothing, such as a `set` under a field that is not there, an `append` to a list that is not there or a `remove` past a list's end, fails the value closed with `refineError` at the node and one `schema_mutation_error`, where it was applied as the SDK applies a variable's. Operations apply in order, and a `set` may add a key or an item at a list's end.
+- A field's handle from a view runs the `issues` entries of the objects around it whose `path` is the field or lies inside it, judged on the view's whole input with the value in the field's place. `with_input` on a field of a view keeps the view's whole input and places the value at the field, and a field a view starts at is never excluded by what is around it.
+- A handle outside a view applies the mutations whose conditions read no input, answered with the instance's context.
+- `from_form_data/3` takes `context:` and, where the schema has mutations, reads again under a view of what it read, up to ten times. Rows come in index order from 0 and every row posted stays, an empty item named by its index is an empty string, an `integer` reads a sign and digits and a `number` a decimal, names through `__proto__`, `prototype` or `constructor` are left out, and a key quoted in brackets is one key.
+- `starting_values` never starts an object its parent does not require from defaults alone, and reading treats an optional object that holds no value once read as absent. A field inside such an object has the object's own fields among its dependents.
+- A required key of an open object is worded by its own key in `messages` and its values by `"*"`, in whole validation and in a field's handle alike, and a form's messages win.
+- `progress` counts fields that take a value, never an object, an empty list is missing, and a value that is no longer a choice is missing.
+- `FieldConstraints` has `min_items` and `max_items` for a list, and an item without a title takes its list's in its issues and `params["title"]`.
+- An `enum` issue of a list of consts names the mutation that changed one of its branches.
+- A check answers `true`, `false` or `{:invalid, params}`, whose params join its issue's and fill its message, never over `refine` or `title`. Checks that reach one place run in order, lookups first, and stop at the first that fails. A check's issue on a field only a mutation adds has that field's title.
+- `reads` and `dependents` include what checks and option sources name in their `reads`, each such read listing the check's field among its dependents.
+- `version` is the schema's hash and a digest of what its rules read outside the value in the handle's context, not the context itself, so a context change nothing reads keeps it.
+- `get/3`, and a call's options, refuse an option they do not take with an `ArgumentError` that names the shape, since ignoring a misplaced context could turn a server's rules off.
+- Schema specs of the CLI take `expectedExcluded`, and `expectedConstraints` may name `minItems` and `maxItems`.
+
 Aligned with JavaScript's package, new in this release. The schemas package is experimental, so these breaking changes of its names take JavaScript's, and the SDK itself does not change:
 
 - `FeaturevisorSchemas.ValidationError` is `FeaturevisorSchemas.Error`, and it has `flattened`, the issues by field, filled when it is raised, beside `schema` and `issues`.

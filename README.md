@@ -649,6 +649,7 @@ A package, such as [schemas](#schemas), reads the datafile through the API `setu
 
 - `api.get_entry.(section, key)` returns an entry of a section, a top level key besides Featurevisor's own whose value is an object, such as `schemas`, or `nil`, and `api.get_entry_keys.(section)` lists a section's keys.
 - `api.match_conditions.(conditions, context, type: type, key: key, readers: readers)` answers the package's own conditions with the instance's engine, segments and feature leaves included. `context` is merged over the instance's. `type:` and `key:` name the package's entry, `type` falling back to the module's name, as `dependency_of` and as `condition_unsupported`'s `entityType` and `entityKey`. Readers answer leaves only the package knows, such as `input`, with `{:ok, value}`, or `:error` for no value, and may be named by text or atoms. [`valueFrom`](https://featurevisor.com/docs/conditions/#compare-with-another-value) reads either side from them, `%{"input" => "email"}`, or from the context and variables as any comparison does, so an attribute compares with a field, and a field with a global variable. A condition that cannot be answered does not match and reports `condition_match_error` or `evaluation_error`, and one the SDK does not know reports `condition_unsupported`. Conditions given as JSON text, as Core writes them, are parsed and checked once per text, up to 1,000 texts per datafile, after which the cache starts over. Conditions given as maps or lists are checked on each call.
+- `api.find_unsupported_condition.(conditions, readers: readers)` answers the first construct in conditions that neither this SDK nor the readers know, such as an operator from a newer release, in words, or `nil`, and reports nothing. `match_conditions` answers such conditions as not matching, so a package whose conditions tighten what it accepts asks this first, to fail closed instead. Conditions given as JSON text are parsed, and text that is no JSON, such as a segment key, holds none.
 - `api.evaluate.(%{type: type, key: key, context: context}, fn scope -> ... end)` answers for the package's own entry as a getter evaluates a flag. Every module's `before_evaluation` runs first, with `type` and `key` naming the entry, and the conditions the function answers with `Featurevisor.PackageEvaluationScope.match_conditions(scope, conditions, readers)` read the context the modules leave, in one dependency session. The function answers `%{reason: reason, details: details}`, the reason as text, and the `Featurevisor.Evaluation` built from it, with the request's type and key, goes through `after_evaluation` and is observed. Build the package's result from the evaluation that comes back. To fail, raise: a raise, throw or exit in any phase, an answer of `"error"`, or a condition that cannot be answered gives reason `:error` with one `evaluation_error`, and once a condition has failed every later one raises it again, so the function can never answer in part. An answer without a reason as text fails with an error naming `read`.
 - `api.read.(request, fn scope -> ... end)` reads the entry the same way without answering for it, such as for a field's description, and returns the function's result as it is. No `after_evaluation` runs, nothing is observed, and a condition that cannot be answered fails only itself. A `before_evaluation` that fails reports `evaluation_error` and the read goes on with the options it began with. Its diagnostics reach every subscriber, the reading module's own included. It was named `evaluate` before.
 
@@ -739,7 +740,7 @@ Every `FeaturevisorSchemas.Issue` has a `message`, a `path` of object keys and l
 }
 ```
 
-Validation reports every issue it finds, so a form can mark every field at once. This message is the schema's own, from its [messages](https://featurevisor.com/docs/schemas/#word-the-issues). An issue the schema does not word has a default message in English. It names the path and what it found, such as `Value at "displayName" must be at most 40 characters long (got 41).`, or the field's [title](https://featurevisor.com/docs/schemas/annotations/#title-the-fields) where it has one, `Display name must be at most 40 characters long.`, with the title in `params["title"]` too. An issue whose rule a [mutation](https://featurevisor.com/docs/schemas/mutations/) set names that in `mutation`.
+Validation reports every issue it finds, so a form can mark every field at once. This message is the schema's own, from its [messages](https://featurevisor.com/docs/schemas/#word-the-issues). An issue the schema does not word has a default message in English. It names the path and what it found, such as `Value at "displayName" must be at most 40 characters long (got 41).`, or the field's [title](https://featurevisor.com/docs/schemas/annotations/#title-the-fields) where it has one, `Display name must be at most 40 characters long.`, with the title in `params["title"]` too. A list's item without a title of its own takes its list's, the nearest list's where lists nest, and a row's own fields keep their own, or none. An issue whose rule a [mutation](https://featurevisor.com/docs/schemas/mutations/) set names that in `mutation`.
 
 | Code                                   | Raised when                                                                                | Params                                                                                              |
 | -------------------------------------- | ------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------- |
@@ -863,7 +864,7 @@ FeaturevisorSchemas.FieldConstraints.attributes(constraints)
 - `min_length` and `max_length`, from the same rules on a string
 - `min` and `max`, from a number's limits, so an `integer` with `exclusiveMinimum: 0` has `min: 1`
 - `step`, for an `integer`: its `multipleOf`, or 1. A `number` has none, and a number input without one refuses `1.2`, so write `step="any"` before the constraints
-- `multiple`, for a list, such as a multiple select
+- `multiple`, for a list, such as a multiple select, with its `min_items` and `max_items` where it has them, so a form can stop adding rows at the limit and count them
 
 An input left empty fails only some fields. A nullable field reads it as `nil`, an unchecked box as `false` and a list with nothing chosen as `[]`, so those leave `required` out. `pattern` is left out too, since browsers compile patterns their own way, and validation still checks it.
 
@@ -934,7 +935,7 @@ Handle.starting_values(sign_up, %{"id" => 7, "displayName" => "Ada", "accountTyp
 - A default follows the [mutations](https://featurevisor.com/docs/schemas/mutations/) that match, in the context and for the values the form starts with. Pass `context: context` third for another context.
 - `Handle.starting_values(Handle.field(sign_up, "invites[]"))` is what a new row of a list starts with.
 
-It checks nothing and changes nothing you give it. Before the datafile has arrived it gives `%{}`.
+An object the object around it does not require, and nothing was saved for, is left out even where defaults inside it would fill it, so an optional group starts only from a saved record, and its own handle starts with its defaults. It checks nothing and changes nothing you give it. Before the datafile has arrived it gives `%{}`.
 
 ### Follow the values typed so far
 
@@ -953,7 +954,11 @@ values = %{
 # true
 ```
 
-Every function follows the input, at every depth: `constraints`, `options`, `render_as`, `annotations`, `fields` and `field`. Make one where you render rather than keeping one. A view follows the instance's context too, so after `Featurevisor.set_context(f, %{"plan" => "paid"})` its constraints give the display name `max_length: 80`, from the `longerNames` mutation. `Handle.reads/1` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `["accountType", "country", "confirmEmail", "email", "displayName", "invites[].admin"]`.
+A handle outside a view applies the mutations whose conditions read no input, answered with the instance's context, so a rollout's or a country's rules show without one. Those that read the input apply only in a view.
+
+Every function follows the input, at every depth: `constraints`, `options`, `render_as`, `annotations`, `fields` and `field`. Make one where you render rather than keeping one. A view follows the instance's context too, so after `Featurevisor.set_context(f, %{"plan" => "paid"})` its constraints give the display name `max_length: 80`, from the `longerNames` mutation. `Handle.reads/1` lists the fields that the conditions of a handle's mutations and issues read, so a form can render again only when one of them changes. For `signUp`, that is `["accountType", "country", "confirmEmail", "email", "displayName", "invites[].admin"]`. On the schema's handle it lists what a [check in code](#check-in-code) or an option source names in its `reads` too.
+
+`Handle.with_input/3` on a field of a view keeps the view's whole input and replaces only that field's value, so the mutations of the objects around it still read the rest. A billing address that applies once billing differs from shipping then stays in play. A field's handle from a view validates its value in that place: its own rules, then the `issues` entries of the objects above it whose `path` is the field or lies inside it, judged on the view's whole input with the value in the field's place and reporting at a path that starts at the field. A field's handle outside a view runs only its own node's entries, since it has no input to judge the others on.
 
 ### Leave out what does not apply
 
@@ -975,13 +980,13 @@ Handle.payload(view)
 # %{"email" => "user-1@example.com", "displayName" => "Ada", "accountType" => "personal"}
 ```
 
-`payload` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft, or a form library that submits its own copy of the values. It is `nil` outside a view, for a field the input leaves out, and for an input of `nil` itself, as Elixir has one `nil` for JavaScript's `undefined` and `null`. Where those differ for you, read the input you gave.
+An optional object that holds no value once read is not there, so an optional group nobody filled in asks for none of its fields. A value that is `false` or `0` is a value, and a list's rows and an open object's values are never absent. `payload` also leaves out what is empty and trims what the schema trims, and the fields of a variant the input has not chosen. It validates nothing, so it suits a draft, or a form library that submits its own copy of the values. It is `nil` outside a view, for a field the input leaves out, and for an input of `nil` itself, as Elixir has one `nil` for JavaScript's `undefined` and `null`. Where those differ for you, read the input you gave.
 
 To send or store a value, use what `validate` returns, which leaves out the same and passed every rule, as [Send what was checked](https://featurevisor.com/docs/schemas/#send-what-was-checked) explains. Nothing checks an excluded field, and a request can hold anything in one, so never store the body itself.
 
 ### Show what is left
 
-`Handle.progress/1` lists every field required now, and those of them without a value, for "2 of 6 filled" or a list of what is missing. It follows the values, inside the objects and rows they hold, and validates nothing:
+`Handle.progress/1` lists every field required now that takes a value, never an object, whose own required fields count instead whether it holds a value yet or not, and those of them without a value, an empty list or a value that is no longer one of the field's choices, for "2 of 6 filled" or a list of what is missing. It follows the values, inside the objects and rows they hold, and validates nothing:
 
 ```elixir
 sign_up |> Handle.with_input(%{"accountType" => "business", "displayName" => "Ada"}) |> Handle.progress()
@@ -1003,7 +1008,9 @@ Handle.dependents(sign_up, "email")           # ["confirmEmail", "displayName"]
 Handle.dependents(sign_up, "invites.2.admin") # ["invites.2.name"]
 ```
 
-The rules can change while a form is open too. `Handle.version/1` changes when the same value could validate otherwise: with a datafile that changes the schema, and with the context or the sticky values its rules read, such as a limit your application fetched late. Validate again when it does, or listen with `Handle.subscribe/2`, which calls back for each of them:
+A field inside an object held by a field in `properties`, at any depth, has that object's own fields among its dependents, since it decides whether the object holds a value and so whether they are asked for. What a check in code or an option source names in its `reads` has the field that check or source is for among its dependents, with a row's index placed.
+
+The rules can change while a form is open too. `Handle.version/1` is the schema's hash and, when its rules read anything but the value, a digest of what they read answers in the handle's context, so it changes with a datafile that changes the schema, and with a context or sticky value only when one of those answers does, such as a limit your application fetched late. A language switch nothing reads keeps it, and it holds no attribute's value in clear. Validate again when it does, or listen with `Handle.subscribe/2`, which calls back for each of them:
 
 ```elixir
 before = Handle.version(sign_up)
@@ -1046,7 +1053,7 @@ leaderboard = [
 leaderboard_sign_up = FeaturevisorSchemas.get(s, "signUp", leaderboard)
 ```
 
-A key that holds a map is a field's path, as [`field`](#get-a-handle) reads one, so `"address.city" => %{"required" => "Which city?"}` words the same field as `"address" => %{"city" => %{"required" => "Which city?"}}`, and an item is `[]` at any index. A key that holds text or a function is an issue code. Keys can be atoms or text.
+A key an open object requires is worded by its own key in `messages`, and its values by `"*"`, the same in the whole value and in a field's handle, and a form's messages in that shape win over the schema's. A key that holds a map is a field's path, as [`field`](#get-a-handle) reads one, so `"address.city" => %{"required" => "Which city?"}` words the same field as `"address" => %{"city" => %{"required" => "Which city?"}}`, and an item is `[]` at any index. A key that holds text or a function is an issue code. Keys can be atoms or text.
 
 For each issue, the first of these that words it wins:
 
@@ -1099,7 +1106,8 @@ Handle.validate(sign_up, value)
 - It runs after the schema's rules, and only when nothing at or inside its path has an issue already, so a name that is too short never reaches your database.
 - Without a `path`, the check gets the whole value, and runs only when the value has no issue at all. `reads` names other fields whose issues hold it back too, such as `["items"]` for a check of an order's total.
 - Its issue has `code` `"refine"` and `params` with `"refine"` set to `"nameAvailable"`, with the field's title. A check that returns `{:error, reason}`, raises or exits gives `refineError`, and validation fails closed, with a [`schema_check_error`](#when-validation-fails-closed) diagnostic that carries the error.
-- Checks run in order, in the calling process. Validation is synchronous, so a check that waits on a service holds the caller.
+- A check passes with `true` and fails with `false` or `{:invalid, params}`, whose params join its issue's and fill its message, never over `refine` or `title`: `{:invalid, %{slug: "ada"}}` fills `{slug}`.
+- Checks run in order, lookups first, and the checks that reach one place stop at the first that fails, so a typo the first finds is never sent to the service the next asks. Validation is synchronous, in the calling process, so a check that waits on a service holds the caller.
 
 What a handle checks is fixed when it is created. A check runs once for every row or value its path reaches, one after another, so a list of 1,000 rows calls it 1,000 times. A check that calls a service can keep its answers by value. On a server, give the same key its own `check`, such as a database lookup, so its issue matches the browser's.
 
@@ -1151,23 +1159,25 @@ value = Handle.from_form_data(sign_up, body)
 result = Handle.validate(sign_up, value)
 ```
 
-The body is read as `URLSearchParams` reads it: a plus is a space, a bad escape stays as written, bytes that are not UTF-8 read as U+FFFD, and an empty piece such as the one in `a=1&&b` names no field. Anything else, such as a map, raises an `ArgumentError` that says what it takes. Plug's `params` already parse brackets into nested maps, and a map has lost the order of its names, so read the body again, or build the list yourself. The last of a name given twice wins for a field that is no list, which is why the order matters.
+Pass `context: context` for the mutations that match in it. Where the schema has mutations, the data is read again under a view of what it read, up to ten times, so the fields a mutation brings, such as a variant it appends, are read too. The body is read as `URLSearchParams` reads it: a plus is a space, a bad escape stays as written, bytes that are not UTF-8 read as U+FFFD, and an empty piece such as the one in `a=1&&b` names no field. Anything else, such as a map, raises an `ArgumentError` that says what it takes. Plug's `params` already parse brackets into nested maps, and a map has lost the order of its names, so read the body again, or build the list yourself. The last of a name given twice wins for a field that is no list, which is why the order matters.
 
 | Form data                                      | Value                                    |
 | ---------------------------------------------- | ---------------------------------------- |
 | Names such as `address.city` or `items.0.name` | Nested maps and lists                    |
 | A name given several times, or `tags[]`        | A list, for a list field                 |
-| An empty string                                | Missing, or `nil` for a nullable field   |
-| An `integer` or `number` field                 | The number its text spells, or the text  |
+| An empty string                                | Missing, or `nil` for a nullable field, and `""` for a list item named by its index |
+| An `integer` field                             | The number, for a sign and digits, or the text, such as `55.000` or `1e3` |
+| A `number` field                               | The number, for a decimal with a point and an exponent, or the text |
 | A number too large to hold, such as an ID      | The text, which the field's type refuses |
 | `on` or `true` in a `boolean` field            | `true`                                   |
 | `false`, or a box left unchecked               | `false`, as a checkbox sends nothing     |
 | A name the schema does not describe            | Left out, such as a submit button's      |
 | A required list with nothing chosen            | `[]`, as a multiple select sends nothing |
-| A row of maps with every input empty           | `%{}`, so later rows keep their indices  |
-| An index not below the number of entries       | Left out                                 |
+| A row of maps with every input empty           | `%{}`, so every row posted stays         |
+| A name with a `__proto__`, `prototype` or `constructor` step | Left out                   |
+| A key quoted in brackets, `labels["member.joined"]` | One key, as `field` takes it       |
 
-Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. An index must be below the number of entries the form data holds. A form of three entries that names `invites.5000.email` reads no such row, so one field cannot build a list of thousands.
+Unchecked boxes and empty required lists read this way at every depth, even inside an object no input names. An optional object no input names is filled in only when that is all it requires, so an optional address that needs a city stays absent rather than failing. Text a field cannot take, such as `yes` for a boolean, stays text, and validation reports its `type`. A list's rows come in index order and are numbered from 0, so a form that removed a row reads the rest in order and a far index is one row. Rows that `[]` or a name given again add come after them, in the order posted. Every row posted stays, so rows are never more than the names posted.
 
 ### Validate on the server
 
@@ -1228,12 +1238,12 @@ A schema that fails values closed says why with an `:error` [diagnostic](#diagno
 | ---------------------------- | ------------------------------------------------------------------------------------------------------------------------------------- |
 | `schema_not_found`           | A key the datafile does not have is validated, at `:warn`                                                                             |
 | `schema_pattern_unsupported` | A pattern does not compile                                                                                                            |
-| `schema_mutation_error`      | A mutation cannot be applied, with the error in `original_error`                                                                      |
+| `schema_mutation_error`      | A mutation cannot be applied or reaches nothing, with the error in `original_error`                                                                      |
 | `schema_reference_depth`     | A value nests a schema's references to itself more than 128 deep                                                                      |
 | `schema_check_error`         | A [check in code](#check-in-code) or a lookup fails, with its error                                                                   |
 | `schema_read_missing`        | A [limit read from elsewhere](https://featurevisor.com/docs/schemas/mutations/#read-limits-from-elsewhere) has no value, and no `ifMissing` |
 | `schema_read_invalid`        | A limit reads a value it cannot use, such as text for a `maximum`                                                                     |
-| `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know                                                         |
+| `schema_keyword_unsupported` | The schema has a rule or a `format` this release of the package does not know, or conditions with a construct the SDK does not read, with `keyword: "conditions"` and the construct in `details`                                                         |
 | `schema_read_skipped`        | `ifMissing: skip` let a value pass without its limit, at `:debug`                                                                     |
 
 Each but the last fails the value closed, with the issue [Read the issues](#read-the-issues) lists for it. They are reported once until the next datafile, for each schema and what went wrong in it, and `schema_read_skipped` every time, so telemetry can count what passed without its limit. `schema_check_error` has `schemaKey`, `check`, the check's key, and `path`, the check's path as written or an empty string, in its `details`.
@@ -1357,6 +1367,8 @@ Useful test options:
 - `--json --pretty` produces an indented JSON report.
 - `--coverage` reports observed rule and override selections. `--uncovered` lists features and global variables without associated specs.
 - `--only-failures`, `--quiet`, `--verbose` and `--show-datafile` control diagnostic output.
+
+Schema specs may expect the fields a view leaves out with `expectedExcluded`, a list of paths compared as a set, and a list's `minItems` and `maxItems` with `expectedConstraints`, where only the members a spec names are compared. A spec that lint refuses stops the run, with each refusal at its file and path, since the listing the runner reads refuses it too.
 
 Segment owners and checks evaluate through ordinary SDK gates with the selected environment, Target, fixed bucket, effective context and sticky state. Selected compiled Target segments remain authoritative. The execution protocol restores missing definitions from its compiled transitive `_segments` map. Attribute only segment chains can run without an environment, while dependent segments require the selected datafile. Check references are preflighted transitively before any getter runs. Synthetic segment helper features are excluded from coverage.
 
