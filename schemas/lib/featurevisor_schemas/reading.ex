@@ -21,7 +21,7 @@ defmodule FeaturevisorSchemas.Reading do
   # A reading is a value threaded through its calls: what it read of each value under each
   # reference, and the branch that took a value under a oneOf.
 
-  alias FeaturevisorSchemas.{Engine, Values, Variants, Views}
+  alias FeaturevisorSchemas.{Derived, Engine, Values, Variants, Views}
 
   @max_reference_depth 128
 
@@ -233,10 +233,10 @@ defmodule FeaturevisorSchemas.Reading do
 
     :maps.fold(
       fn key, given, {copy, reading} ->
-        field = field_of(properties, node, key)
+        {field, own} = field_of(properties, node, key)
 
         if is_map(field),
-          do: field(reading, field, key, given, copy, depth),
+          do: field(reading, {node, value}, {field, own}, key, given, copy, depth),
           else: {copy, reading}
       end,
       {value, reading},
@@ -246,12 +246,12 @@ defmodule FeaturevisorSchemas.Reading do
 
   defp field_of(properties, node, key) do
     case properties && :maps.find(key, properties) do
-      {:ok, field} -> field
-      _ -> Map.get(node, "additionalProperties")
+      {:ok, field} -> {field, true}
+      _ -> {Map.get(node, "additionalProperties"), false}
     end
   end
 
-  defp field(reading, field, key, given, copy, depth) do
+  defp field(reading, {node, value}, {field, own}, key, given, copy, depth) do
     absent =
       excluded?(field) or
         (blank?(given) and
@@ -261,7 +261,35 @@ defmodule FeaturevisorSchemas.Reading do
       {Map.delete(copy, key), reading}
     else
       {found, reading} = read_at(reading, field, given, depth)
-      {if(found == given, do: copy, else: Map.put(copy, key, found)), reading}
+
+      # An optional object left with no values, as a form's untouched group is, is not there.
+      if own and found == %{} and holds_object?(field, reading.store) and
+           not List.keymember?(Engine.required_keys(node, value), key, 0) do
+        {Map.delete(copy, key), reading}
+      else
+        {if(found == given, do: copy, else: Map.put(copy, key, found)), reading}
+      end
+    end
+  end
+
+  # Whether a field holds an object: its own, a schema's it references, a nullable one's, or one
+  # with variants.
+  def holds_object?(field, store) do
+    case Engine.resolve_node(field, store) do
+      nil ->
+        false
+
+      node ->
+        Derived.object_node?(node) or Variants.variants_of(node, store) != nil or
+          Derived.object_node?(Derived.non_null_branch(node, store))
+    end
+  end
+
+  # Whether a node has a field that holds an object, which is absent when it is left with no values.
+  defp object_field?(node, store) do
+    case Values.map(node, "properties") do
+      nil -> false
+      properties -> Enum.any?(properties, fn {_key, field} -> holds_object?(field, store) end)
     end
   end
 
@@ -269,7 +297,7 @@ defmodule FeaturevisorSchemas.Reading do
   # mutation matches, so a schema that never does costs nothing more.
   def reads_input?(node, store) do
     Views.some_node?(node, store, fn each ->
-      differently?(each) or Variants.variants_of(each, store) != nil or
+      differently?(each) or object_field?(each, store) or Variants.variants_of(each, store) != nil or
         Enum.any?(Views.writes_of(each, store), &holds?(&1.written.part))
     end)
   end

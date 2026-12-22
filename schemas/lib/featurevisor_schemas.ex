@@ -102,7 +102,26 @@ defmodule FeaturevisorSchemas do
   """
   @spec get(t(), String.t(), keyword()) :: Handle.t()
   def get(%__MODULE__{} = schemas, key, options \\ []),
-    do: Handle.new(schemas, key, Map.new(options))
+    do: Handle.new(schemas, key, handle_options(options))
+
+  @handle_options [:messages, :refine, :option_sources]
+
+  # A handle's options are messages, refinements and option sources, and nothing else, so a
+  # misspelt one, or a context passed here, is told rather than ignored.
+  defp handle_options(options) do
+    options = Map.new(options)
+
+    case Map.keys(options) -- @handle_options do
+      [] ->
+        options
+
+      unknown ->
+        raise ArgumentError,
+              "A handle takes the options #{inspect(@handle_options)}, and not " <>
+                "#{inspect(unknown)}. A context is given to validate, with_input or " <>
+                "starting_values as context: context."
+    end
+  end
 
   @doc """
   Validates a value: `{:ok, value}` when it passes, or `{:error, issues}`.

@@ -114,7 +114,7 @@ defmodule FeaturevisorSchemas.FieldConstraints do
   @moduledoc """
   The HTML validation attributes a field's rules imply, nil where the rules set none. It encodes
   with Jason as JavaScript's `FieldConstraints`: `required`, `minLength`, `maxLength`, `min`,
-  `max`, `step` and `multiple`, leaving out what is unset.
+  `max`, `step`, `multiple`, `minItems` and `maxItems`, leaving out what is unset.
   """
   defstruct required: false,
             min_length: nil,
@@ -122,7 +122,9 @@ defmodule FeaturevisorSchemas.FieldConstraints do
             min: nil,
             max: nil,
             step: nil,
-            multiple: false
+            multiple: false,
+            min_items: nil,
+            max_items: nil
 
   @type t :: %__MODULE__{
           required: boolean(),
@@ -131,7 +133,9 @@ defmodule FeaturevisorSchemas.FieldConstraints do
           min: number() | nil,
           max: number() | nil,
           step: number() | nil,
-          multiple: boolean()
+          multiple: boolean(),
+          min_items: non_neg_integer() | nil,
+          max_items: non_neg_integer() | nil
         }
 
   @doc false
@@ -143,7 +147,9 @@ defmodule FeaturevisorSchemas.FieldConstraints do
       min: constraints.min,
       max: constraints.max,
       step: constraints.step,
-      multiple: constraints.multiple || nil
+      multiple: constraints.multiple || nil,
+      minItems: constraints.min_items,
+      maxItems: constraints.max_items
     ]
     |> Enum.reject(fn {_name, value} -> is_nil(value) end)
   end

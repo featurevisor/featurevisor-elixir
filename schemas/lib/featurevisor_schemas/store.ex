@@ -405,6 +405,42 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
+  # Conditions of a node's mutations or issue entries that hold a construct the SDK does not know,
+  # such as an operator from a newer release, once per schema and construct.
+  def conditions_unsupported(store, schema, construct) do
+    if once?(store, {:conditions, schema, construct}) do
+      report(
+        store,
+        :error,
+        "schema_keyword_unsupported",
+        "Schema #{Values.quote_text(schema)} has conditions with a construct this SDK does not read (#{construct}), so the values it applies to fail closed. Upgrade the SDK, or keep the construct out of what this application's target delivers.",
+        %{schemaKey: schema, keyword: "conditions", construct: construct}
+      )
+    end
+  end
+
+  # The first construct in a node's mutations' and issue entries' conditions that the SDK does
+  # not know, or nil. Such conditions would not match, so a rule that tightens what the node
+  # accepts would let through what it refuses. An SDK that cannot say leaves them as they were.
+  def unsupported_conditions(store, node) do
+    case store.api do
+      %{find_unsupported_condition: find} ->
+        constructs =
+          for key <- ["mutations", "issues"],
+              list = node[key],
+              is_list(list),
+              entry <- list,
+              is_map(entry),
+              construct = find.(entry["conditions"], %{readers: %{"input" => nil}}),
+              do: construct
+
+        List.first(constructs)
+
+      _ ->
+        nil
+    end
+  end
+
   # A keyword whose read has no value, or one it cannot use, once per schema and keyword.
   def read_failed(store, code, schema, keyword, read) do
     if once?(store, {code, schema, keyword, read}) do
@@ -446,7 +482,7 @@ defmodule FeaturevisorSchemas.Store do
   # What a schema's rules say of it, worked out once per datafile for a schema that has a hash,
   # by what it is and the schema's key, since a validation asks on every call. The hash covers
   # the schemas a schema references. One without a hash is worked out each time.
-  @facts [:input, :values, :always, :context, :clean]
+  @facts [:input, :values, :always, :context, :clean, :mutations, :context_mutates, :entries]
 
   def fact(store, key, root, name) do
     case facts(store, key, root) do
@@ -482,7 +518,16 @@ defmodule FeaturevisorSchemas.Store do
 
   # Whether a schema has mutations that always apply, which a handle outside a view describes it with.
   defp work(:clean, root, store),
-    do: not Views.some_node?(root, store, &(not Engine.clean_node?(&1)))
+    do: not Views.some_node?(root, store, &(not Engine.clean_node?(&1, store)))
+
+  # Whether any node of a schema, through references, has mutations.
+  defp work(:mutations, root, store), do: Views.some_node?(root, store, &Engine.mutations?/1)
+
+  defp work(:context_mutates, root, store), do: Views.context_mutates?(root, store)
+
+  # Whether a schema has `issues` entries at any depth, or a mutation that writes them, through
+  # references too, which a view's field judges on the whole input.
+  defp work(:entries, root, store), do: Views.holds_entries?(root, store)
 
   defp work(:always, root, store), do: Views.always_changes?(root, store)
   # Whether what a schema says or accepts follows the context, through what its rules read.
@@ -525,9 +570,10 @@ defmodule FeaturevisorSchemas.Store do
     ArgumentError -> :ok
   end
 
-  # What changes when the schema does, with the context for a schema whose rules read it,
-  # for what renders with the schema.
-  def contextual_version(store, key) do
+  # What changes when the schema does, and for a schema whose rules read anything but the value, a
+  # digest of what they read answers in the context given, merged over the instance's: so a
+  # change to an attribute nothing reads changes nothing, and no context is held in clear.
+  def contextual_version(store, key, context \\ nil) do
     case entry(store, key) do
       nil ->
         nil
@@ -536,9 +582,47 @@ defmodule FeaturevisorSchemas.Store do
         version = version_of(root)
 
         if fact(store, key, root, :context),
-          do: "#{version} #{context_version(store)}",
+          do: fingerprint(store, key, root, version, context),
           else: version
     end
+  end
+
+  # Worked out again only once the context, a sticky value or the datafile has changed.
+  defp fingerprint(store, key, root, version, context) do
+    stamp = {generation(store), context_version(store), context}
+
+    case :ets.lookup(store.table, {:fingerprint, key}) do
+      [{_, ^version, ^stamp, made}] ->
+        made
+
+      _ ->
+        reads = Views.outside_reads_of(root, store)
+
+        answers =
+          read(store, key, context, fn _context, match, read ->
+            none = fn _path -> :error end
+
+            answer = fn work ->
+              try do
+                work.()
+              catch
+                _kind, _error -> :error
+              end
+            end
+
+            Enum.map(reads.conditions, &answer.(fn -> match.(&1, none) end)) ++
+              Enum.map(reads.sources, &answer.(fn -> read.(&1) end))
+          end)
+
+        made = "#{version} #{Integer.to_string(:erlang.phash2(answers, 4_294_967_296), 36)}"
+
+        if :ets.info(store.table, :size) < 100_000,
+          do: :ets.insert(store.table, {{:fingerprint, key}, version, stamp, made})
+
+        made
+    end
+  rescue
+    ArgumentError -> version
   end
 
   defp version_of(%{"hash" => hash}) when is_binary(hash), do: hash
@@ -569,9 +653,18 @@ defmodule FeaturevisorSchemas.Store do
       location = %{location | required: false, dependent_on: nil}
       resolved = if adjust, do: adjust.(location.node, location.value), else: location.node
 
+      # Nothing says what is around a field a view starts at, so nothing around it excludes it.
+      counts = walk == nil or index >= walk.from
+
       case resolve_step(store, resolved, step, location, adjust, in_view, [], 0) do
-        nil -> {:halt, nil}
-        {resolved, location} -> descend(step, resolved, location, in_view)
+        nil ->
+          {:halt, nil}
+
+        {resolved, location} ->
+          case descend(store, step, resolved, location, in_view) do
+            {:cont, next} when not counts -> {:cont, %{next | excluded: location.excluded}}
+            other -> other
+          end
       end
     end)
   end
@@ -586,6 +679,7 @@ defmodule FeaturevisorSchemas.Store do
       dependent_on: nil,
       around: :undefined,
       excluded: false,
+      list_title: Map.get(start, :list_title),
       open: walk == nil or Map.get(walk, :open, false) == true
     }
   end
@@ -673,7 +767,7 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
-  defp descend({:key, key}, resolved, location, in_view) do
+  defp descend(_store, {:key, key}, resolved, location, in_view) do
     properties = Values.map(resolved, "properties")
     # A key `required` lists is required whatever `properties` holds.
     {required, dependent_on} = required_by(resolved, key, location.value)
@@ -687,11 +781,17 @@ defmodule FeaturevisorSchemas.Store do
             location
             | node: node,
               mpath: location.mpath ++ [key],
+              list_title: nil,
               excluded: location.excluded or Values.child(node, "excluded") == true
           }
 
         is_map(Values.map(resolved, "additionalProperties")) ->
-          %{location | node: resolved["additionalProperties"], mpath: location.mpath ++ ["*"]}
+          %{
+            location
+            | node: resolved["additionalProperties"],
+              mpath: location.mpath ++ ["*"],
+              list_title: nil
+          }
 
         true ->
           nil
@@ -712,20 +812,27 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
-  defp descend(:values, resolved, location, in_view) do
+  defp descend(_store, :values, resolved, location, in_view) do
     case Values.map(resolved, "additionalProperties") do
       nil ->
         {:halt, nil}
 
       additional ->
         # * names no one value.
-        next = %{location | node: additional, mpath: location.mpath ++ ["*"], open: true}
+        next = %{
+          location
+          | node: additional,
+            mpath: location.mpath ++ ["*"],
+            list_title: nil,
+            open: true
+        }
+
         {:cont, if(in_view, do: %{next | around: location.value, value: :undefined}, else: next)}
     end
   end
 
   # An index or []: every item of an array is described alike.
-  defp descend(step, resolved, location, in_view) do
+  defp descend(store, step, resolved, location, in_view) do
     if Values.string(resolved, "type") == "array" do
       node = Map.get(resolved, "items", @string_items)
 
@@ -733,6 +840,7 @@ defmodule FeaturevisorSchemas.Store do
         location
         | node: node,
           mpath: location.mpath ++ ["[]"],
+          list_title: Engine.title_of(resolved, store) || location.list_title,
           open: location.open or step == :items
       }
 

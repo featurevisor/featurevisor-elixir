@@ -64,6 +64,10 @@ defmodule FeaturevisorSchemas.Paths do
     )
   end
 
+  # A step as it sits in an issue's path: a key as it is, an index as a number.
+  def part_value({:key, key}), do: key
+  def part_value({:index, index}), do: index
+
   def format(steps), do: steps |> Enum.map_join(".", &part/1) |> String.replace(".[]", "[]")
 
   # A field's message path: keys, [] for items and * for an open object's values.

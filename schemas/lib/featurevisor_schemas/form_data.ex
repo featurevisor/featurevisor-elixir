@@ -4,52 +4,64 @@ defmodule FeaturevisorSchemas.FormData do
   # Reads the names and texts a browser posts, by a schema's types: names such as address.city
   # or items[0].name nest, a name given several times fills an array field, an empty string is
   # absent, or null for a nullable field, numbers and booleans are read from their text, and
-  # names the schema does not describe are left out. So is a name with an index no smaller than
-  # the number of entries, and one that would leave the lists more gaps than that number, since
-  # no form sends either.
+  # names the schema does not describe are left out, as is any that would reach an object's
+  # prototype. A list's rows come in index order, numbered from 0, so a form that removed a row
+  # reads the rest in order, and every row posted stays: a row whose inputs were all empty is an
+  # empty object, and an empty text named by its index in a list of values is an empty string.
   #
-  # While a value is built, an object is a map and a list a {:list, length, map} from index to item, so
-  # a list with gaps can be built, and settle closes them.
+  # While a value is built, an object is a map and a list a {:rows, by_index, added}, with the
+  # rows `[]` or a repeated name add, newest first, and `finish` numbers them.
 
   alias FeaturevisorSchemas.{Derived, Engine, Paths, Store, Values}
 
+  @integer ~r/\A[+-]?\d+\z/
   @number ~r/\A[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?\z/
   @max_safe_integer 9_007_199_254_740_991
   # The most steps a name can have, since a request chooses its names.
   @max_steps 256
+  # Keys that lead to an object's prototype, which no name a form posts may reach.
+  @unsafe_keys ["__proto__", "prototype", "constructor"]
 
   # data is a list of {name, text}, in the order a browser posted them.
   def read(node, data, store) do
-    entries = length(data)
-
-    {result, _gaps} =
-      Enum.reduce(data, {%{}, entries}, fn {name, raw}, {result, gaps} ->
+    result =
+      Enum.reduce(data, %{}, fn {name, raw}, result ->
         steps = Paths.parse(name)
 
-        if steps == [] or length(steps) > @max_steps or
-             Enum.any?(steps, &(match?({:index, _}, &1) and elem(&1, 1) >= entries)),
-           do: {result, gaps},
-           else: entry(node, steps, raw, store, {result, gaps})
+        if steps == [] or length(steps) > @max_steps or unsafe?(steps),
+          do: result,
+          else: entry(node, steps, raw, store, result)
       end)
 
-    settle(node, result, store, [], false)
+    settle(node, finish(result), store, [], false)
   end
 
-  defp entry(node, steps, raw, store, state) do
+  defp unsafe?(steps), do: Enum.any?(steps, &match?({:key, key} when key in @unsafe_keys, &1))
+
+  defp entry(node, steps, raw, store, result) do
     case Store.locate(store, node, steps) do
-      nil -> state
-      field -> located(node, steps, raw, field, store, state)
+      nil -> result
+      field -> located(node, steps, raw, field, store, result)
     end
   end
 
-  defp located(node, steps, "", field, store, {result, gaps} = state) do
-    # Clearing a nullable field is how a form sets it to null.
-    if Derived.takes_null?(field.node, store) and field_type(field.node, store) != "array",
-      do: set_at(result, steps, nil, gaps, false),
-      else: keep_row(node, steps, store, state)
+  defp located(node, steps, "", field, store, result) do
+    cond do
+      # Clearing a nullable field is how a form sets it to null.
+      Derived.takes_null?(field.node, store) and field_type(field.node, store) != "array" ->
+        set_at(result, steps, nil, false)
+
+      # A list's item is a value, so an empty one keeps its place.
+      match?({:index, _}, List.last(steps)) and
+          not Derived.object_node?(Engine.resolve_node(field.node, store)) ->
+        set_at(result, steps, "", false)
+
+      true ->
+        keep_row(node, steps, store, result)
+    end
   end
 
-  defp located(node, steps, raw, field, store, {result, gaps}) do
+  defp located(node, steps, raw, field, store, result) do
     resolved = Engine.resolve_node(field.node, store)
 
     # A name given several times, or written tags[], fills an array field.
@@ -62,22 +74,22 @@ defmodule FeaturevisorSchemas.FormData do
       end
 
     if field,
-      do: set_at(result, steps, read_text(raw, field_type(field.node, store)), gaps, false),
-      else: {result, gaps}
+      do: set_at(result, steps, read_text(raw, field_type(field.node, store)), false),
+      else: result
   end
 
-  # Keeps the row an empty input sits in, so the rows after it keep their indices.
-  defp keep_row(node, steps, store, {result, gaps} = state) do
+  # Keeps the row an empty input sits in, so a row whose inputs were all empty is still posted.
+  defp keep_row(node, steps, store, result) do
     steps
     |> Enum.with_index()
     |> Enum.reverse()
-    |> Enum.find_value(state, fn
+    |> Enum.find_value(result, fn
       {{:index, _}, index} ->
         row = Enum.take(steps, index + 1)
 
         with field when field != nil <- Store.locate(store, node, row),
              true <- Derived.object_node?(Engine.resolve_node(field.node, store)) do
-          set_at(result, row, %{}, gaps, true)
+          set_at(result, row, %{}, true)
         else
           _ -> nil
         end
@@ -129,12 +141,23 @@ defmodule FeaturevisorSchemas.FormData do
   end
 
   # Text from a form, read by the type it fills.
-  defp read_text(raw, type) when type in ["integer", "number"] do
+  defp read_text(raw, "integer") do
+    trimmed = Values.trim(raw)
+
+    with true <- Regex.match?(@integer, trimmed),
+         {number, ""} <- Integer.parse(trimmed),
+         true <- abs(number) <= @max_safe_integer do
+      number
+    else
+      _ -> raw
+    end
+  end
+
+  defp read_text(raw, "number") do
     trimmed = Values.trim(raw)
 
     with true <- Regex.match?(@number, trimmed),
-         {:ok, number} <- number(trimmed),
-         true <- held?(type, number) do
+         {:ok, number} <- number(trimmed) do
       number
     else
       _ -> raw
@@ -172,109 +195,76 @@ defmodule FeaturevisorSchemas.FormData do
       else: float
   end
 
-  # One a number cannot hold stays the text it was, which its rules refuse, rather than another number.
-  defp held?(_type, number) when is_integer(number), do: true
-  # A whole number beyond what a double counts exactly is not safe, and a fraction is a number.
-  defp held?("integer", number), do: not Values.integer?(number)
-  defp held?(_type, _number), do: true
-
-  # How many gaps a path leaves in the lists it passes and those it makes, before anything is set.
-  defp gaps_of(root, steps) do
-    {gaps, _at} =
-      Enum.reduce(steps, {0, root}, fn step, {gaps, at} ->
-        length = if match?({:list, _, _}, at), do: list_length(at), else: 0
-
-        gaps =
-          case step do
-            {:index, index} when index > length -> gaps + index - length
-            _ -> gaps
-          end
-
-        {gaps, own(at, step)}
-      end)
-
-    gaps
-  end
-
-  defp list_length({:list, length, _items}), do: length
-
-  defp own(_at, :items), do: :undefined
-  defp own({:list, _length, items}, {:index, index}), do: Map.get(items, index, :undefined)
-  defp own({:list, _length, _items}, _step), do: :undefined
-  defp own(at, step) when is_map(at), do: Map.get(at, key_of(step), :undefined)
-  defp own(_at, _step), do: :undefined
-
-  defp key_of({:key, key}), do: key
-  defp key_of({:index, index}), do: Integer.to_string(index)
-  defp key_of(_step), do: "*"
-
-  # Sets a value at a path, making the objects and lists on the way. With keep, an existing
-  # value stays. A path that would leave more gaps in the lists on its way than are left sets
-  # nothing, so a few names never fill millions of rows.
-  defp set_at(root, steps, value, room, keep) do
-    gaps = gaps_of(root, steps)
-
-    if gaps > room,
-      do: {root, room},
-      else: {put_steps(root, steps, value, keep), room - gaps}
-  end
+  defp holder?(value), do: is_map(value) or match?({:rows, _, _}, value)
 
   defp make_child([next | _]) when next == :items or (is_tuple(next) and elem(next, 0) == :index),
-    do: {:list, 0, %{}}
+    do: {:rows, %{}, []}
 
   defp make_child(_rest), do: %{}
 
-  defp put_steps(container, [step | rest], value, keep) do
-    case {container, step} do
-      {{:list, length, items}, :items} ->
-        item = if rest == [], do: value, else: put_steps(make_child(rest), rest, value, keep)
-        {:list, length + 1, Map.put(items, length, item)}
-
-      {{:list, length, items}, {:index, index}} ->
-        item = put_child(Map.get(items, index, :undefined), rest, value, keep)
-        {:list, max(length, index + 1), Map.put(items, index, item)}
-
-      {{:list, _length, _items}, _step} ->
-        container
-
-      {map, :items} when is_map(map) ->
-        map
-
-      {map, step} when is_map(map) ->
-        key = key_of(step)
-        Map.put(map, key, put_child(Map.get(map, key, :undefined), rest, value, keep))
-    end
+  # Sets a value at a path, making the objects and lists on the way. With keep, an existing
+  # value stays. A path whose steps do not fit what is there, such as an index into an object,
+  # sets nothing.
+  defp set_at(container, steps, value, keep) do
+    put_steps(container, steps, value, keep)
   end
 
-  defp put_child(existing, [], value, keep),
-    do: if(keep and existing != :undefined, do: existing, else: value)
-
-  defp put_child(existing, rest, value, keep) do
-    child =
-      if is_map(existing) or match?({:list, _, _}, existing), do: existing, else: make_child(rest)
-
-    put_steps(child, rest, value, keep)
+  defp put_steps({:rows, by_index, added}, [:items | rest], value, keep) do
+    item = if rest == [], do: value, else: put_steps(make_child(rest), rest, value, keep)
+    {:rows, by_index, [item | added]}
   end
 
-  # Settles a value read from a form by its schema. A row of objects no input named reads as
-  # an empty one, so every row keeps its index, while other lists close their gaps. An
+  defp put_steps({:rows, by_index, added}, [{:index, index} | rest], value, keep) do
+    existing = Map.get(by_index, index, :undefined)
+
+    item =
+      if rest == [],
+        do: if(keep and existing != :undefined, do: existing, else: value),
+        else: put_steps(child_of(existing, rest), rest, value, keep)
+
+    {:rows, Map.put(by_index, index, item), added}
+  end
+
+  defp put_steps({:rows, _, _} = rows, _steps, _value, _keep), do: rows
+
+  defp put_steps(map, [{:key, key} | rest], value, keep) when is_map(map) do
+    existing = Map.get(map, key, :undefined)
+
+    item =
+      if rest == [],
+        do: if(keep and existing != :undefined, do: existing, else: value),
+        else: put_steps(child_of(existing, rest), rest, value, keep)
+
+    Map.put(map, key, item)
+  end
+
+  defp put_steps(map, _steps, _value, _keep), do: map
+
+  defp child_of(existing, rest),
+    do: if(holder?(existing), do: existing, else: make_child(rest))
+
+  # A value as it was read, with each list's rows numbered from 0 in index order, then those added.
+  defp finish({:rows, by_index, added}) do
+    indexed = by_index |> Enum.sort_by(&elem(&1, 0)) |> Enum.map(&finish(elem(&1, 1)))
+    indexed ++ (added |> Enum.reverse() |> Enum.map(&finish/1))
+  end
+
+  defp finish(map) when is_map(map), do: Map.new(map, fn {key, item} -> {key, finish(item)} end)
+  defp finish(value), do: value
+
+  # Settles a value read from a form by its schema. An
   # unchecked box reads as false, and a required list with nothing chosen as [], since neither
   # sends anything. That holds at every depth, so an object nothing was sent for holds them
   # too, unless it is one of the objects around it, as in a schema that references itself. An
   # optional one is filled only when that is all it requires, so one that needs a text field
   # stays absent. above names those objects: a schema by its hash, which a view's copies keep,
   # and any other object by itself.
-  defp settle(node, {:list, length, items} = list, store, above, _absent) do
+  defp settle(node, list, store, above, _absent) when is_list(list) do
     resolved = Engine.resolve_node(node, store, list)
     rules = resolved && Derived.non_null_branch(resolved, store)
     list_node = if rules && rules["type"] == "array", do: rules["items"]
-    rows = Derived.object_node?(Engine.resolve_node(list_node, store))
 
-    for index <- 0..(length - 1)//1,
-        item = Map.get(items, index, :undefined),
-        item != :undefined or rows do
-      settle(list_node, if(item == :undefined, do: %{}, else: item), store, above, false)
-    end
+    Enum.map(list, &settle(list_node, &1, store, above, false))
   end
 
   defp settle(node, value, store, above, absent) when is_map(value) do

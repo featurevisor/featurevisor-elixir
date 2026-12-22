@@ -3,7 +3,7 @@ defmodule FeaturevisorSchemas.Views do
 
   # What a handle's members describe with an input: rules with every matching mutation applied, at every depth.
 
-  alias FeaturevisorSchemas.{Engine, Keywords, Values, Variants}
+  alias FeaturevisorSchemas.{Derived, Engine, Keywords, Reading, Values, Variants}
 
   # The schemas a node of a view came through, whose references resolve_tree put it in place of.
   @inlined "\u0000inlined"
@@ -43,6 +43,42 @@ defmodule FeaturevisorSchemas.Views do
 
   # Applies the mutations that always apply, for what describes a schema without an input.
   def always, do: adjuster(fn conditions, _reader -> conditions == "*" end)
+
+  # Whether a schema has `issues` entries at any depth, or a mutation that writes them.
+  def holds_entries?(node, store) do
+    some_node?(node, store, fn each ->
+      match?([_ | _], Values.list(each, "issues")) or
+        Enum.any?(Values.list(each, "mutations") || [], fn mutation ->
+          operations = if is_map(mutation), do: Values.list(mutation, "operations"), else: nil
+
+          Enum.any?(operations || [], fn operation ->
+            is_map(operation) and is_list(operation["path"]) and "issues" in operation["path"]
+          end)
+        end)
+    end)
+  end
+
+  # Whether conditions read the value at their node, through `input` or a `valueFrom` that reads it.
+  def reads_input_condition?(conditions), do: inputs_of(conditions) != []
+
+  # A matcher for what describes a schema without an input: conditions that read the input do
+  # not match, and those that read only the context, or nothing, as `*`, are answered.
+  def context_only(match) do
+    fn conditions, reader ->
+      not reads_input_condition?(conditions) and match.(conditions, reader)
+    end
+  end
+
+  # Whether a schema has mutations, at any depth and through references, whose conditions read
+  # the context alone, which a handle outside a view applies.
+  def context_mutates?(node, store) do
+    some_node?(node, store, fn each ->
+      Enum.any?(Values.list(each, "mutations") || [], fn mutation ->
+        is_map(mutation) and mutation["conditions"] != "*" and
+          not reads_input_condition?(mutation["conditions"])
+      end)
+    end)
+  end
 
   # Whether a schema has mutations that always apply, at any depth, which the build could not apply itself.
   def always_changes?(node, store) do
@@ -422,6 +458,138 @@ defmodule FeaturevisorSchemas.Views do
     end)
   end
 
+  # What a schema reads from outside its value, at any depth, through references and what its
+  # mutations write: the leaves of its mutations' and issue entries' conditions, each alone, and
+  # every attribute, variable or table its keywords, defaults and entries' params read. Answering
+  # them tells whether the same value could validate otherwise, without the context itself.
+  # %{conditions: [...], sources: [...]}.
+  @outside_key {__MODULE__, :outside}
+
+  def outside_reads_of(node, store) do
+    Process.put(@outside_key, %{conditions: [], sources: [], seen: []})
+
+    try do
+      collect = fn each ->
+        outside_node(each)
+
+        for %{written: %{part: part}} <- writes_of(each, store), is_map(part) do
+          some_node?(part, store, fn inner ->
+            outside_node(inner)
+            false
+          end)
+        end
+
+        false
+      end
+
+      some_node?(node, store, collect)
+      reads = Process.get(@outside_key)
+      %{conditions: Enum.reverse(reads.conditions), sources: Enum.reverse(reads.sources)}
+    after
+      Process.delete(@outside_key)
+    end
+  end
+
+  defp outside_node(each) do
+    reads = Process.get(@outside_key)
+
+    unless each in reads.seen do
+      Process.put(@outside_key, %{reads | seen: [each | reads.seen]})
+
+      for keyword <- Keywords.read_keywords(each), do: outside_source(each[keyword])
+
+      if Keywords.default_read?(each),
+        do: outside_source(Values.child(each["annotations"], "default"))
+
+      for list <- [each["mutations"], each["issues"]],
+          is_list(list),
+          entry <- list,
+          is_map(entry) do
+        outside_leaves(entry["conditions"])
+
+        if is_map(entry["params"]),
+          do: for({_name, param} <- entry["params"], do: outside_source(param))
+      end
+    end
+
+    :done
+  end
+
+  # The parts of a source that read outside the value: an attribute or a variable, and a lookup's
+  # table and key.
+  defp outside_source(source) when is_map(source) do
+    cond do
+      is_binary(source["input"]) ->
+        :ok
+
+      is_map(source["lookup"]) ->
+        if not is_map(source["lookup"]["table"]), do: outside_source(source["lookup"])
+        outside_source(source["key"])
+
+      true ->
+        push_outside(:sources, source)
+    end
+  end
+
+  defp outside_source(_source), do: :ok
+
+  defp push_outside(kind, value) do
+    reads = Process.get(@outside_key)
+    Process.put(@outside_key, Map.put(reads, kind, [value | Map.fetch!(reads, kind)]))
+  end
+
+  # The leaves of conditions that read outside the value, each alone, and the sources compared with it.
+  defp outside_leaves(conditions) do
+    case condition_tree(conditions) do
+      tree when is_list(tree) ->
+        Enum.each(tree, &outside_leaves/1)
+
+      "*" ->
+        :ok
+
+      tree when is_binary(tree) ->
+        push_outside(:conditions, tree)
+
+      tree when is_map(tree) ->
+        groups = Enum.filter(["and", "or", "not"], &Map.has_key?(tree, &1))
+        from = tree["valueFrom"]
+
+        cond do
+          groups != [] ->
+            Enum.each(groups, &outside_leaves(tree[&1]))
+
+          # The value's own side is the input, so only the other side reads outside.
+          is_binary(tree["input"]) ->
+            outside_source(from)
+
+          # Compared with a field, so what the leaf's own side reads is what can change.
+          is_map(from) and is_binary(from["input"]) ->
+            cond do
+              is_binary(tree["attribute"]) ->
+                push_outside(:sources, %{"attribute" => tree["attribute"]})
+
+              is_binary(tree["variable"]) ->
+                push_outside(
+                  :sources,
+                  if(Map.has_key?(tree, "feature"),
+                    do: Map.take(tree, ["feature", "variable", "path"]),
+                    else: Map.take(tree, ["variable", "path"])
+                  )
+                )
+
+              true ->
+                :ok
+            end
+
+          true ->
+            push_outside(:conditions, tree)
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
   defp join_read("", path), do: path
   defp join_read(at, path), do: at <> "." <> path
 
@@ -682,11 +850,108 @@ defmodule FeaturevisorSchemas.Views do
   def dependents_of(node, store) do
     state = %{keys: [], index: %{}, entries: [], hides: []}
     state = visit_dependents(node, "", [], nil, store, state)
+    state = optionals(state, node, "", [], store)
     # Entries judge no shape themselves, so one pass over what the rest can change is enough.
     shaped = state.keys
     state = Enum.reduce(Enum.reverse(state.entries), state, &settle_entry(&1, &2, shaped))
     close_hides(state, -1)
   end
+
+  # An optional object left with no values once read is not there, so each field inside one
+  # decides whether its own fields are asked for, at every depth.
+  defp optionals(state, current, at, seen, store) when is_map(current) do
+    case current["schema"] do
+      key when is_binary(key) ->
+        if key in seen,
+          do: state,
+          else: optionals(state, Engine.reference_of(current, store), at, [key | seen], store)
+
+      _ ->
+        Enum.reduce(children(current), state, fn {child, name, many}, state ->
+          path = child_read(at, name, many)
+
+          state =
+            if name && holds_object?(child, store) do
+              fields = child |> own_fields(seen, store, []) |> Enum.map(&join_read(path, &1))
+              reads = inside(child, path, seen, store, [])
+
+              Enum.reduce(for(read <- reads, field <- fields, do: {read, field}), state, fn
+                {read, field}, state -> add(state, read, field)
+              end)
+            else
+              state
+            end
+
+          optionals(state, child, path, seen, store)
+        end)
+    end
+  end
+
+  defp optionals(state, _current, _at, _seen, _store), do: state
+
+  defp child_read(at, name, many) do
+    cond do
+      name -> join_read(at, name)
+      many == "[]" -> at <> "[]"
+      many -> join_read(at, many)
+      true -> at
+    end
+  end
+
+  defp holds_object?(field, store) do
+    target =
+      if is_map(field) and is_binary(field["schema"]),
+        do: Engine.reference_of(field, store),
+        else: field
+
+    is_map(target) and
+      (target["type"] == "object" or is_map(target["properties"]) or is_list(target["oneOf"]))
+  end
+
+  defp own_fields(current, seen, store, found) when is_map(current) do
+    case current["schema"] do
+      key when is_binary(key) ->
+        if key in seen,
+          do: found,
+          else: own_fields(Engine.reference_of(current, store), [key | seen], store, found)
+
+      _ ->
+        found =
+          if is_map(current["properties"]),
+            do:
+              current["properties"]
+              |> Map.keys()
+              |> Enum.sort()
+              |> Enum.reduce(found, fn name, found ->
+                if name in found, do: found, else: found ++ [name]
+              end),
+            else: found
+
+        if is_list(current["oneOf"]),
+          do: Enum.reduce(current["oneOf"], found, &own_fields(&1, seen, store, &2)),
+          else: found
+    end
+  end
+
+  defp own_fields(_current, _seen, _store, found), do: found
+
+  defp inside(current, at, seen, store, found) when is_map(current) do
+    case current["schema"] do
+      key when is_binary(key) ->
+        if key in seen,
+          do: found,
+          else: inside(Engine.reference_of(current, store), at, [key | seen], store, found)
+
+      _ ->
+        Enum.reduce(children(current), found, fn {child, name, many}, found ->
+          path = child_read(at, name, many)
+          found = if (name || many) && path not in found, do: found ++ [path], else: found
+          inside(child, path, seen, store, found)
+        end)
+    end
+  end
+
+  defp inside(_current, _at, _seen, _store, found), do: found
 
   defp add(state, read, target) when target == "" or read == target, do: state
 
@@ -943,6 +1208,19 @@ defmodule FeaturevisorSchemas.Views do
     end
   end
 
+  # Whether a value is one of a field's choices now, or the field has none. A list of choices
+  # is, while one of its items still is.
+  defp choice?(field, value, store) do
+    case Derived.options(field, store) do
+      [] ->
+        true
+
+      options ->
+        offered = fn item -> Enum.any?(options, &Values.same?(&1.value, item)) end
+        if is_list(value), do: Enum.any?(value, offered), else: offered.(value)
+    end
+  end
+
   defp follow_progress(resolved, value, followed, adjust, store) do
     if is_map(resolved) and is_binary(resolved["schema"]) do
       key = resolved["schema"]
@@ -1007,39 +1285,44 @@ defmodule FeaturevisorSchemas.Views do
       is_map(value) ->
         properties = Values.map(resolved, "properties")
 
+        keys = Engine.required_keys(resolved, value)
+
         found =
-          resolved
-          |> Engine.required_keys(value)
-          |> Enum.reduce(found, fn {name, _trigger}, {required, missing} = found ->
-            if Values.child(Values.child(properties, name), "excluded") == true do
+          Enum.reduce(keys, found, fn {name, _trigger}, {required, missing} = found ->
+            field = Values.child(properties, name)
+
+            # An object is no field to fill: its own required fields are, below.
+            if Values.child(field, "excluded") == true or Reading.holds_object?(field, store) do
               found
             else
               path = join_read(at, name)
+              given = Map.get(value, name, :undefined)
 
               {[path | required],
-               if(Map.has_key?(value, name), do: missing, else: [path | missing])}
+               if(given == :undefined or given == [] or not choice?(field, given, store),
+                 do: [path | missing],
+                 else: missing
+               )}
             end
           end)
 
-        # In name order, which every SDK can follow whatever its maps keep.
+        # In name order, which every SDK can follow whatever its maps keep. A required object
+        # nothing was entered for counts what it asks for.
         (properties || %{})
         |> Map.keys()
         |> Enum.sort()
         |> Enum.reduce(found, fn name, found ->
+          field = properties[name]
+
           case Map.fetch(value, name) do
             {:ok, child} ->
-              progress(
-                properties[name],
-                join_read(at, name),
-                child,
-                followed,
-                adjust,
-                store,
-                found
-              )
+              progress(field, join_read(at, name), child, followed, adjust, store, found)
 
             :error ->
-              found
+              if List.keymember?(keys, name, 0) and Values.child(field, "excluded") != true and
+                   Reading.holds_object?(field, store),
+                 do: progress(field, join_read(at, name), %{}, followed, adjust, store, found),
+                 else: found
           end
         end)
 

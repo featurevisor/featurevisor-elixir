@@ -121,10 +121,11 @@ defmodule FeaturevisorSchemas.Handle do
         handle.view
       )
 
+  @doc false
   # The handle for one of an object's fields by its key, the same handle `field/2`
   # gives when the key reads as itself, and its own for a key such as `a.b`,
   # `*` or `2024`, which a path would read otherwise.
-  defp child(handle, key) do
+  def child(handle, key) do
     if key != "" and key != "*" and not Paths.index?(key) and
          not String.contains?(key, [".", "[", "]"]),
        do: field(handle, key),
@@ -148,27 +149,66 @@ defmodule FeaturevisorSchemas.Handle do
   @spec with_input(t(), term(), keyword()) :: t()
   def with_input(handle, input, options \\ []) do
     given = context_option(options)
-    own = handle.view && handle.view.context
+    view = handle.view
+    # A view made from a view keeps its context, under what this one is given.
+    own = view && view.context
+    context = if own, do: Map.merge(own, given || %{}), else: given
+    inside = if view, do: Enum.drop(handle.steps, view.start), else: []
 
-    view = %{
-      values: plain(input),
-      context: if(own, do: Map.merge(own, given || %{}), else: given),
-      start: length(handle.steps)
-    }
+    # A field of a view keeps the view's whole input, with this field's value replaced, so the
+    # mutations around it still see the rest. One that names no single place starts at itself.
+    placed =
+      view != nil and Enum.all?(inside, &match?({kind, _} when kind in [:key, :index], &1)) and
+        Views.placeable?(view.values, inside)
+
+    view =
+      if placed,
+        do: %{
+          values: Views.place(view.values, inside, plain(input)),
+          context: context,
+          start: view.start
+        },
+        else: %{values: plain(input), context: context, start: length(handle.steps)}
 
     new(handle.schemas, handle.key, handle.options, handle.steps, view)
   end
 
-  @doc "The fields, relative to this handle, that its mutations' and issues' conditions read."
+  @doc """
+  The fields, relative to this handle, that its mutations' and issues' conditions read, and on
+  the schema's handle what its checks in code and option sources say they read.
+  """
   @spec reads(t()) :: [String.t()]
-  def reads(handle),
-    do:
+  def reads(handle) do
+    own =
       derive(
         handle,
         [],
         fn _described -> Views.reads_of(written(handle), store(handle)) end,
         false
       )
+
+    extra =
+      handle
+      |> check_reads()
+      |> Enum.map(&elem(&1, 0))
+      |> Enum.uniq()
+      |> Enum.reject(&(&1 in own))
+
+    own ++ extra
+  end
+
+  # What the checks of the schema's handle read, each beside the field it checks, as canonical paths.
+  defp check_reads(%__MODULE__{steps: [_ | _]}), do: []
+
+  defp check_reads(handle) do
+    owners = (handle.options[:option_sources] || []) ++ (handle.options[:refine] || [])
+
+    for owner <- owners,
+        target = owner.path |> Paths.parse() |> Views.canonical_read() |> elem(0),
+        read <- owner.reads || [] do
+      {read |> Paths.parse() |> Views.canonical_read() |> elem(0), target}
+    end
+  end
 
   @doc """
   The fields, relative to this handle, whose rules read the field at `path`, so a form
@@ -188,8 +228,14 @@ defmodule FeaturevisorSchemas.Handle do
 
     {read, indexes} = path |> Paths.parse() |> Views.canonical_read()
 
-    index
-    |> Map.get(read, [])
+    found = Map.get(index, read, [])
+
+    # What a check in code or an option source reads makes its field one to validate again.
+    checked =
+      for {^read, target} <- check_reads(handle), target != read, target not in found, do: target
+
+    (found ++ checked)
+    |> Enum.uniq()
     |> Enum.map(&Views.place_indexes(&1, read, indexes))
   end
 
@@ -285,16 +331,11 @@ defmodule FeaturevisorSchemas.Handle do
   def version(handle) do
     store = store(handle)
 
-    case Store.contextual_version(store, handle.key) do
-      nil ->
-        to_string(store.api.get_revision.())
+    context = if handle.view, do: handle.view.context, else: nil
 
-      version ->
-        context = handle.view && handle.view.context
-
-        if context && Store.fact(store, handle.key, Store.entry(store, handle.key), :context),
-          do: version <> " " <> Values.text_of(context),
-          else: version
+    case Store.contextual_version(store, handle.key, context) do
+      nil -> to_string(store.api.get_revision.())
+      version -> version
     end
   end
 
@@ -403,7 +444,7 @@ defmodule FeaturevisorSchemas.Handle do
   # neither. `above` holds the schemas it sits in, by key. One that comes back to itself, such
   # as a tree, starts one level deep where nothing is saved, with what a default `written` in
   # it holds left as it is, and goes no deeper than validating does where it is saved.
-  defp start(handle, saved, above, written \\ false) do
+  defp start(handle, saved, above, written \\ false, optional \\ false) do
     store = store(handle)
     node = handle |> derive(nil, & &1) |> node_of()
     references = Views.references_of(node, store)
@@ -411,11 +452,11 @@ defmodule FeaturevisorSchemas.Handle do
     cond do
       (written or saved == :undefined) and Enum.any?(references, &(&1 in above)) -> saved
       length(above) >= @max_reference_depth -> saved
-      true -> start_value(handle, node, store, saved, above ++ references, written)
+      true -> start_value(handle, node, store, saved, above ++ references, written, optional)
     end
   end
 
-  defp start_value(handle, node, store, saved, above, written) do
+  defp start_value(handle, node, store, saved, above, written, optional) do
     given =
       if saved == :undefined,
         do: Map.get(Derived.annotations(node, store), "default", :undefined),
@@ -441,11 +482,11 @@ defmodule FeaturevisorSchemas.Handle do
         given
 
       true ->
-        start_object(handle, node, store, given, above, written)
+        start_object(handle, node, store, given, above, written, optional)
     end
   end
 
-  defp start_object(handle, node, store, given, above, written) do
+  defp start_object(handle, node, store, given, above, written, optional) do
     keys = Derived.field_keys(node, store)
 
     own =
@@ -465,12 +506,18 @@ defmodule FeaturevisorSchemas.Handle do
           end),
         else: own
 
-    if is_map(given) or map_size(values) > 0, do: values, else: :undefined
+    if is_map(given) or (not optional and map_size(values) > 0), do: values, else: :undefined
   end
 
   defp keep(handle, values, key, value, above, written) do
+    # An object nothing was saved for starts only where the object around it requires it.
     found =
-      if is_nil(value), do: :undefined, else: handle |> child(key) |> start(value, above, written)
+      if is_nil(value) do
+        :undefined
+      else
+        field = child(handle, key)
+        start(field, value, above, written, not constraints(field).required)
+      end
 
     if found == :undefined, do: values, else: Map.put(values, key, found)
   end
@@ -478,21 +525,32 @@ defmodule FeaturevisorSchemas.Handle do
   @doc """
   Reads the names and texts a browser posts, by this schema's types, as one value for `validate/3`.
   `data` is a list of `{name, text}` in the order they were posted, which
-  `URI.query_decoder/1` gives for a body, or the raw body as text, which is read with it. Names such as `address.city` or `items[0].name`
+  `URI.query_decoder/1` gives for a body, or the raw body as text, which is read as
+  `URLSearchParams` reads it. Names such as `address.city` or `items[0].name`
   nest, a name given several times fills a list field, an empty text leaves its field out, or
   makes it null where the field takes null, numbers and booleans are read from their text,
   and names the schema does not describe are left out. A checkbox nobody ticked is false.
+  A `:context` is merged over the instance's for the mutations that match: where the schema has
+  any, the data is read again under a view of what it read, up to ten times, so the fields a
+  mutation brings, such as a variant it appends, are read too.
 
   Names with brackets that a framework already parsed into nested maps are no input for it.
   """
-  @spec from_form_data(t(), [{String.t(), String.t()}] | String.t()) :: term()
-  def from_form_data(handle, body) when is_binary(body) do
+  @spec from_form_data(t(), [{String.t(), String.t()}] | String.t(), keyword()) :: term()
+  def from_form_data(handle, body, options \\ [])
+
+  def from_form_data(handle, body, options) when is_binary(body) do
     # An empty piece, as in `a=1&&b`, is no pair, as `URLSearchParams` reads it.
     pieces = body |> String.split("&") |> Enum.reject(&(&1 == ""))
-    from_form_data(handle, pieces |> Enum.join("&") |> URI.query_decoder() |> Enum.to_list())
+
+    from_form_data(
+      handle,
+      pieces |> Enum.join("&") |> URI.query_decoder() |> Enum.to_list(),
+      options
+    )
   end
 
-  def from_form_data(handle, data) do
+  def from_form_data(handle, data, options) do
     unless is_list(data) and
              Enum.all?(data, &match?({name, text} when is_binary(name) and is_binary(text), &1)) do
       raise ArgumentError,
@@ -507,14 +565,51 @@ defmodule FeaturevisorSchemas.Handle do
     data =
       Enum.map(data, fn {name, text} -> {Values.valid_text(name), Values.valid_text(text)} end)
 
-    # The data says which variant it is, whatever a view's values do.
+    context = context_option(options)
+    first = read_form(in_context(handle, context), data)
+
+    # Mutations can bring fields a form posts, such as a variant for business accounts, so it is
+    # read again under a view of what it read, until two readings agree.
+    if holds_mutations?(handle), do: reread_form(handle, data, context, first, 1), else: first
+  end
+
+  defp reread_form(_handle, _data, _context, value, round) when round >= @max_starting_rounds,
+    do: value
+
+  defp reread_form(handle, data, context, value, round) do
+    next = read_form(with_input(handle, value, context: context), data)
+
+    if Values.same?(next, value),
+      do: value,
+      else: reread_form(handle, data, context, next, round + 1)
+  end
+
+  defp holds_mutations?(handle) do
     store = store(handle)
 
-    node =
-      derive(handle, nil, fn described -> node_of(described) end, true, true)
+    case Store.entry(store, handle.key) do
+      nil -> false
+      root -> Store.fact(store, handle.key, root, :mutations)
+    end
+  end
+
+  # What a form posted, read by this handle's node, with every variant's fields. The data says
+  # which variant it is, whatever a view's values do.
+  defp read_form(handle, data) do
+    store = store(handle)
+    node = derive(handle, nil, fn described -> node_of(described) end, true, true)
 
     if node == nil, do: %{}, else: FormData.read(node, data, store)
   end
+
+  # The same handle under a context: a view of its own values, or of nothing outside one.
+  defp in_context(handle, nil), do: handle
+
+  defp in_context(%__MODULE__{view: nil} = handle, context),
+    do: %{handle | view: %{values: :undefined, context: context, start: length(handle.steps)}}
+
+  defp in_context(%__MODULE__{view: view} = handle, context),
+    do: %{handle | view: %{view | context: Map.merge(view.context || %{}, context)}}
 
   @doc "Whether an option source suggests choices for this field."
   @spec can_search?(t()) :: boolean()
@@ -624,7 +719,22 @@ defmodule FeaturevisorSchemas.Handle do
   end
 
   # nil for none, since a view's context only exists when one is given.
-  defp context_option(options), do: options |> Map.new() |> Map.get(:context)
+  # The context a call is given, in its options. A call takes `context:` and nothing else, and an
+  # option it does not take, such as a context passed where `context: context` belongs, raises an
+  # error naming the shape, since ignoring it could turn a server's rules off without a word.
+  defp context_option(options) do
+    options = Map.new(options)
+
+    case Map.keys(options) -- [:context] do
+      [] ->
+        Map.get(options, :context)
+
+      unknown ->
+        raise ArgumentError,
+              "A call takes the option context: context, as a keyword list, and not " <>
+                "#{inspect(unknown)}. Pass a context as context: %{...}."
+    end
+  end
 
   # Runs fun with a run in a read of the schema, so modules see it and its conditions read
   # the context they leave, for what answers nothing on its own.
@@ -754,10 +864,25 @@ defmodule FeaturevisorSchemas.Handle do
     end)
   end
 
-  # How a handle outside a view walks: with the mutations that always apply, for a schema that has any.
-  defp plain_walk(facts, _root) do
-    if facts && facts.always,
-      do: %{value: :undefined, from: 0, adjust: Views.always(), open: true}
+  # How a handle outside a view walks: with the mutations whose conditions read no input,
+  # answered by `match` in the schema's evaluation, or with those that always apply where
+  # nothing answers, and nothing for a schema with neither.
+  defp plain_walk(facts, match, fail_closed \\ false) do
+    cond do
+      (match != nil and facts) && facts.context_mutates ->
+        %{
+          value: :undefined,
+          from: 0,
+          adjust: Views.adjuster(Views.context_only(match), fail_closed),
+          open: true
+        }
+
+      facts && facts.always ->
+        %{value: :undefined, from: 0, adjust: Views.always(), open: true}
+
+      true ->
+        nil
+    end
   end
 
   # A view's values as the rules read them, from the handle `with_input` was called on.
@@ -825,7 +950,7 @@ defmodule FeaturevisorSchemas.Handle do
       walk =
         if view,
           do: %{value: values, from: view.start, adjust: Views.adjuster(run.match, true)},
-          else: plain_walk(run.facts, root)
+          else: plain_walk(run.facts, run.match, true)
 
       case Store.locate(store, root, steps, %{mpath: [], scopes: []}, walk) do
         nil ->
@@ -846,19 +971,79 @@ defmodule FeaturevisorSchemas.Handle do
 
           located = %{
             node: field.node,
-            lookup: Messages.lookup(field.mpath, field.scopes),
-            required: field.required,
+            lookup: Messages.lookup(field.mpath, field.scopes, item_title(field, store)),
+            # An optional object the input does not hold, or that holds no values once read, asks
+            # for none of its fields, as validating the whole input does not.
+            required:
+              field.required and
+                not (placed and length(inside) > 1 and field.around == :undefined),
             dependent_on: field.dependent_on,
             around: field.around,
             excluded: field.excluded,
             value: read,
-            input: if(root_view?(handle), do: values, else: read)
+            input: if(root_view?(handle), do: values, else: read),
+            list_title: field.list_title,
+            whole: whole_of(handle, root, placed, inside, values, run)
           }
 
           {located, %{run | reading: reading}}
       end
     end
   end
+
+  # For a field of a view, the view's whole input, whose objects' entries about the field it runs:
+  # where the view starts, the input with the field's value in its place, and the field's path
+  # from the view's root. Only a schema with entries pays for it.
+  defp whole_of(handle, root, placed, inside, values, run) do
+    store = store(handle)
+
+    if placed and inside != [] and run.facts != nil and run.facts.entries do
+      start =
+        if handle.view.start == 0,
+          do: %{node: root, mpath: [], scopes: []},
+          else: Store.locate(store, root, Enum.take(handle.steps, handle.view.start))
+
+      if start do
+        %{
+          node: start.node,
+          value: values,
+          at: Engine.position([], Messages.lookup(start.mpath, start.scopes)),
+          inside: Enum.map(inside, &Paths.part_value/1)
+        }
+      end
+    end
+  end
+
+  # The issues a field's own node cannot report: those the entries of the objects around it
+  # report about the field, or a field inside it, judged on the view's whole input. Their paths
+  # start at the field, as its own do.
+  defp entries_around(%{node: node, value: value, at: at, inside: inside}, run) do
+    around = %{
+      run
+      | issues: [],
+        failed: false,
+        shapes: [],
+        depth: 0,
+        following: [],
+        entries_above: length(inside)
+    }
+
+    around = Engine.validate_node(node, value, around, at)
+
+    Enum.reduce(Enum.reverse(around.issues), run, fn issue, run ->
+      if issue.code == "refine" and Paths.at_or_inside?(issue.path, inside),
+        do: %{
+          run
+          | issues: [%{issue | path: Enum.drop(issue.path, length(inside))} | run.issues],
+            failed: true
+        },
+        else: run
+    end)
+  end
+
+  # An item without a title of its own takes its list's, which a field's handle for it reads here.
+  defp item_title(field, store),
+    do: if(Engine.title_of(field.node, store) == nil, do: field.list_title)
 
   # The schema's rules on a value, with the value as they read it: the run, where the field
   # sits, and what the rules judged.
@@ -884,22 +1069,36 @@ defmodule FeaturevisorSchemas.Handle do
 
         # A field validated alone, as form libraries' field validators do, is absent, and fails only if required.
         located.value == :undefined and handle.steps != [] ->
-          if located.required,
-            do:
-              Engine.report_missing(
-                run,
-                [],
-                name(handle),
-                located.lookup,
-                located.node,
-                located.dependent_on
-              ),
-            else: run
+          if located.required do
+            # A key an open object requires is worded by its own key, as validating the whole
+            # value words it, while its value's rules are worded by "*".
+            open =
+              match?({:key, _}, List.last(handle.steps)) and
+                List.last(located.lookup.mpath) == "*"
+
+            {lookup, node} =
+              if open,
+                do:
+                  {%{
+                     located.lookup
+                     | mpath: Enum.drop(located.lookup.mpath, -1) ++ [name(handle)]
+                   }, nil},
+                else: {located.lookup, located.node}
+
+            Engine.report_missing(run, [], name(handle), lookup, node, located.dependent_on)
+          else
+            run
+          end
 
         true ->
           at = Engine.position([], located.lookup, located.around)
           Engine.validate_node(located.node, located.value, run, at)
       end
+
+    run =
+      if located && not located.excluded && located.whole,
+        do: entries_around(located.whole, run),
+        else: run
 
     # Last, once mutations have named their issues, the application's translate function words them.
     run = Engine.translate(run, length(run.issues))
@@ -979,42 +1178,60 @@ defmodule FeaturevisorSchemas.Handle do
 
     info = %CheckInfo{input: located.input, context: run.sources.info.context}
 
-    Enum.reduce(checks, rule_issues, fn check, issues ->
-      # An issue in a field the check reads holds back every target.
-      if Enum.any?(check.reads, fn read ->
-           Enum.any?(read_issues, &Paths.matches_steps?(&1.path, read))
-         end) do
-        issues
-      else
-        # A check sees what the rules do, so none runs for a field that is excluded or blank.
-        targets = if located.excluded, do: [], else: expand(located.value, check.steps, [])
+    # The checks that reach one place run in the order given, and stop at the first that fails,
+    # so a typo one finds is never sent to the service the next asks.
+    {issues, _failed} =
+      Enum.reduce(checks, {rule_issues, MapSet.new()}, fn check, {issues, failed} ->
+        # An issue in a field the check reads holds back every target.
+        if Enum.any?(check.reads, fn read ->
+             Enum.any?(read_issues, &Paths.matches_steps?(&1.path, read))
+           end) do
+          {issues, failed}
+        else
+          # A check sees what the rules do, so none runs for a field that is excluded or blank.
+          targets = if located.excluded, do: [], else: expand(located.value, check.steps, [])
 
-        Enum.reduce(targets, issues, fn {target_path, target}, issues ->
-          if Enum.any?(rule_issues, &Paths.at_or_inside?(&1.path, target_path)) do
-            issues
-          else
-            case check_code(check, target, info, handle) do
-              nil -> issues
-              code -> issues ++ report_check(run, located, code, check, target_path)
+          Enum.reduce(targets, {issues, failed}, fn {target_path, target}, {issues, failed} ->
+            cond do
+              Enum.any?(rule_issues, &Paths.at_or_inside?(&1.path, target_path)) ->
+                {issues, failed}
+
+              MapSet.member?(failed, target_path) ->
+                {issues, failed}
+
+              true ->
+                case check_code(check, target, info, handle) do
+                  nil ->
+                    {issues, failed}
+
+                  {code, params} ->
+                    {issues ++ report_check(run, located, code, check, target_path, params),
+                     MapSet.put(failed, target_path)}
+                end
             end
-          end
-        end)
-      end
-    end)
+          end)
+        end
+      end)
+
+    issues
   end
 
+  # What a check answers: nil for a pass, or the code of its issue with the params it gave. A
+  # refinement passes with true, and fails with false or {:invalid, params}, whose params join
+  # its issue's and fill its message.
   defp check_code(check, target, info, handle) do
     case {check.kind, check.callable.(target, info)} do
-      {_, {:error, reason}} -> broke(handle, check, reason)
+      {_, {:error, reason}} -> {broke(handle, check, reason), %{}}
       {:refine, true} -> nil
-      {:refine, _} -> "refine"
+      {:refine, {:invalid, params}} when is_map(params) -> {"refine", params}
+      {:refine, _} -> {"refine", %{}}
       {:lookup, {:ok, _}} -> nil
-      {:lookup, _} -> "enum"
+      {:lookup, _} -> {"enum", %{}}
     end
   rescue
-    error -> broke(handle, check, error)
+    error -> {broke(handle, check, error), %{}}
   catch
-    _kind, value -> broke(handle, check, value)
+    _kind, value -> {broke(handle, check, value), %{}}
   end
 
   # A check that raises, throws, exits or answers an error fails closed, and says why once.
@@ -1067,11 +1284,16 @@ defmodule FeaturevisorSchemas.Handle do
     end
   end
 
-  defp report_check(run, located, code, check, path) do
+  defp report_check(run, located, code, check, path, given) do
     store = run.store
 
+    # The field as the value's mutations leave it, as the rules' issues name it, so one a
+    # mutation adds has its title. An item without a title of its own takes its list's.
+    start = Map.put(located.lookup, :list_title, located.list_title)
+    walk = %{value: located.value, from: 0, adjust: Views.adjuster(run.match)}
+
     lookup =
-      case Store.locate(store, located.node, Paths.steps_of(path), located.lookup) do
+      case Store.locate(store, located.node, Paths.steps_of(path), start, walk) do
         nil ->
           Messages.lookup(
             located.lookup.mpath ++ Enum.map(path, &to_string/1),
@@ -1079,11 +1301,23 @@ defmodule FeaturevisorSchemas.Handle do
           )
 
         field ->
-          Messages.lookup(field.mpath, field.scopes, Engine.title_of(field.node, store))
+          Messages.lookup(
+            field.mpath,
+            field.scopes,
+            Engine.title_of(field.node, store) || field.list_title
+          )
       end
 
+    # What a refinement that failed gave for its message, never over `refine` or `title`.
+    extra =
+      given
+      |> Map.new(fn {name, value} -> {to_string(name), value} end)
+      |> Map.drop(["refine", "title"])
+
     params =
-      if check.kind == :refine, do: %{"refine" => check.key}, else: %{"optionSource" => check.key}
+      if check.kind == :refine,
+        do: Map.put(extra, "refine", check.key),
+        else: %{"optionSource" => check.key}
 
     own = if code == "refineError", do: nil, else: check.message
     reporting = %{run | issues: []}
@@ -1105,6 +1339,29 @@ defmodule FeaturevisorSchemas.Handle do
     end)
   end
 
+  defp describe_plain(handle, root, facts, match, read, reads) do
+    store = store(handle)
+    walk = plain_walk(facts, match)
+
+    case Store.locate(store, root, handle.steps, %{mpath: [], scopes: []}, walk) do
+      nil ->
+        nil
+
+      field when reads == false and walk == nil ->
+        field
+
+      field ->
+        adjust = if walk, do: walk.adjust, else: fn node, _value -> node end
+
+        %{
+          node: Views.resolve_tree(field.node, :undefined, adjust, store, read, :undefined, true),
+          required: field.required,
+          excluded: field.excluded,
+          value: :undefined
+        }
+    end
+  end
+
   # What this handle describes: its node, in a view resolved with the matching mutations
   # applied at every depth and what its keywords read in their place, and where its field
   # stands. With open, it keeps every variant, whichever one the view's values say.
@@ -1113,34 +1370,16 @@ defmodule FeaturevisorSchemas.Handle do
     view = handle.view
 
     if view == nil do
-      walk = plain_walk(Store.facts(store, handle.key, root), root)
+      facts = Store.facts(store, handle.key, root)
 
-      case Store.locate(store, root, handle.steps, %{mpath: [], scopes: []}, walk) do
-        nil ->
-          nil
-
-        field when reads == false and walk == nil ->
-          field
-
-        field ->
-          adjust = if walk, do: walk.adjust, else: fn node, _value -> node end
-
-          described = fn read ->
-            %{
-              node:
-                Views.resolve_tree(field.node, :undefined, adjust, store, read, :undefined, true),
-              required: field.required,
-              excluded: field.excluded,
-              value: :undefined
-            }
-          end
-
-          # What its keywords read follows the context around it, with no condition matched.
-          if reads,
-            do:
-              Store.read(store, handle.key, nil, fn _context, _match, read -> described.(read) end),
-            else: described.(nil)
-      end
+      # What its keywords read, and the mutations that read the context alone, follow the
+      # context around it, with no condition that reads the input matched.
+      if reads or facts.context_mutates,
+        do:
+          Store.read(store, handle.key, nil, fn _context, match, read ->
+            describe_plain(handle, root, facts, match, if(reads, do: read), reads)
+          end),
+        else: describe_plain(handle, root, facts, nil, nil, reads)
     else
       # A view's mutations match in the schema's evaluation, with the view's context.
       Store.read(store, handle.key, view.context, fn _context, match, read ->

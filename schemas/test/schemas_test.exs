@@ -45,6 +45,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
       "hash" => "s1",
       "type" => "object",
       "properties" => %{"taxId" => %{"type" => "string"}, "name" => %{"type" => "string"}},
+      "required" => [],
       "mutations" => [
         %{
           "key" => "dutch",
@@ -419,6 +420,129 @@ defmodule FeaturevisorSchemas.SchemasTest do
     assert messages.(written) == expected
     assert messages.(nested) == expected
     assert messages.(Map.merge(written, nested)) == expected
+  end
+
+  describe "checks in code, as JavaScript's round 1 has them" do
+    @returns %{
+      "hash" => "r1",
+      "type" => "object",
+      "properties" => %{
+        "orderId" => %{"type" => "string"},
+        "slug" => %{"type" => "string", "annotations" => %{"title" => "Slug"}},
+        "items" => %{
+          "type" => "array",
+          "items" => %{
+            "type" => "object",
+            "properties" => %{"sku" => %{"type" => "string"}, "role" => %{"type" => "string"}}
+          }
+        }
+      },
+      "mutations" => [
+        %{
+          "key" => "withNote",
+          "conditions" => "*",
+          "operations" => [
+            %{
+              "op" => "set",
+              "path" => ["properties", "note"],
+              "value" => %{"type" => "string", "annotations" => %{"title" => "Note"}}
+            }
+          ]
+        }
+      ]
+    }
+
+    defp returns_schemas, do: FeaturevisorSchemas.create(instance(%{"returns" => @returns}))
+
+    test "a failed refinement gives params that join its issue's and fill its message" do
+      taken = %Refinement{
+        key: "slugFree",
+        path: "slug",
+        message: "{slug} is taken, ask {refine} or {title}",
+        check: fn _slug, _info -> {:invalid, %{slug: "ada", refine: "no", title: "no"}} end
+      }
+
+      handle = FeaturevisorSchemas.get(returns_schemas(), "returns", refine: [taken])
+      {:error, [issue]} = Handle.validate(handle, %{"slug" => "ada"})
+
+      assert issue.code == "refine"
+      assert issue.params == %{"slug" => "ada", "refine" => "slugFree", "title" => "Slug"}
+      assert issue.message == "ada is taken, ask slugFree or Slug"
+    end
+
+    test "the checks that reach one place run in order and stop at the first that fails" do
+      parent = self()
+      check = fn name, answer -> fn _value, _info -> send(parent, name) && answer end end
+
+      refine = [
+        %Refinement{key: "format", path: "slug", check: check.(:format, false)},
+        %Refinement{key: "taken", path: "slug", check: check.(:taken, true)},
+        %Refinement{key: "other", path: "orderId", check: check.(:other, true)}
+      ]
+
+      handle = FeaturevisorSchemas.get(returns_schemas(), "returns", refine: refine)
+
+      {:error, [%{params: %{"refine" => "format"}}]} =
+        Handle.validate(handle, %{"slug" => "a", "orderId" => "1"})
+
+      assert_received :format
+      assert_received :other
+      refute_received :taken
+    end
+
+    test "a check's issue on a field only a mutation adds has that field's title" do
+      noted = %Refinement{key: "noted", path: "note", check: fn _note, _info -> false end}
+      handle = FeaturevisorSchemas.get(returns_schemas(), "returns", refine: [noted])
+      {:error, [issue]} = Handle.validate(handle, %{"note" => "x"})
+
+      assert issue.params["title"] == "Note"
+    end
+
+    test "reads and dependents include what checks and option sources read" do
+      handle =
+        FeaturevisorSchemas.get(returns_schemas(), "returns",
+          option_sources: [
+            %OptionSource{
+              key: "orderItems",
+              path: "items[].sku",
+              reads: ["orderId"],
+              lookup: fn _value, _info -> {:ok, %{}} end
+            }
+          ],
+          refine: [
+            %Refinement{
+              key: "oneAdmin",
+              path: "items",
+              reads: ["items[].role"],
+              check: fn _value, _info -> true end
+            }
+          ]
+        )
+
+      assert Handle.reads(handle) == ["orderId", "items[].role"]
+      assert Handle.dependents(handle, "orderId") == ["items[].sku"]
+      assert Handle.dependents(handle, "items.2.role") == ["items"]
+      plain = FeaturevisorSchemas.get(returns_schemas(), "returns")
+      assert Handle.reads(plain) == []
+    end
+
+    test "options a call does not take are refused, naming the shape" do
+      s = returns_schemas()
+
+      assert_raise ArgumentError, ~r/takes the options/, fn ->
+        FeaturevisorSchemas.get(s, "returns", context: %{"plan" => "paid"})
+      end
+
+      handle = FeaturevisorSchemas.get(s, "returns")
+
+      assert_raise ArgumentError, ~r/context: context/, fn ->
+        Handle.validate(handle, %{}, plan: "paid")
+      end
+
+      assert_raise ArgumentError, ~r/context: context/, fn ->
+        Handle.from_form_data(handle, "slug=a", locale: "nl")
+      end
+    end
   end
 
   test "words issues from the form, the application and the translator" do

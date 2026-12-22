@@ -100,7 +100,12 @@ defmodule FeaturevisorSchemas.Derived do
         %FieldConstraints{required: required} |> struct(range_of(rules))
 
       type ->
-        %FieldConstraints{required: required, multiple: type == "array"}
+        %FieldConstraints{
+          required: required,
+          multiple: type == "array",
+          min_items: if(type == "array", do: Values.number(rules, "minItems")),
+          max_items: if(type == "array", do: Values.number(rules, "maxItems"))
+        }
     end
   end
 

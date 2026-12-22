@@ -260,10 +260,9 @@ defmodule FeaturevisorSchemas.FormsTest do
     assert length(value["tags"]) == count
     assert time < 5_000_000
 
-    # Names with an index no smaller than the number of names are left out, so a few names
-    # never fill a list of millions.
+    # A far index is one row, numbered from 0, so a few names never fill a list of millions.
     assert Handle.from_form_data(account, [{"tags.5000000", "x"}, {"kind", "personal"}])["tags"] ==
-             nil
+             ["x"]
 
     {time, value} = :timer.tc(fn -> Handle.from_form_data(account, indexed) end)
     assert length(value["tags"]) == count
@@ -318,10 +317,17 @@ defmodule FeaturevisorSchemas.FormsTest do
     assert_received :changed
     refute_received :account_changed
 
-    # A view's own context is part of what its rules say.
+    # A view's own context is part of what its rules say, as a digest of what they read, and
+    # never the context in clear.
     view = Handle.with_input(limited, %{}, context: %{"plan" => "free"})
-    assert Handle.version(view) =~ Handle.version(limited)
+    assert String.starts_with?(Handle.version(view), "lim1 ")
     refute Handle.version(view) == Handle.version(limited)
+    refute Handle.version(view) =~ "free"
+
+    # A change to an attribute nothing reads changes nothing.
+    now = Handle.version(limited)
+    Featurevisor.set_context(f, %{"plan" => "paid", "locale" => "nl"})
+    assert Handle.version(limited) == now
     assert Handle.constraints(Handle.field(view, "name")).max_length == 5
 
     stop.()
@@ -445,9 +451,13 @@ defmodule FeaturevisorSchemas.FormsTest do
     assert {:ok, _} = Handle.validate(backtracking, String.duplicate("a", 60))
   end
 
-  test "form data reads a fraction for an integer, and takes the body as text" do
+  test "form data reads a sign and digits for an integer, and takes the body as text" do
     bare = handle("bare")
-    assert Handle.from_form_data(bare, [{"age", "1.5"}]) == %{"age" => 1.5}
+    # A fraction, a point or an exponent is text, which the integer's type refuses.
+    for text <- ["1.5", "55.000", "1e3"],
+        do: assert(Handle.from_form_data(bare, [{"age", text}]) == %{"age" => text})
+
+    assert Handle.from_form_data(bare, [{"age", " +7 "}]) == %{"age" => 7}
     assert Handle.from_form_data(bare, [{"age", "12"}]) == %{"age" => 12}
 
     assert Handle.from_form_data(bare, [{"age", "12345678901234567890"}]) == %{

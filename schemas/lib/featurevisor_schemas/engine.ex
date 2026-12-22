@@ -91,6 +91,7 @@ defmodule FeaturevisorSchemas.Engine do
       clean: options[:clean] || false,
       facts: options[:facts],
       issues: [],
+      entries_above: nil,
       trial: false,
       failed: false,
       # The paths of the issues of shape found so far, newest first, which hold
@@ -578,6 +579,20 @@ defmodule FeaturevisorSchemas.Engine do
   defp validate_items([item | rest], items, index, run, at) do
     position = child_position(at, index, "[]", at.around)
 
+    # An item without a title of its own takes its list's, the nearest list's where lists nest.
+    position =
+      case items do
+        {:ok, node} when is_map(node) ->
+          if at.lookup.title != nil and title_of(node, run.store) == nil,
+            do: %{position | lookup: %{position.lookup | title: at.lookup.title}},
+            else: position
+
+        _ ->
+          if at.lookup.title != nil,
+            do: %{position | lookup: %{position.lookup | title: at.lookup.title}},
+            else: position
+      end
+
     run =
       case items do
         {:ok, node} ->
@@ -891,7 +906,8 @@ defmodule FeaturevisorSchemas.Engine do
   defp safe_operation?(_operation), do: false
 
   # Whether a delivered node holds nothing this release cannot read, and no keyword that reads.
-  def clean_node?(node), do: inspect_node(node) == {:ok, []}
+  def clean_node?(node, store),
+    do: inspect_node(node) == {:ok, []} and Store.unsupported_conditions(store, node) == nil
 
   # A node's rules by its type: the type itself, then the keywords that type takes.
   defp validate_typed(node, value, run, at) do
@@ -1007,6 +1023,12 @@ defmodule FeaturevisorSchemas.Engine do
       true -> at ++ list
     end
   end
+
+  # The rule of a list of consts' enum issue is its oneOf, so a mutation that changes, adds or
+  # removes a branch is named.
+  defp rule_at(at, %{"oneOf" => branches} = current, _path, "enum", _params, _store)
+       when is_list(branches) and not is_map_key(current, "enum"),
+       do: at ++ ["oneOf"]
 
   defp rule_at(at, _current, path, "additionalProperties", _params, _store),
     do: at ++ ["properties", List.last(path)]
@@ -1128,25 +1150,82 @@ defmodule FeaturevisorSchemas.Engine do
     end)
   end
 
-  # Applies one mutation's operations, as the SDK does. A change past a reference stays with
-  # the reference instead, since the schema it leads to belongs to every other use too, and
-  # can change on its own.
-  defp apply_mutation(rules, mutation) do
-    operations = mutation["operations"]
+  # The operations the SDK knows, whose paths must reach what they change. The SDK refuses any other.
+  @operations ~w(set append appendUnique removeValue prepend before after remove)
 
-    if is_list(operations) and
-         Enum.any?(operations, &(is_map(&1) and past_reference(rules, &1["path"]) != nil)) do
-      Enum.reduce(operations, rules, &apply_past(&2, &1, mutation))
-    else
-      Featurevisor.apply_variable_operations(
-        rules,
-        if(is_list(operations), do: operations, else: :invalid)
-      )
+  # What one part of an operation's path reaches in a node's rules, or :undefined for nothing.
+  defp reached_by(current, part) when is_list(current) do
+    case part do
+      index when is_integer(index) and index >= 0 ->
+        Enum.at(current, index, :undefined)
+
+      %{"select" => %{"property" => property, "values" => values}}
+      when is_binary(property) and is_list(values) ->
+        Enum.find(current, :undefined, fn item ->
+          is_map(item) and Map.has_key?(item, property) and item[property] in values
+        end)
+
+      _ ->
+        :undefined
+    end
+  end
+
+  defp reached_by(current, part) when is_map(current) and is_binary(part),
+    do: Map.get(current, part, :undefined)
+
+  defp reached_by(_current, _part), do: :undefined
+
+  # Whether an operation's path reaches what it changes, as lint requires: every part must be
+  # there, but for a `set` that adds a key to an object, or an item at a list's end. The SDK
+  # applies variables' operations that reach nothing as if they did, and a schema's mutation
+  # that does is from a datafile lint never checked, which fails closed.
+  defp operation_reaches?(rules, %{"op" => op, "path" => path}),
+    do: reaches_by?(rules, path, op)
+
+  defp reaches_by?(_current, [], _op), do: true
+
+  defp reaches_by?(current, [part | rest], op) do
+    case reached_by(current, part) do
+      # Nothing is there: only the last part of a `set` can add it, to an object or at a list's end.
+      :undefined ->
+        rest == [] and op == "set" and
+          if(is_list(current),
+            do: part == length(current),
+            else: is_map(current) and is_binary(part)
+          )
+
+      next ->
+        reaches_by?(next, rest, op)
+    end
+  end
+
+  # Applies one mutation's operations in order, as the SDK does, each of which must reach what it
+  # changes. A change past a reference stays with the reference instead, since the schema it
+  # leads to belongs to every other use too, and can change on its own. There it must reach what
+  # it changes too.
+  defp apply_mutation(rules, mutation) do
+    case mutation["operations"] do
+      operations when is_list(operations) ->
+        Enum.reduce(operations, rules, &apply_past(&2, &1, mutation))
+
+      other ->
+        Featurevisor.apply_variable_operations(rules, other)
     end
   end
 
   defp apply_past(rules, operation, mutation) do
-    case past_reference(rules, operation["path"]) do
+    owner = if is_map(operation), do: past_reference(rules, operation["path"])
+    checked = is_map(operation) and operation["op"] in @operations and is_list(operation["path"])
+
+    if owner == nil and checked and not operation_reaches?(rules, operation),
+      do:
+        raise(
+          ArgumentError,
+          "Mutation #{inspect(mutation["key"])} cannot apply #{operation["op"]} at " <>
+            "#{inspect(operation["path"])}, which reaches nothing"
+        )
+
+    case owner do
       nil ->
         Featurevisor.apply_variable_operations(rules, [operation])
 
@@ -1266,7 +1345,7 @@ defmodule FeaturevisorSchemas.Engine do
     before = length(run.shapes)
     run = validate_rules(node, value, run, at, reads)
 
-    if is_map(value) do
+    if is_map(value) and not (run.entries_above != nil and at.depth >= run.entries_above) do
       depth = at.depth
 
       found =
@@ -1426,9 +1505,19 @@ defmodule FeaturevisorSchemas.Engine do
         fail_closed(keyword, format, run, at)
 
       {:ok, reads} ->
-        if mutations?(node),
-          do: validate_mutations(node, value, run, at),
-          else: validate_scoped(node, value, run, at, reads)
+        construct = if run.clean, do: nil, else: Store.unsupported_conditions(run.store, node)
+
+        cond do
+          construct != nil ->
+            Store.conditions_unsupported(run.store, run.schema, construct)
+            report(run, at, "refineError", %{})
+
+          mutations?(node) ->
+            validate_mutations(node, value, run, at)
+
+          true ->
+            validate_scoped(node, value, run, at, reads)
+        end
     end
   end
 
