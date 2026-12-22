@@ -31,7 +31,6 @@ defmodule FeaturevisorSchemas.IssueCode do
     "uniqueItems",
     "required",
     "additionalProperties",
-    "dependentRequired",
     "oneOf",
     "refine",
     "refineError",
@@ -95,9 +94,6 @@ defmodule FeaturevisorSchemas.IssueCode do
 
   @doc "`additionalProperties`."
   defmacro additional_properties, do: "additionalProperties"
-
-  @doc "`dependentRequired`."
-  defmacro dependent_required, do: "dependentRequired"
 
   @doc "`oneOf`."
   defmacro one_of, do: "oneOf"

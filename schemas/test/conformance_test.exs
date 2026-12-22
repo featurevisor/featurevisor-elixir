@@ -318,14 +318,141 @@ defmodule FeaturevisorSchemas.ConformanceTest do
     end
   end
 
-  test "form data is read as JavaScript reads it" do
+  test "form data is read as JavaScript reads it, as pairs and as a raw body" do
     for form <- @expected["forms"] do
       handle = FeaturevisorSchemas.get(schemas_for(), form["schema"])
       data = Enum.map(form["data"], fn [name, text] -> {name, text} end)
 
       assert canonical(Handle.from_form_data(handle, data)) == canonical(form["value"]),
              inspect(form["data"])
+
+      assert canonical(Handle.from_form_data(handle, form["body"])) == canonical(form["value"]),
+             inspect(form["body"])
     end
+  end
+
+  # The JSON an issue is written as, and what flattening a list of them gives.
+  defp json(value), do: value |> Jason.encode!() |> Jason.decode!()
+
+  # Messages by field, each field's in the order the issues came in.
+  defp sorted_messages(%{"formErrors" => form, "fieldErrors" => fields}),
+    do: {Enum.sort(form), Map.new(fields, fn {field, list} -> {field, Enum.sort(list)} end)}
+
+  test "issues and what flattening them gives are the JSON JavaScript writes" do
+    for test_case <- @expected["cases"], test_case["issues"] != [] do
+      {:error, issues} =
+        schemas_for(test_case["context"])
+        |> FeaturevisorSchemas.validate(test_case["schema"], test_case["value"])
+
+      assert issues |> Enum.map(&canonical(json(&1))) |> Enum.sort() ==
+               test_case["issues"] |> Enum.map(&canonical/1) |> Enum.sort()
+
+      assert sorted_messages(json(FeaturevisorSchemas.flatten(issues))) ==
+               sorted_messages(test_case["flattened"])
+    end
+  end
+
+  test "a server's own issues are ordered and flattened with the schema's" do
+    for merged <- @expected["merged"] do
+      schemas = schemas_for()
+      handle = FeaturevisorSchemas.get(schemas, merged["schema"])
+      {:error, found} = Handle.validate(handle, merged["value"])
+
+      extra =
+        for issue <- merged["extra"],
+            do: Issue.new(issue["path"], issue["code"], issue["message"])
+
+      # A server's own issue goes first, so at one place it comes before the schema's.
+      ordered = FeaturevisorSchemas.order_issues(extra ++ found, handle)
+
+      assert Enum.map(ordered, &[&1.path, &1.code]) == merged["ordered"]
+
+      assert sorted_messages(json(FeaturevisorSchemas.flatten(ordered))) ==
+               sorted_messages(merged["flattened"])
+    end
+  end
+
+  test "a field far past the end of a list is judged alone, and at once" do
+    for far <- @expected["farIndexes"] do
+      handle = FeaturevisorSchemas.get(schemas_for(), far["schema"])
+      field = handle |> Handle.with_input(far["input"]) |> Handle.field(far["field"])
+
+      {microseconds, result} = :timer.tc(fn -> Handle.validate(field, far["value"]) end)
+
+      assert microseconds < 1_000_000, far["field"]
+
+      assert result |> issues_of() |> Enum.map(&canonical(json(&1))) |> Enum.sort() ==
+               far["issues"] |> Enum.map(&canonical/1) |> Enum.sort(),
+             far["field"]
+    end
+  end
+
+  test "the last wording step is handed every issue" do
+    for translation <- @expected["translations"] do
+      translate = fn issue, _info ->
+        if issue.code == "required", do: nil, else: "#{issue.code}|#{issue.message}"
+      end
+
+      schemas =
+        FeaturevisorSchemas.create(
+          Featurevisor.create_featurevisor(datafile: @built, log_level: :fatal),
+          translate: translate
+        )
+
+      handle = FeaturevisorSchemas.get(schemas, translation["schema"])
+      {:error, issues} = Handle.validate(handle, translation["value"])
+
+      # Validation promises no order, so the messages are compared without one.
+      assert issues |> Enum.map(& &1.message) |> Enum.sort() ==
+               Enum.sort(translation["messages"])
+    end
+  end
+
+  test "a handle kept from the start reads each datafile set with the same revision" do
+    first = hd(@expected["updates"])["datafile"]
+
+    f = Featurevisor.create_featurevisor(datafile: first, log_level: :fatal)
+    schemas = FeaturevisorSchemas.create(f)
+
+    handle =
+      FeaturevisorSchemas.get(schemas, hd(@expected["updates"])["schema"])
+
+    for update <- @expected["updates"] do
+      Featurevisor.set_datafile(f, update["datafile"])
+
+      assert handle
+             |> Handle.validate(update["value"])
+             |> issues_of()
+             |> Enum.map(&canonical(json(&1))) ==
+               Enum.map(update["issues"], &canonical/1)
+    end
+  end
+
+  test "the constants name exactly the codes and kinds JavaScript has" do
+    assert FeaturevisorSchemas.IssueCode.all() == @expected["codes"]["issues"]
+    assert FeaturevisorSchemas.RenderAs.all() == @expected["codes"]["renderAs"]
+  end
+
+  test "keys come in name order by code point, whatever order the datafile has" do
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: %{
+          "schemaVersion" => "4",
+          "revision" => "1",
+          "segments" => %{},
+          "features" => %{},
+          "schemas" => %{
+            "zeta" => %{"type" => "string"},
+            "Zeta" => %{"type" => "string"},
+            "alpha" => %{"type" => "string"},
+            "\u00E9clair" => %{"type" => "string"}
+          }
+        },
+        log_level: :fatal
+      )
+
+    assert FeaturevisorSchemas.keys(FeaturevisorSchemas.create(f)) ==
+             ["Zeta", "alpha", "zeta", "\u00E9clair"]
   end
 
   test "field paths read as JavaScript reads them" do
