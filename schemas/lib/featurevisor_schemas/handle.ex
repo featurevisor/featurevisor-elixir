@@ -235,7 +235,8 @@ defmodule FeaturevisorSchemas.Handle do
         false
       )
 
-    {read, indexes} = path |> Paths.parse() |> Views.canonical_read()
+    steps = Paths.parse(path)
+    {read, indexes} = Views.canonical_read(steps)
 
     found = Map.get(index, read, [])
 
@@ -244,12 +245,54 @@ defmodule FeaturevisorSchemas.Handle do
     # What a check in code or an option source reads makes its field one to validate again. A check
     # reads every row its reads name, so its field stays every row's, and one that reads its own
     # field across rows, such as a unique email, makes the other rows' fields dependents.
+    checks = check_reads(handle)
+
     checked =
-      for {^read, target} <- check_reads(handle),
+      for {^read, target} <- checks,
           target != read or String.contains?(target, "[]"),
           do: target
 
-    Enum.uniq(placed ++ checked)
+    # A change inside what a rule reads changes what it reads, so what reads around this field
+    # is a dependent too, the nearest first and never the whole value. Only the prefixes are
+    # looked up, not the whole index.
+    around =
+      for n <- (length(steps) - 1)..1//-1,
+          key = steps |> Enum.take(n) |> Views.canonical_read() |> elem(0),
+          dependent <-
+            Enum.map(Map.get(index, key, []), &Views.place_indexes(&1, key, indexes)) ++
+              for(
+                {^key, target} <- checks,
+                target != key or String.contains?(target, "[]"),
+                do: target
+              ),
+          do: dependent
+
+    # A change here changes everything inside it, so what reads a field inside is a dependent
+    # too, except the fields at or inside this one, which validating it covers.
+    within = fn inner ->
+      byte_size(inner) > byte_size(read) and String.starts_with?(inner, read) and
+        binary_part(inner, byte_size(read), 1) in [".", "["] and
+        Paths.at_or_inside?(Paths.parse(inner), Paths.parse(read))
+    end
+
+    inner =
+      for key <- Map.keys(index) |> Enum.sort(),
+          within.(key),
+          dependent <- index[key],
+          do: Views.place_indexes(dependent, key, indexes)
+
+    inner =
+      inner ++
+        for(
+          {key, target} <- checks,
+          within.(key),
+          target != key or String.contains?(target, "[]"),
+          do: target
+        )
+
+    outside = &(not Paths.at_or_inside?(Paths.parse(&1), steps))
+
+    Enum.uniq(placed ++ checked ++ Enum.filter(around, outside) ++ Enum.filter(inner, outside))
   end
 
   # The node as the datafile holds it, whose every mutation and issue says what its rules read.
@@ -1247,13 +1290,28 @@ defmodule FeaturevisorSchemas.Handle do
         handle.steps == [] ->
           [check]
 
-        # A field's handle carries the checks at or inside it. One that reads other
-        # fields needs the whole input, which only a view from the schema's root holds.
-        (reads != [] and not root_view?(handle)) or length(owner) < length(handle.steps) ->
+        # A field's handle carries the checks at or inside it.
+        length(owner) < length(handle.steps) ->
+          []
+
+        # One that reads outside the field needs the whole input, which only a view from the
+        # schema's root holds. One that reads only inside it is matched against the issues the
+        # handle has, so its reads are made relative to the handle, as the check's path is.
+        not root_view?(handle) and
+            not Enum.all?(reads, &Paths.at_or_inside?(&1, handle.steps)) ->
           []
 
         Enum.zip(handle.steps, owner) |> Enum.all?(fn {own, step} -> reaches?(step, own) end) ->
-          [%{check | steps: Enum.drop(owner, length(handle.steps))}]
+          own = length(handle.steps)
+
+          [
+            %{
+              check
+              | steps: Enum.drop(owner, own),
+                reads:
+                  if(root_view?(handle), do: reads, else: Enum.map(reads, &Enum.drop(&1, own)))
+            }
+          ]
 
         true ->
           []

@@ -588,6 +588,87 @@ defmodule FeaturevisorSchemas.SchemasTest do
       assert Handle.dependents(handle, "orderId") == []
     end
 
+    test "a field's handle runs a check that reads only inside the field" do
+      ok = fn _value, _info -> true end
+
+      contacts = %{
+        "hash" => "con1",
+        "type" => "object",
+        "properties" => %{
+          "contact" => %{"type" => "string"},
+          "summary" => %{"type" => "string"},
+          "lines" => %{
+            "type" => "array",
+            "items" => %{"type" => "object", "properties" => %{"qty" => %{"type" => "number"}}}
+          },
+          "invites" => %{
+            "type" => "array",
+            "items" => %{
+              "type" => "object",
+              "properties" => %{"name" => %{"type" => "string"}, "email" => %{"type" => "string"}}
+            }
+          },
+          "emergencyContacts" => %{
+            "type" => "array",
+            "items" => %{
+              "type" => "object",
+              "properties" => %{"primary" => %{"type" => "boolean"}}
+            }
+          }
+        }
+      }
+
+      handle =
+        FeaturevisorSchemas.get(
+          FeaturevisorSchemas.create(instance(%{"contacts" => contacts})),
+          "contacts",
+          refine: [
+            %Refinement{
+              key: "uniqueEmail",
+              path: "invites[].email",
+              reads: ["invites[].email"],
+              check: ok
+            },
+            %Refinement{
+              key: "summaryFits",
+              path: "summary",
+              reads: ["invites[].email"],
+              check: ok
+            },
+            %Refinement{key: "totalFits", path: "summary", reads: ["lines"], check: ok},
+            %Refinement{
+              key: "onePrimary",
+              path: "emergencyContacts",
+              reads: ["emergencyContacts[].primary"],
+              check: fn rows, _info -> Enum.count(rows, & &1["primary"]) == 1 end
+            },
+            %Refinement{
+              key: "rowFits",
+              path: "emergencyContacts[]",
+              reads: ["emergencyContacts[].primary"],
+              check: fn row, _info -> row["primary"] != nil end
+            }
+          ]
+        )
+
+      field = &Handle.field(handle, &1)
+
+      {:error, [issue]} =
+        Handle.validate(field.("emergencyContacts"), [%{"primary" => true}, %{"primary" => true}])
+
+      assert issue.code == "refine"
+      assert {:ok, _} = Handle.validate(field.("emergencyContacts"), [%{"primary" => true}])
+
+      # A row's handle does not hold the other rows that a read of `[]` names, so it runs none of them.
+      assert {:ok, _} = Handle.validate(field.("emergencyContacts.1"), %{})
+
+      # What reads around a field is a dependent, and what reads across rows stays for a row.
+      assert Handle.dependents(handle, "lines.0.qty") == ["summary"]
+      assert Handle.dependents(handle, "invites.0") == ["invites[].email", "summary"]
+      assert Handle.dependents(handle, "invites.1.name") == []
+      assert Handle.dependents(handle, "invites") == ["summary"]
+    end
+
     test "params a check gives hold JSON values, or the check fails closed" do
       refine = fn params ->
         %Refinement{key: "bad", path: "slug", check: fn _slug, _info -> {:invalid, params} end}

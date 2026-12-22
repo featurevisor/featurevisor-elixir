@@ -858,7 +858,7 @@ defmodule FeaturevisorSchemas.Views do
   # excluded field as absent. Answers a map from a read to the fields to validate again, in
   # the order they were found.
   def dependents_of(node, store) do
-    state = %{keys: [], index: %{}, entries: [], hides: []}
+    state = %{keys: [], index: %{}, entries: [], hides: [], rewritten: []}
     state = visit_dependents(node, "", [], nil, store, state)
     state = optionals(state, node, "", [], store)
     # Entries judge no shape themselves, so one pass over what the rest can change is enough.
@@ -880,8 +880,14 @@ defmodule FeaturevisorSchemas.Views do
         Enum.reduce(children(current), state, fn {child, name, many}, state ->
           path = child_read(at, name, many)
 
+          # An object the parent always requires is there whatever its fields hold, so they decide
+          # nothing about it, unless a mutation can change what the parent requires.
+          always =
+            is_list(current["required"]) and name in current["required"] and
+              at not in state.rewritten and not Derived.takes_null?(child, store)
+
           state =
-            if name && holds_object?(child, store) do
+            if name && not always && holds_object?(child, store) do
               fields = child |> own_fields(seen, store, []) |> Enum.map(&Paths.join_key(path, &1))
               reads = inside(child, path, seen, store, [])
 
@@ -1039,6 +1045,13 @@ defmodule FeaturevisorSchemas.Views do
         fields = changed_fields(operation, written, listed, store)
         # A field written whole is excluded, or not, as what is written says.
         excludes = written.rest == [] or Values.own(written.part, "excluded") != :undefined
+
+        # The places whose `required` a mutation writes, and those it writes whole, which can
+        # change what an object always requires.
+        state =
+          if written.rest == [] or List.first(written.rest) == "required",
+            do: %{state | rewritten: [placed(at, written.at) | state.rewritten]},
+            else: state
 
         state =
           for path <- inputs_of(mutation["conditions"]),

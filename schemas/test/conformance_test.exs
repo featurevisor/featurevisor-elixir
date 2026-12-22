@@ -635,6 +635,18 @@ defmodule FeaturevisorSchemas.ConformanceTest do
     end
   end
 
+  test "a change to a group, a list or a row has the dependents recorded" do
+    schemas = by_value_schemas()
+
+    for %{"schema" => schema, "path" => path, "dependents" => dependents} <-
+          @expected["byValue"]["dependents"] do
+      handle = FeaturevisorSchemas.get(schemas, schema)
+
+      assert {path, Enum.sort(Handle.dependents(handle, path))} ==
+               {path, Enum.sort(dependents)}
+    end
+  end
+
   test "a form starts by the value, and a saved optional object that holds nothing starts as none" do
     schemas = by_value_schemas()
 
