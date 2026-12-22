@@ -40,7 +40,9 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
       "min" => value.min,
       "max" => value.max,
       "step" => value.step,
-      "multiple" => value.multiple || nil
+      "multiple" => value.multiple || nil,
+      "minItems" => value.min_items,
+      "maxItems" => value.max_items
     }
     |> Map.reject(fn {_key, item} -> is_nil(item) end)
   end
@@ -64,7 +66,19 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
     assert fixture["cases"] != []
   end
 
+  # Notes a difference, so a run says every case that differs, not the first.
+  defp compare(actual, wanted, label) do
+    if actual != wanted do
+      Process.put(
+        :differences,
+        [{label, actual, wanted} | Process.get(:differences, [])]
+      )
+    end
+  end
+
   test "random schemas and values answer as JavaScript does" do
+    Process.put(:differences, [])
+
     for {test_case, index} <- Enum.with_index(fixture()["cases"]) do
       datafile = %{
         "schemaVersion" => "4",
@@ -80,8 +94,11 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
 
       handle = f |> FeaturevisorSchemas.create() |> FeaturevisorSchemas.get("form")
 
-      assert Enum.sort(Handle.reads(handle)) == Enum.sort(test_case["reads"]),
-             "case #{index} reads"
+      compare(
+        Enum.sort(Handle.reads(handle)),
+        Enum.sort(test_case["reads"]),
+        "case #{index} reads"
+      )
 
       for {expected, position} <- Enum.with_index(test_case["values"]) do
         where = "case #{index} value #{position}"
@@ -101,26 +118,31 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
           |> Enum.map(&canonical(Map.put(&1, "schema", "form")))
           |> Enum.sort()
 
-        assert actual == wanted, "#{where} issues"
+        compare(actual, wanted, "#{where} issues")
 
         with {:ok, value} <- result do
-          assert canonical(value) == canonical(expected["validated"]), "#{where} validated"
+          compare(canonical(value), canonical(expected["validated"]), "#{where} validated")
         end
 
         view = Handle.with_input(handle, expected["value"])
 
-        assert canonical(Handle.payload(view)) == canonical(expected["payload"]),
-               "#{where} payload"
+        compare(
+          canonical(Handle.payload(view)),
+          canonical(expected["payload"]),
+          "#{where} payload"
+        )
 
         progress = Handle.progress(view)
 
         # In order: the order is part of what is answered.
-        assert progress.required == expected["progress"]["required"], "#{where} progress required"
-        assert progress.missing == expected["progress"]["missing"], "#{where} progress missing"
+        compare(progress.required, expected["progress"]["required"], "#{where} progress required")
+        compare(progress.missing, expected["progress"]["missing"], "#{where} progress missing")
 
-        assert canonical(Handle.starting_values(handle, expected["value"])) ==
-                 canonical(expected["startingValues"]),
-               "#{where} starting values"
+        compare(
+          canonical(Handle.starting_values(handle, expected["value"])),
+          canonical(expected["startingValues"]),
+          "#{where} starting values"
+        )
 
         for {path, wanted} <- expected["fields"] do
           field = Handle.field(view, path)
@@ -138,19 +160,33 @@ defmodule FeaturevisorSchemas.AgreementConformanceTest do
                Enum.map(Handle.options(field), & &1.fields)}
             end
 
-          assert canonical(constraints) == canonical(wanted["constraints"]),
-                 "#{where} #{path} constraints"
+          compare(
+            canonical(constraints),
+            canonical(wanted["constraints"]),
+            "#{where} #{path} constraints"
+          )
 
-          assert canonical(options) == canonical(wanted["options"]), "#{where} #{path} options"
-          assert Handle.render_as(field) == wanted["renderAs"], "#{where} #{path} renderAs"
-          assert Handle.excluded?(field) == wanted["excluded"], "#{where} #{path} excluded"
+          compare(canonical(options), canonical(wanted["options"]), "#{where} #{path} options")
+          compare(Handle.render_as(field), wanted["renderAs"], "#{where} #{path} renderAs")
+          compare(Handle.excluded?(field), wanted["excluded"], "#{where} #{path} excluded")
 
-          assert Enum.sort(Handle.dependents(view, path)) == Enum.sort(wanted["dependents"]),
-                 "#{where} #{path} dependents"
+          compare(
+            Enum.sort(Handle.dependents(view, path)),
+            Enum.sort(wanted["dependents"]),
+            "#{where} #{path} dependents"
+          )
         end
       end
 
       Featurevisor.close(f)
     end
+
+    differences = Process.get(:differences) |> Enum.reverse()
+
+    assert differences == [],
+           "#{length(differences)} differ, the first:\n" <>
+             Enum.map_join(Enum.take(differences, 5), "\n", fn {label, actual, wanted} ->
+               "#{label}\n  actual: #{inspect(actual, limit: 40)}\n  wanted: #{inspect(wanted, limit: 40)}"
+             end)
   end
 end

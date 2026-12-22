@@ -61,73 +61,90 @@ defmodule FeaturevisorSchemas.ConformanceTest do
   end
 
   test "every validation case" do
-    for test_case <- @fixture["cases"] do
-      datafile = %{
-        "schemaVersion" => "4",
-        "revision" => "1",
-        "segments" => test_case["segments"] || %{},
-        "features" => %{},
-        "variables" => test_case["variables"] || %{},
-        "schemas" => test_case["schemas"]
-      }
-
-      test_process = self()
-
-      f =
-        Featurevisor.create_featurevisor(
-          datafile: Jason.encode!(datafile),
-          context: test_case["context"] || %{},
-          # Errors reach on_diagnostic only at their own level or below.
-          log_level: :error,
-          on_diagnostic: fn diagnostic -> send(test_process, {:diagnostic, diagnostic.code}) end
-        )
-
-      schemas = FeaturevisorSchemas.create(f)
-
-      expected =
-        test_case["issues"]
-        |> Enum.map(&canonical(Map.take(&1, ["code", "path", "params", "mutation"])))
-        |> Enum.sort()
-
-      # What a value that passes answers with.
-      answer = Map.get(test_case, "validated", Map.get(test_case, "payload", test_case["value"]))
-      handle = FeaturevisorSchemas.get(schemas, test_case["schema"])
-
-      # Twice, so a schema read again answers as a fresh one does.
-      for _ <- 1..2 do
-        result = Handle.validate(handle, test_case["value"])
-
-        actual =
-          result
-          |> issues_of()
-          |> Enum.map(&portable/1)
-          |> Enum.sort()
-
-        assert actual == expected, test_case["name"]
-
-        with {:ok, value} <- result do
-          assert canonical(value) == canonical(answer), test_case["name"]
-          assert canonical(Handle.validate!(handle, test_case["value"])) == canonical(answer)
-        end
+    failures =
+      for test_case <- @fixture["cases"],
+          reduce: [] do
+        failures ->
+          try do
+            validation_case(test_case)
+            failures
+          rescue
+            error in ExUnit.AssertionError ->
+              [{test_case["name"], Exception.message(error) |> String.slice(0, 700)} | failures]
+          end
       end
 
-      if Map.has_key?(test_case, "payload") do
-        view = Handle.with_input(handle, test_case["value"])
+    assert failures == []
+  end
 
-        assert canonical(Handle.payload(view)) == canonical(test_case["payload"]),
-               test_case["name"]
-      end
+  defp validation_case(test_case) do
+    (fn ->
+       datafile = %{
+         "schemaVersion" => "4",
+         "revision" => "1",
+         "segments" => test_case["segments"] || %{},
+         "features" => %{},
+         "variables" => test_case["variables"] || %{},
+         "schemas" => test_case["schemas"]
+       }
 
-      # The error diagnostics the case reports, each once, when it gives them.
-      if Map.has_key?(test_case, "diagnostics") do
-        assert Enum.sort(received_diagnostics([])) == Enum.sort(test_case["diagnostics"]),
-               test_case["name"]
-      else
-        received_diagnostics([])
-      end
+       test_process = self()
 
-      Featurevisor.close(f)
-    end
+       f =
+         Featurevisor.create_featurevisor(
+           datafile: Jason.encode!(datafile),
+           context: test_case["context"] || %{},
+           # Errors reach on_diagnostic only at their own level or below.
+           log_level: :error,
+           on_diagnostic: fn diagnostic -> send(test_process, {:diagnostic, diagnostic.code}) end
+         )
+
+       schemas = FeaturevisorSchemas.create(f)
+
+       expected =
+         test_case["issues"]
+         |> Enum.map(&canonical(Map.take(&1, ["code", "path", "params", "mutation"])))
+         |> Enum.sort()
+
+       # What a value that passes answers with.
+       answer = Map.get(test_case, "validated", Map.get(test_case, "payload", test_case["value"]))
+       handle = FeaturevisorSchemas.get(schemas, test_case["schema"])
+
+       # Twice, so a schema read again answers as a fresh one does.
+       for _ <- 1..2 do
+         result = Handle.validate(handle, test_case["value"])
+
+         actual =
+           result
+           |> issues_of()
+           |> Enum.map(&portable/1)
+           |> Enum.sort()
+
+         assert actual == expected, test_case["name"]
+
+         with {:ok, value} <- result do
+           assert canonical(value) == canonical(answer), test_case["name"]
+           assert canonical(Handle.validate!(handle, test_case["value"])) == canonical(answer)
+         end
+       end
+
+       if Map.has_key?(test_case, "payload") do
+         view = Handle.with_input(handle, test_case["value"])
+
+         assert canonical(Handle.payload(view)) == canonical(test_case["payload"]),
+                test_case["name"]
+       end
+
+       # The error diagnostics the case reports, each once, when it gives them.
+       if Map.has_key?(test_case, "diagnostics") do
+         assert Enum.sort(received_diagnostics([])) == Enum.sort(test_case["diagnostics"]),
+                test_case["name"]
+       else
+         received_diagnostics([])
+       end
+
+       Featurevisor.close(f)
+     end).()
   end
 
   defp schemas_for(context \\ %{}) do
@@ -145,8 +162,15 @@ defmodule FeaturevisorSchemas.ConformanceTest do
         |> Enum.map(&portable(&1, true))
         |> Enum.sort()
 
-      assert actual == Enum.sort(Enum.map(test_case["issues"], &canonical/1)),
-             "#{test_case["schema"]} #{inspect(test_case["value"])}"
+      expected = Enum.sort(Enum.map(test_case["issues"], &canonical/1))
+
+      if actual != expected,
+        do:
+          flunk(
+            "#{test_case["schema"]} #{inspect(test_case["value"])}\n" <>
+              "missing: #{inspect(expected -- actual, limit: :infinity)}\n" <>
+              "unexpected: #{inspect(actual -- expected, limit: :infinity)}"
+          )
     end
   end
 
@@ -158,7 +182,9 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       "min" => value.min,
       "max" => value.max,
       "step" => value.step,
-      "multiple" => value.multiple || nil
+      "multiple" => value.multiple || nil,
+      "minItems" => value.min_items,
+      "maxItems" => value.max_items
     }
     |> Map.reject(fn {_key, item} -> is_nil(item) end)
   end
@@ -167,6 +193,7 @@ defmodule FeaturevisorSchemas.ConformanceTest do
   defp member_handles do
     schemas = schemas_for()
     get = &FeaturevisorSchemas.get(schemas, &1)
+    in_nl = &FeaturevisorSchemas.get(schemas_for(%{"country" => "nl"}), &1)
     sign_up = get.("signUp")
     business = Handle.with_input(sign_up, %{"accountType" => "business"})
     delivery = get.("delivery")
@@ -238,6 +265,13 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       "membershipBusiness" => member_business,
       "membershipBusinessCompany" => Handle.field(member_business, "companyName"),
       "membershipGuest" => Handle.field(member_business, "guests.0"),
+      "membershipBusinessBilling" =>
+        member_business
+        |> Handle.field("billing")
+        |> Handle.with_input(%{"country" => "nl", "city" => 5}),
+      "membershipBilling" =>
+        get.("membership") |> Handle.field("billing") |> Handle.with_input(%{"city" => 5}),
+      "orderInNl" => in_nl.("order"),
       "booking" => booking,
       "bookingCheckIn" => Handle.field(booking, "checkIn"),
       "bookingStreet" => booking_street,
@@ -257,53 +291,55 @@ defmodule FeaturevisorSchemas.ConformanceTest do
     # The fixture describes every handle it lists, and nothing else.
     assert Enum.sort(Map.keys(handles)) == Enum.sort(Map.keys(@expected["members"]))
 
-    for {name, handle} <- handles do
-      wanted = @expected["members"][name]
-      assert Handle.path(handle) == wanted["path"], name
+    # Each member the fixture records, by handle, so a difference names both.
+    differences =
+      for {name, handle} <- handles,
+          {member, actual, wanted} <- described(handle, @expected["members"][name]),
+          canonical(actual) != canonical(wanted),
+          do:
+            "#{name} #{member}\n  actual: #{inspect(actual, limit: :infinity)}\n  wanted: #{inspect(wanted, limit: :infinity)}"
 
-      # Fields an order leaves out come in name order by code point, in every SDK.
-      assert Enum.map(Handle.fields(handle), &Handle.name/1) == wanted["fieldKeys"], name
+    assert differences == []
+  end
 
-      assert Handle.render_as(handle) == wanted["renderAs"], name
-      assert Enum.sort(Handle.reads(handle)) == Enum.sort(wanted["reads"]), name
-      assert canonical(Handle.annotations(handle)) == canonical(wanted["annotations"]), name
-      assert Handle.hash(handle) == wanted["hash"], name
+  defp described(handle, wanted) do
+    {constraints, options} =
+      if Handle.render_as(handle) == "object" do
+        {Map.new(Handle.field_constraints(handle), fn {path, value} ->
+           {path, constraints_map(value)}
+         end),
+         Map.new(Handle.field_options(handle), fn {path, options} ->
+           {path, Enum.map(options, & &1.fields)}
+         end)}
+      else
+        {constraints_map(Handle.constraints(handle)),
+         Enum.map(Handle.options(handle), & &1.fields)}
+      end
 
-      {constraints, options} =
-        if Handle.render_as(handle) == "object" do
-          {Map.new(Handle.field_constraints(handle), fn {path, value} ->
-             {path, constraints_map(value)}
-           end),
-           Map.new(Handle.field_options(handle), fn {path, options} ->
-             {path, Enum.map(options, & &1.fields)}
-           end)}
-        else
-          {constraints_map(Handle.constraints(handle)),
-           Enum.map(Handle.options(handle), & &1.fields)}
-        end
+    dependents =
+      Map.new(Handle.reads(handle), fn read ->
+        {read, read |> then(&Handle.dependents(handle, &1)) |> Enum.sort()}
+      end)
 
-      assert canonical(constraints) == canonical(wanted["constraints"]), name
-      assert canonical(options) == canonical(wanted["options"]), name
+    progress = Handle.progress(handle)
 
-      dependents =
-        Map.new(Handle.reads(handle), fn read -> {read, Handle.dependents(handle, read)} end)
-
-      assert canonical(Map.new(dependents, fn {read, list} -> {read, Enum.sort(list)} end)) ==
-               canonical(
-                 Map.new(wanted["dependents"], fn {read, list} -> {read, Enum.sort(list)} end)
-               ),
-             name
-
-      progress = Handle.progress(handle)
-      assert progress.required == wanted["progress"]["required"], "#{name} required"
-      assert progress.missing == wanted["progress"]["missing"], "#{name} missing"
-      assert Handle.excluded?(handle) == wanted["excluded"], name
-
-      assert canonical(Handle.starting_values(handle)) == canonical(wanted["startingValues"]),
-             name
-
-      assert canonical(Handle.payload(handle)) == canonical(wanted["payload"]), name
-    end
+    [
+      {"path", Handle.path(handle), wanted["path"]},
+      {"fieldKeys", Enum.map(Handle.fields(handle), &Handle.name/1), wanted["fieldKeys"]},
+      {"renderAs", Handle.render_as(handle), wanted["renderAs"]},
+      {"reads", Enum.sort(Handle.reads(handle)), Enum.sort(wanted["reads"])},
+      {"annotations", Handle.annotations(handle), wanted["annotations"]},
+      {"hash", Handle.hash(handle), wanted["hash"]},
+      {"constraints", constraints, wanted["constraints"]},
+      {"options", options, wanted["options"]},
+      {"dependents", dependents,
+       Map.new(wanted["dependents"], fn {read, list} -> {read, Enum.sort(list)} end)},
+      {"progress.required", progress.required, wanted["progress"]["required"]},
+      {"progress.missing", progress.missing, wanted["progress"]["missing"]},
+      {"excluded", Handle.excluded?(handle), wanted["excluded"]},
+      {"startingValues", Handle.starting_values(handle), wanted["startingValues"]},
+      {"payload", Handle.payload(handle), wanted["payload"]}
+    ]
   end
 
   test "a form starts as JavaScript does" do
@@ -312,9 +348,10 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       saved = start["saved"]
       context = start["context"]
 
-      assert canonical(Handle.starting_values(handle, saved, context: context)) ==
-               canonical(start["startingValues"]),
-             inspect(start)
+      actual = Handle.starting_values(handle, saved, context: context)
+
+      assert canonical(actual) == canonical(start["startingValues"]),
+             "#{inspect(start)}\nactual: #{inspect(actual)}"
     end
   end
 
@@ -369,6 +406,77 @@ defmodule FeaturevisorSchemas.ConformanceTest do
 
       assert sorted_messages(json(FeaturevisorSchemas.flatten_issues(ordered))) ==
                sorted_messages(merged["flattened"])
+    end
+  end
+
+  defp same_issues!(actual, test_case) do
+    actual = actual |> Enum.map(&canonical(json(&1))) |> Enum.sort()
+    expected = test_case["issues"] |> Enum.map(&canonical/1) |> Enum.sort()
+
+    if actual != expected,
+      do:
+        flunk(
+          "#{inspect(test_case)}\nmissing: #{inspect(expected -- actual)}\nunexpected: #{inspect(actual -- expected)}"
+        )
+  end
+
+  # A field handle's issues, in a view of `input` where the case has one.
+  defp field_result(handle, test_case, value) do
+    view =
+      if Map.has_key?(test_case, "input"),
+        do: Handle.with_input(handle, test_case["input"]),
+        else: handle
+
+    view |> Handle.field(test_case["field"]) |> Handle.validate(value) |> issues_of()
+  end
+
+  test "a view's field runs the issues entries of the objects around it" do
+    for test_case <- @expected["viewFields"] do
+      handle = FeaturevisorSchemas.get(schemas_for(), test_case["schema"])
+
+      same_issues!(field_result(handle, test_case, test_case["value"]), test_case)
+    end
+  end
+
+  test "forms are read under the mutations that match, on a datafile of their own" do
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: @expected["formsUnderMutations"]["datafile"],
+        log_level: :fatal
+      )
+
+    s = FeaturevisorSchemas.create(f)
+
+    for test_case <- @expected["formsUnderMutations"]["cases"] do
+      handle = FeaturevisorSchemas.get(s, test_case["schema"])
+
+      assert canonical(
+               Handle.from_form_data(handle, test_case["body"], context: test_case["context"])
+             ) == canonical(test_case["value"]),
+             inspect(test_case)
+    end
+  end
+
+  test "an open object's keys are worded by their own key, and its values by a star" do
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: @expected["openKeys"]["datafile"],
+        log_level: :fatal
+      )
+
+    s = FeaturevisorSchemas.create(f)
+
+    for test_case <- @expected["openKeys"]["cases"] do
+      handle = FeaturevisorSchemas.get(s, test_case["schema"])
+
+      issues =
+        if test_case["field"] do
+          field_result(handle, test_case, Map.get(test_case, "value", :undefined))
+        else
+          handle |> Handle.validate(test_case["value"]) |> issues_of()
+        end
+
+      same_issues!(issues, test_case)
     end
   end
 
