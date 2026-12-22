@@ -83,6 +83,15 @@ defmodule FeaturevisorSchemas.Constraints do
   end
 end
 
+defmodule FeaturevisorSchemas.Progress do
+  @moduledoc """
+  What a form has yet to fill: every field required now, by dots with each row's index, such as
+  `guests.1.email`, and those of them without a value.
+  """
+  defstruct required: [], missing: []
+  @type t :: %__MODULE__{required: [String.t()], missing: [String.t()]}
+end
+
 defmodule FeaturevisorSchemas.Option do
   @moduledoc """
   A choice a field allows: its value, its title when the schema or a source

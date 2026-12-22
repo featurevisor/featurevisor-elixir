@@ -51,7 +51,7 @@ defmodule FeaturevisorSchemas.ConformanceTest do
 
   test "is the version this runner knows" do
     assert @fixture["kind"] == "featurevisor.schemas-validation"
-    assert @fixture["schemaVersion"] == 2
+    assert @fixture["schemaVersion"] == 3
     assert @fixture["cases"] != []
   end
 
@@ -67,7 +67,7 @@ defmodule FeaturevisorSchemas.ConformanceTest do
         "revision" => "1",
         "segments" => test_case["segments"] || %{},
         "features" => %{},
-        "variables" => %{},
+        "variables" => test_case["variables"] || %{},
         "schemas" => test_case["schemas"]
       }
 
@@ -89,16 +89,33 @@ defmodule FeaturevisorSchemas.ConformanceTest do
         |> Enum.map(&canonical(Map.take(&1, ["code", "path", "params", "mutation"])))
         |> Enum.sort()
 
+      # What a value that passes answers with.
+      answer = Map.get(test_case, "validated", Map.get(test_case, "payload", test_case["value"]))
+      handle = FeaturevisorSchemas.get(schemas, test_case["schema"])
+
       # Twice, so a schema read again answers as a fresh one does.
       for _ <- 1..2 do
+        result = Handle.validate(handle, test_case["value"])
+
         actual =
-          schemas
-          |> FeaturevisorSchemas.validate(test_case["schema"], test_case["value"])
+          result
           |> issues_of()
           |> Enum.map(&portable/1)
           |> Enum.sort()
 
         assert actual == expected, test_case["name"]
+
+        with {:ok, value} <- result do
+          assert canonical(value) == canonical(answer), test_case["name"]
+          assert canonical(Handle.validate!(handle, test_case["value"])) == canonical(answer)
+        end
+      end
+
+      if Map.has_key?(test_case, "payload") do
+        view = Handle.with_input(handle, test_case["value"])
+
+        assert canonical(Handle.payload(view)) == canonical(test_case["payload"]),
+               test_case["name"]
       end
 
       # The error diagnostics the case reports, each once, when it gives them.
@@ -146,12 +163,56 @@ defmodule FeaturevisorSchemas.ConformanceTest do
     |> Map.reject(fn {_key, item} -> is_nil(item) end)
   end
 
-  test "a built datafile describes fields as JavaScript does" do
+  # What the fixture's generator makes of each handle: a schema, a field of it, or a view with an input.
+  defp member_handles do
     schemas = schemas_for()
-    sign_up = FeaturevisorSchemas.get(schemas, "signUp")
+    get = &FeaturevisorSchemas.get(schemas, &1)
+    sign_up = get.("signUp")
     business = Handle.with_input(sign_up, %{"accountType" => "business"})
+    delivery = get.("delivery")
+    payment = get.("payment")
 
-    handles = %{
+    bank =
+      Handle.with_input(payment, %{"method" => "bank", "amount" => 5000, "cardToken" => "a"})
+
+    household = get.("household")
+
+    membership_values = %{
+      "accountType" => "personal",
+      "companyName" => "Acme",
+      "nickname" => "",
+      "seats" => nil,
+      "password" => "",
+      "billing" => %{"city" => 5},
+      "guests" => [%{"email" => " "}]
+    }
+
+    business_values = %{
+      "accountType" => "business",
+      "companyName" => " Acme ",
+      "nickname" => "  ",
+      "billing" => %{"country" => "nl"},
+      "guests" => [%{"email" => " "}]
+    }
+
+    membership = Handle.with_input(get.("membership"), membership_values)
+    member_business = Handle.with_input(get.("membership"), business_values)
+    booking = get.("booking")
+
+    booking_street =
+      Handle.with_input(booking, %{
+        "street" => "Markt",
+        "guests" => [%{"idType" => "passport"}, %{}]
+      })
+
+    order = get.("order")
+
+    dutch_order =
+      Handle.with_input(order, %{"country" => "nl", "payment" => "giftCard"},
+        context: %{"country" => "nl", "depositLimit" => 500}
+      )
+
+    %{
       "signUp" => sign_up,
       "accountType" => Handle.field(sign_up, "accountType"),
       "displayName" => Handle.field(sign_up, "displayName"),
@@ -160,10 +221,41 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       "newsletter" => Handle.field(sign_up, "newsletter"),
       "businessNewsletter" => Handle.field(business, "newsletter"),
       "business" => business,
-      "checkout" => FeaturevisorSchemas.get(schemas, "checkout"),
-      "register" => FeaturevisorSchemas.get(schemas, "register"),
-      "profile" => FeaturevisorSchemas.get(schemas, "profile")
+      "checkout" => get.("checkout"),
+      "register" => get.("register"),
+      "profile" => get.("profile"),
+      "delivery" => delivery,
+      "deliveryExpress" => Handle.with_input(delivery, %{"country" => "nl", "express" => true}),
+      "payment" => payment,
+      "paymentIban" => Handle.field(payment, "iban"),
+      "paymentBank" => bank,
+      "paymentBankMethod" => Handle.field(bank, "method"),
+      "household" => household,
+      "householdHoliday" => Handle.field(household, "holiday"),
+      "householdMoving" => Handle.with_input(household, %{"moving" => true}),
+      "membership" => membership,
+      "membershipCompany" => Handle.field(membership, "companyName"),
+      "membershipBusiness" => member_business,
+      "membershipBusinessCompany" => Handle.field(member_business, "companyName"),
+      "membershipGuest" => Handle.field(member_business, "guests.0"),
+      "booking" => booking,
+      "bookingCheckIn" => Handle.field(booking, "checkIn"),
+      "bookingStreet" => booking_street,
+      "bookingStreetCity" => Handle.field(booking_street, "city"),
+      "bookingStreetGuest" => Handle.field(booking_street, "guests.0"),
+      "subscription" => get.("subscription"),
+      "subscriptionReader" => Handle.field(get.("subscription"), "readers[]"),
+      "subscriptionNotify" => Handle.field(get.("subscription"), "notify"),
+      "order" => order,
+      "dutchOrder" => dutch_order,
+      "dutchOrderKind" => Handle.field(dutch_order, "documentKind")
     }
+  end
+
+  test "a built datafile describes fields as JavaScript does" do
+    handles = member_handles()
+    # The fixture describes every handle it lists, and nothing else.
+    assert Enum.sort(Map.keys(handles)) == Enum.sort(Map.keys(@expected["members"]))
 
     for {name, handle} <- handles do
       wanted = @expected["members"][name]
@@ -175,6 +267,7 @@ defmodule FeaturevisorSchemas.ConformanceTest do
       assert Handle.render_as(handle) == wanted["renderAs"], name
       assert Enum.sort(Handle.reads(handle)) == Enum.sort(wanted["reads"]), name
       assert canonical(Handle.annotations(handle)) == canonical(wanted["annotations"]), name
+      assert Handle.hash(handle) == wanted["hash"], name
 
       {constraints, options} =
         if Handle.render_as(handle) == "object" do
@@ -191,6 +284,47 @@ defmodule FeaturevisorSchemas.ConformanceTest do
 
       assert canonical(constraints) == canonical(wanted["constraints"]), name
       assert canonical(options) == canonical(wanted["options"]), name
+
+      dependents =
+        Map.new(Handle.reads(handle), fn read -> {read, Handle.dependents(handle, read)} end)
+
+      assert canonical(Map.new(dependents, fn {read, list} -> {read, Enum.sort(list)} end)) ==
+               canonical(
+                 Map.new(wanted["dependents"], fn {read, list} -> {read, Enum.sort(list)} end)
+               ),
+             name
+
+      progress = Handle.progress(handle)
+      assert progress.required == wanted["progress"]["required"], "#{name} required"
+      assert progress.missing == wanted["progress"]["missing"], "#{name} missing"
+      assert Handle.excluded?(handle) == wanted["excluded"], name
+
+      assert canonical(Handle.starting_values(handle)) == canonical(wanted["startingValues"]),
+             name
+
+      assert canonical(Handle.payload(handle)) == canonical(wanted["payload"]), name
+    end
+  end
+
+  test "a form starts as JavaScript does" do
+    for start <- @expected["starts"] do
+      handle = FeaturevisorSchemas.get(schemas_for(), start["schema"])
+      saved = start["saved"]
+      context = start["context"]
+
+      assert canonical(Handle.starting_values(handle, saved, context: context)) ==
+               canonical(start["startingValues"]),
+             inspect(start)
+    end
+  end
+
+  test "form data is read as JavaScript reads it" do
+    for form <- @expected["forms"] do
+      handle = FeaturevisorSchemas.get(schemas_for(), form["schema"])
+      data = Enum.map(form["data"], fn [name, text] -> {name, text} end)
+
+      assert canonical(Handle.from_form_data(handle, data)) == canonical(form["value"]),
+             inspect(form["data"])
     end
   end
 end

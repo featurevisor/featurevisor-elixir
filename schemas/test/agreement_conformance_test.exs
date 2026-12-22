@@ -1,0 +1,148 @@
+defmodule FeaturevisorSchemas.AgreementConformanceTest do
+  # Runs conformance/schemas-agreement.json: random schemas and values with the answers of the
+  # JavaScript package. Point FEATUREVISOR_SCHEMAS_AGREEMENT at a longer file, from
+  # scripts/generate-schemas-agreement-conformance.mjs, to run it instead.
+  use ExUnit.Case, async: true
+
+  alias FeaturevisorSchemas.{Constraints, Handle}
+
+  @committed Path.expand("../../conformance/schemas-agreement.json", __DIR__)
+  @external_resource @committed
+
+  defp fixture do
+    (System.get_env("FEATUREVISOR_SCHEMAS_AGREEMENT") || @committed)
+    |> File.read!()
+    |> Jason.decode!()
+  end
+
+  # JSON text with keys sorted and numbers by value, so values compare by what they mean.
+  defp canonical(value) when is_map(value),
+    do:
+      "{" <>
+        (value
+         |> Enum.sort_by(&elem(&1, 0))
+         |> Enum.map_join(",", fn {k, v} -> Jason.encode!(k) <> ":" <> canonical(v) end)) <> "}"
+
+  defp canonical(value) when is_list(value),
+    do: "[" <> Enum.map_join(value, ",", &canonical/1) <> "]"
+
+  defp canonical(value) when is_number(value), do: inspect(value / 1)
+  defp canonical(value), do: Jason.encode!(value)
+
+  defp constraints_map(%Constraints{} = value) do
+    %{
+      "required" => value.required || nil,
+      "minLength" => value.min_length,
+      "maxLength" => value.max_length,
+      "min" => value.min,
+      "max" => value.max,
+      "step" => value.step,
+      "multiple" => value.multiple || nil
+    }
+    |> Map.reject(fn {_key, item} -> is_nil(item) end)
+  end
+
+  defp issue(issue) do
+    base = %{
+      "code" => issue.code,
+      "path" => issue.path,
+      "params" => issue.params,
+      "message" => issue.message
+    }
+
+    if issue.mutation, do: Map.put(base, "mutation", issue.mutation), else: base
+  end
+
+  test "is the fixture this runner reads" do
+    fixture = fixture()
+    assert fixture["kind"] == "featurevisor.schemas-agreement"
+    assert fixture["schemaVersion"] == 1
+    assert fixture["cases"] != []
+  end
+
+  test "random schemas and values answer as JavaScript does" do
+    for {test_case, index} <- Enum.with_index(fixture()["cases"]) do
+      datafile = %{
+        "schemaVersion" => "4",
+        "revision" => "1",
+        "segments" => %{},
+        "features" => %{},
+        "variables" => %{},
+        "schemas" => test_case["schemas"]
+      }
+
+      f =
+        Featurevisor.create_featurevisor(datafile: Jason.encode!(datafile), log_level: :fatal)
+
+      handle = f |> FeaturevisorSchemas.create() |> FeaturevisorSchemas.get("form")
+
+      assert Enum.sort(Handle.reads(handle)) == Enum.sort(test_case["reads"]),
+             "case #{index} reads"
+
+      for {expected, position} <- Enum.with_index(test_case["values"]) do
+        where = "case #{index} value #{position}"
+        result = Handle.validate(handle, expected["value"])
+
+        issues =
+          case result,
+            do: (
+              {:error, issues} -> issues
+              _ -> []
+            )
+
+        actual = issues |> Enum.map(&canonical(issue(&1))) |> Enum.sort()
+        wanted = expected["issues"] |> Enum.map(&canonical/1) |> Enum.sort()
+
+        assert actual == wanted, "#{where} issues"
+
+        with {:ok, value} <- result do
+          assert canonical(value) == canonical(expected["validated"]), "#{where} validated"
+        end
+
+        view = Handle.with_input(handle, expected["value"])
+
+        assert canonical(Handle.payload(view)) == canonical(expected["payload"]),
+               "#{where} payload"
+
+        progress = Handle.progress(view)
+
+        assert canonical(%{"required" => progress.required, "missing" => progress.missing}) ==
+                 canonical(expected["progress"]),
+               "#{where} progress"
+
+        assert canonical(Handle.starting_values(handle, expected["value"])) ==
+                 canonical(expected["startingValues"]),
+               "#{where} starting values"
+
+        for {path, wanted} <- expected["fields"] do
+          field = Handle.field(view, path)
+
+          {constraints, options} =
+            if Handle.render_as(field) == "object" do
+              {Map.new(Handle.field_constraints(field), fn {key, value} ->
+                 {key, constraints_map(value)}
+               end),
+               Map.new(Handle.field_options(field), fn {key, list} ->
+                 {key, Enum.map(list, & &1.fields)}
+               end)}
+            else
+              {constraints_map(Handle.constraints(field)),
+               Enum.map(Handle.options(field), & &1.fields)}
+            end
+
+          assert canonical(constraints) == canonical(wanted["constraints"]),
+                 "#{where} #{path} constraints"
+
+          assert canonical(options) == canonical(wanted["options"]), "#{where} #{path} options"
+          assert Handle.render_as(field) == wanted["renderAs"], "#{where} #{path} renderAs"
+          assert Handle.excluded?(field) == wanted["excluded"], "#{where} #{path} excluded"
+
+          assert Enum.sort(Handle.dependents(view, path)) == Enum.sort(wanted["dependents"]),
+                 "#{where} #{path} dependents"
+        end
+      end
+
+      Featurevisor.close(f)
+    end
+  end
+end

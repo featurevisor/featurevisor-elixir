@@ -134,6 +134,7 @@ defmodule FeaturevisorSchemas do
   @doc "Removes the module from the Featurevisor instance."
   @spec close(t()) :: :ok
   def close(%__MODULE__{store: store}) do
+    Store.stop_watching(store)
     store.remove.()
     Owner.stop(store.owner)
     :ok
@@ -161,6 +162,44 @@ defmodule FeaturevisorSchemas do
               Map.update(flattened.field_errors, field, [issue.message], &(&1 ++ [issue.message]))
         }
     end)
+  end
+
+  @doc """
+  Issues in the order a person reads the form, for an error summary or for focusing the first
+  field with an issue: issues about the whole value first, then by the handle's fields in
+  their order, depth first, rows by index, with a key the schema does not describe after those
+  it does. Give it the handle `FeaturevisorSchemas.Handle.with_input/3` makes for the value,
+  when mutations or a choice bring some of the fields. Issues at one place keep the order they
+  came in. Validation itself promises no order, since each platform walks a value in its own.
+  """
+  @spec order_issues([Issue.t()], Handle.t()) :: [Issue.t()]
+  def order_issues(issues, %Handle{} = handle) do
+    issues
+    |> Enum.with_index()
+    |> Enum.map(fn {issue, index} -> {rank(issue.path, handle), index, issue} end)
+    |> Enum.sort_by(fn {rank, index, _issue} -> {rank, index} end)
+    |> Enum.map(&elem(&1, 2))
+  end
+
+  # Where an issue sits among the fields: a position at each step of its path, with a key the
+  # schema does not describe past every one it does, and nothing below it ordered. A place
+  # comes before the places inside it, which a list compares as a prefix.
+  defp rank(path, handle) do
+    {rank, _handle} =
+      Enum.map_reduce(path, handle, fn
+        step, at when is_integer(step) ->
+          {step, at && Handle.field(at, Integer.to_string(step))}
+
+        step, at ->
+          names = if at, do: Enum.map(Handle.fields(at), &Handle.name/1), else: []
+
+          case Enum.find_index(names, &(&1 == step)) do
+            nil -> {:infinity, nil}
+            position -> {position, Enum.at(Handle.fields(at), position)}
+          end
+      end)
+
+    rank
   end
 
   # The featurevisor release published with this package, which it depends on exactly.

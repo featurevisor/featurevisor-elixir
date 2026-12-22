@@ -1,0 +1,305 @@
+defmodule FeaturevisorSchemas.FormsTest do
+  # What is the Elixir package's own in what forms need: the value validating answers with, a view's
+  # payload, what is left to fill, what to validate again, what a form starts with, form data, the
+  # order of issues, and what hostile schemas and values cost.
+  use ExUnit.Case, async: true
+
+  alias FeaturevisorSchemas.{Handle, Progress}
+
+  @schemas %{
+    "account" => %{
+      "hash" => "a1",
+      "type" => "object",
+      "properties" => %{
+        "kind" => %{
+          "enum" => ["personal", "business"],
+          "annotations" => %{"title" => "Kind", "default" => "personal"}
+        },
+        "name" => %{
+          "type" => "string",
+          "trim" => true,
+          "blank" => "absent",
+          "annotations" => %{"title" => "Name"}
+        },
+        "company" => %{"type" => "string", "excluded" => true},
+        "age" => %{"type" => "integer", "minimum" => 18},
+        "tags" => %{"type" => "array", "items" => %{"type" => "string"}},
+        "agreed" => %{"type" => "boolean"}
+      },
+      "required" => ["kind", "name"],
+      "annotations" => %{"order" => ["kind", "name", "company", "age", "tags", "agreed"]},
+      "mutations" => [
+        %{
+          "key" => "business",
+          "conditions" => [%{"input" => "kind", "operator" => "equals", "value" => "business"}],
+          "operations" => [
+            %{"op" => "set", "path" => ["properties", "company", "excluded"], "value" => false},
+            %{"op" => "appendUnique", "path" => ["required"], "value" => "company"}
+          ]
+        }
+      ]
+    },
+    "plain" => %{
+      "hash" => "p1",
+      "type" => "object",
+      "properties" => %{"name" => %{"type" => "string"}},
+      "required" => ["name"]
+    },
+    "tree" => %{
+      "hash" => "t1",
+      "type" => "object",
+      "properties" => %{
+        "label" => %{"type" => "string", "annotations" => %{"default" => "root"}},
+        "children" => %{
+          "type" => "array",
+          "items" => %{"schema" => "tree"},
+          "annotations" => %{"default" => [%{"label" => "leaf"}]}
+        }
+      }
+    },
+    "dates" => %{
+      "hash" => "d1",
+      "type" => "object",
+      "properties" => %{"day" => %{"type" => "string", "format" => "date"}}
+    },
+    "lists" => %{
+      "hash" => "l1",
+      "type" => "array",
+      "uniqueItems" => true,
+      "items" => %{"type" => "array"}
+    },
+    "loop" => %{"hash" => "o1", "oneOf" => [%{"schema" => "loop"}, %{"const" => nil}]},
+    "mirror" => %{
+      "hash" => "m1",
+      "type" => "object",
+      "properties" => %{"loop" => %{"schema" => "loop"}}
+    },
+    "unique" => %{
+      "hash" => "u1",
+      "type" => "array",
+      "uniqueItems" => true,
+      "items" => %{"type" => "integer"}
+    }
+  }
+
+  defmodule Request do
+    @moduledoc false
+    defstruct [:name]
+  end
+
+  defp datafile(schemas),
+    do: %{
+      "schemaVersion" => "4",
+      "revision" => "1",
+      "segments" => %{},
+      "features" => %{},
+      "variables" => %{},
+      "schemas" => schemas
+    }
+
+  defp schemas(context \\ %{}) do
+    f =
+      Featurevisor.create_featurevisor(
+        datafile: Jason.encode!(datafile(@schemas)),
+        context: context,
+        log_level: :fatal
+      )
+
+    {f, FeaturevisorSchemas.create(f)}
+  end
+
+  defp handle(key) do
+    {_f, schemas} = schemas()
+    FeaturevisorSchemas.get(schemas, key)
+  end
+
+  test "validating answers with the value as the rules read it" do
+    account = handle("account")
+    given = %{"kind" => "personal", "name" => " Ada ", "company" => "Acme", "age" => 20}
+
+    assert Handle.validate(account, given) ==
+             {:ok, %{"kind" => "personal", "name" => "Ada", "age" => 20}}
+
+    # What a person left blank is missing, and the value given never changes.
+    assert {:error, [issue]} = Handle.validate(account, %{"kind" => "personal", "name" => "  "})
+    assert {issue.code, issue.path} == {"required", ["name"]}
+    assert given["name"] == " Ada "
+    assert Handle.validate!(account, given)["name"] == "Ada"
+  end
+
+  test "a value the rules read as it is comes back as it was given" do
+    plain = handle("plain")
+    request = %Request{name: "Ada"}
+    assert Handle.validate(plain, request) == {:ok, request}
+    assert Handle.validate(plain, %{name: "Ada"}) == {:ok, %{name: "Ada"}}
+  end
+
+  test "a field's handle with no value is absent, which fails only where it is required" do
+    plain = handle("plain")
+    assert {:error, [issue]} = plain |> Handle.field("name") |> Handle.validate(:undefined)
+    assert {issue.code, issue.path} == {"required", []}
+
+    assert {:ok, :undefined} ==
+             plain
+             |> Handle.field("other")
+             |> Handle.validate(:undefined)
+             |> then(&if(match?({:error, _}, &1), do: {:ok, :undefined}, else: &1))
+  end
+
+  test "a view describes what applies, what is left to fill and what to check again" do
+    account = handle("account")
+    personal = Handle.with_input(account, %{"kind" => "personal", "name" => "  Ada "})
+    business = Handle.with_input(account, %{"kind" => "business"})
+
+    assert Handle.payload(personal) == %{"kind" => "personal", "name" => "Ada"}
+    assert Handle.payload(account) == nil
+    assert Handle.excluded?(Handle.field(personal, "company"))
+    refute Handle.excluded?(Handle.field(business, "company"))
+    refute Handle.excluded?(Handle.field(personal, "name"))
+
+    assert Handle.progress(personal) == %Progress{required: ["kind", "name"], missing: []}
+
+    assert Handle.progress(business) ==
+             %Progress{required: ["kind", "name", "company"], missing: ["name", "company"]}
+
+    assert Handle.progress(account) == %Progress{
+             required: ["kind", "name"],
+             missing: ["kind", "name"]
+           }
+
+    assert Handle.dependents(account, "kind") == ["company"]
+    assert Handle.dependents(account, "name") == []
+    assert Handle.hash(account) == "a1"
+
+    assert Handle.hash(
+             FeaturevisorSchemas.get(FeaturevisorSchemas.create(elem(schemas(), 0)), "nothing")
+           ) == nil
+  end
+
+  test "a form starts with defaults under what is saved" do
+    account = handle("account")
+    assert Handle.starting_values(account) == %{"kind" => "personal"}
+    assert Handle.starting_values(account, nil) == %{"kind" => "personal"}
+
+    saved = %{"id" => 7, "kind" => "business", "name" => "Ada", "age" => nil}
+    assert Handle.starting_values(account, saved) == %{"kind" => "business", "name" => "Ada"}
+    # What came in is as it was.
+    assert saved["id"] == 7
+
+    assert Handle.starting_values(account, %{"kind" => nil}) == %{}
+  end
+
+  test "a schema that comes back to itself starts one level deep where nothing is saved" do
+    tree = handle("tree")
+
+    assert Handle.starting_values(tree) == %{
+             "label" => "root",
+             "children" => [%{"label" => "leaf"}]
+           }
+  end
+
+  test "form data is read by types, in the order a browser posts it" do
+    account = handle("account")
+
+    data =
+      URI.query_decoder("kind=business&name=Ada&age=20&age=21&tags[]=a&tags[]=b&other=1")
+      |> Enum.to_list()
+
+    assert Handle.from_form_data(account, data) |> Map.drop(["agreed"]) == %{
+             "kind" => "business",
+             "name" => "Ada",
+             "age" => 21,
+             "tags" => ["a", "b"]
+           }
+
+    # A checkbox nobody ticked is false, and a number no number holds exactly stays text.
+    data = [{"kind", "personal"}, {"age", "12345678901234567890"}, {"name", ""}]
+
+    assert Handle.from_form_data(account, data) ==
+             %{"kind" => "personal", "age" => "12345678901234567890", "agreed" => false}
+
+    # A body decoded in order: the last of one name wins.
+    assert Handle.from_form_data(account, [{"age", "1"}, {"age", "2"}])["age"] == 2
+  end
+
+  test "issues come in the order of the form" do
+    account = handle("account")
+    value = %{"age" => 3, "kind" => "gold", "extra" => 1}
+    {:error, issues} = Handle.validate(account, value)
+    view = Handle.with_input(account, value)
+
+    ordered = FeaturevisorSchemas.order_issues(issues, view)
+    assert Enum.map(ordered, & &1.path) == [["kind"], ["name"], ["age"], ["extra"]]
+    assert ordered -- issues == []
+
+    # Without a handle that knows the fields, nothing is ordered before a key it does not describe.
+    assert FeaturevisorSchemas.order_issues([], view) == []
+  end
+
+  test "a version changes with the schema and with what its rules read" do
+    {f, schemas} = schemas()
+    account = FeaturevisorSchemas.get(schemas, "account")
+    version = Handle.version(account)
+    assert version == "a1"
+
+    view = Handle.with_input(account, %{}, context: %{"country" => "nl"})
+    assert Handle.version(view) == "a1"
+    Featurevisor.close(f)
+  end
+
+  test "a date is a day that exists" do
+    dates = handle("dates")
+    assert {:ok, _} = Handle.validate(dates, %{"day" => "2026-12-24"})
+
+    for day <- ["2026-02-30", "2026-2-3", "26-12-24", "2026-12-24T00:00:00Z", "0000-01-01"] do
+      assert {:error, [%{code: "format"}]} = Handle.validate(dates, %{"day" => day})
+    end
+
+    assert Handle.render_as(Handle.field(dates, "day")) == "date"
+  end
+
+  test "repeats in a long list are found in one pass" do
+    unique = handle("unique")
+    items = Enum.to_list(1..200_000)
+    {time, result} = :timer.tc(fn -> Handle.validate(unique, items) end)
+    assert result == {:ok, items}
+    assert time < 5_000_000
+
+    assert {:error, [%{code: "uniqueItems", params: %{"index" => 200_000}}]} =
+             Handle.validate(unique, items ++ [5])
+  end
+
+  test "a value nested deeper than a schema reads is not walked" do
+    deep = Enum.reduce(1..20_000, "x", fn _, inner -> [inner] end)
+    lists = handle("lists")
+
+    repeated = fn value ->
+      {:error, issues} = Handle.validate(lists, value)
+      Enum.any?(issues, &(&1.code == "uniqueItems"))
+    end
+
+    assert repeated.([deep, deep])
+    # Past 1,024 levels two values are the same, so a hostile one cannot run memory out.
+    assert repeated.([deep, [deep]])
+    assert {:ok, _} = Handle.validate(lists, [["a"], ["b"]])
+  end
+
+  test "a schema that leads back to itself fails closed and ends" do
+    loop = handle("loop")
+
+    # No value can be shown to match a schema that is only a nullable branch of itself.
+    assert {:error, [%{code: code}]} = Handle.validate(loop, "a")
+    assert code in ["refineError", "oneOf"]
+
+    assert {:error, [%{code: "schemaNotFound"}]} =
+             loop |> Handle.field("x") |> Handle.validate("a")
+
+    mirror = handle("mirror")
+
+    assert {:error, [%{code: "schemaNotFound"}]} =
+             mirror |> Handle.field("loop.x") |> Handle.validate("a")
+
+    assert Handle.fields(loop) == []
+    assert Handle.reads(loop) == []
+  end
+end

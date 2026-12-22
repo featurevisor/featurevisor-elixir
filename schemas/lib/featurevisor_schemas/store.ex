@@ -32,7 +32,7 @@ defmodule FeaturevisorSchemas.Store do
   # What a Schemas instance reads through its Featurevisor instance: the module
   # API, the datafile's schemas by entry, and the owner's table.
 
-  alias FeaturevisorSchemas.{Messages, Values}
+  alias FeaturevisorSchemas.{Derived, Engine, Messages, Reading, Values, Variants, Views}
 
   @section "schemas"
 
@@ -63,7 +63,7 @@ defmodule FeaturevisorSchemas.Store do
   # nothing on its own, such as a field's description.
   def read(store, schema, context, fun) do
     store.api.read.(request(schema, context), fn scope ->
-      fun.(scope.context, matcher(scope))
+      fun.(scope.context, matcher(scope), reader(scope))
     end)
   end
 
@@ -101,8 +101,19 @@ defmodule FeaturevisorSchemas.Store do
           end
         end
 
+        # A read that fails fails the whole evaluation, as a condition does.
+        read = fn source ->
+          try do
+            reader(scope).(source)
+          catch
+            kind, reason ->
+              Process.put(outcome, :condition_failed)
+              :erlang.raise(kind, reason, __STACKTRACE__)
+          end
+        end
+
         try do
-          {answer, result} = fun.(scope.context, watched)
+          {answer, result} = fun.(scope.context, watched, read)
           Process.put(outcome, {:result, result})
           answer
         catch
@@ -130,6 +141,9 @@ defmodule FeaturevisorSchemas.Store do
       })
     end
   end
+
+  # What a keyword or an entry's param reads outside the schema, as valueFrom reads: {:ok, value} or :error.
+  defp reader(scope), do: &Featurevisor.PackageEvaluationScope.read(scope, &1)
 
   # Whether a diagnostic is new for the datafile of the current revision, which
   # forgets what was reported for an earlier one.
@@ -209,6 +223,54 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
+  # A keyword or a format this release does not read, from a newer release, once per schema and name.
+  def keyword_unsupported(store, schema, keyword, format) do
+    format = if is_nil(format) or is_binary(format), do: format, else: Values.stringify(format)
+
+    if once?(store, {:keyword, schema, keyword, format}) do
+      what =
+        if format != nil,
+          do: "format #{Values.quote_text(format)}",
+          else: "keyword #{Values.quote_text(keyword)}"
+
+      details = %{schemaKey: schema, keyword: keyword}
+      details = if format != nil, do: Map.put(details, :format, format), else: details
+
+      report(
+        store,
+        :error,
+        "schema_keyword_unsupported",
+        "Schema #{Values.quote_text(schema)} uses #{what}, which this release of featurevisor_schemas does not read, so the values it applies to fail closed. Upgrade the package, or keep the keyword out of what this application's target delivers.",
+        details
+      )
+    end
+  end
+
+  # A keyword whose read has no value, or one it cannot use, once per schema and keyword.
+  def read_failed(store, code, schema, keyword, read) do
+    if once?(store, {code, schema, keyword, read}) do
+      message =
+        if code == "schema_read_missing",
+          do:
+            "Keyword #{keyword} of schema #{Values.quote_text(schema)} reads #{read}, which has no value, so the values it applies to fail closed. Give it one, or say what the keyword does without it with ifMissing.",
+          else:
+            "Keyword #{keyword} of schema #{Values.quote_text(schema)} reads #{read}, whose value it cannot use, so the values it applies to fail closed."
+
+      report(store, :error, code, message, %{schemaKey: schema, keyword: keyword, read: read})
+    end
+  end
+
+  # Every validation that runs without a limit says so, for telemetry that counts them.
+  def read_skipped(store, schema, keyword, read) do
+    report(
+      store,
+      :debug,
+      "schema_read_skipped",
+      "Schema #{Values.quote_text(schema)} validated without #{keyword}, since #{read} has no value.",
+      %{schemaKey: schema, keyword: keyword, read: read}
+    )
+  end
+
   # Reports schema_not_found once per key and datafile revision.
   def report_missing(store, key) do
     if once?(store, {:missing, key}) do
@@ -222,80 +284,251 @@ defmodule FeaturevisorSchemas.Store do
     end
   end
 
-  # Follows a path from a node, through references, properties, array items
-  # and the values an open object allows. It stops at oneOf, and gives nil for
-  # a path the schema does not describe. In a walk, each node on the way, and
-  # each schema it references, has its matching mutations applied for the value there.
-  # A walk is %{value, start, adjust}.
-  def locate(store, root, steps, mpath \\ [], scopes \\ [], walk \\ nil) do
+  # What a schema's rules say of it, worked out once per datafile for a schema that has a hash,
+  # by what it is and the schema's key, since a validation asks on every call. The hash covers
+  # the schemas a schema references. One without a hash is worked out each time.
+  @facts [:input, :values, :always, :context, :clean]
+
+  def fact(store, key, root, name) do
+    case facts(store, key, root) do
+      %{^name => found} -> found
+      _ -> work(name, root, store)
+    end
+  end
+
+  # What a schema's rules say of it, as a map by name: all of them at once for a schema that has
+  # a hash, kept by it, so a validation reads one entry of the table.
+  def facts(store, key, root) do
+    hash = root["hash"]
+
+    if is_binary(hash) do
+      case :ets.lookup(store.table, {:facts, key}) do
+        [{_, ^hash, found}] ->
+          found
+
+        _ ->
+          found = Map.new(@facts, &{&1, work(&1, root, store)})
+          :ets.insert(store.table, {{:facts, key}, hash, found})
+          found
+      end
+    else
+      # Looked at node by node, as working out whether a node needs it would walk them all.
+      %{input: work(:input, root, store), always: work(:always, root, store), clean: false}
+    end
+  rescue
+    ArgumentError ->
+      %{input: work(:input, root, store), always: work(:always, root, store), clean: false}
+  end
+
+  # Whether a schema can read a value otherwise than as given: an excluded field, a blank one or trimmed text.
+  defp work(:input, root, store), do: Reading.reads_input?(root, store)
+  # Whether a schema's keywords read values, at any node and through references.
+  defp work(:values, root, store), do: Views.reads_values?(root, store)
+
+  # Whether a schema has mutations that always apply, which a handle outside a view describes it with.
+  defp work(:clean, root, store),
+    do: not Views.some_node?(root, store, &(not Engine.clean_node?(&1)))
+
+  defp work(:always, root, store), do: Views.always_changes?(root, store)
+  # Whether what a schema says or accepts follows the context, through what its rules read.
+  defp work(:context, root, store), do: Views.follows_context?(root, store)
+
+  @context_events [:context_set, :sticky_features_set, :sticky_variables_set]
+
+  # A number that changes when the SDK instance's context or sticky values do, which a view's
+  # conditions read. It counts from its first call, so an instance without a view never makes
+  # the SDK work out what changed.
+  def context_version(store) do
+    if :ets.insert_new(store.table, {:watching, nil}) do
+      stops =
+        for event <- @context_events do
+          table = store.table
+
+          Featurevisor.on(store.instance, event, fn _details ->
+            :ets.update_counter(table, :context_changes, 1, {:context_changes, 0})
+          end)
+        end
+
+      :ets.insert(store.table, {:stops, stops})
+    end
+
+    case :ets.lookup(store.table, :context_changes) do
+      [{_, count}] -> count
+      [] -> 0
+    end
+  rescue
+    ArgumentError -> 0
+  end
+
+  # Stops counting changes of the context, once the instance closes.
+  def stop_watching(store) do
+    case :ets.lookup(store.table, :stops) do
+      [{_, stops}] -> Enum.each(stops, & &1.())
+      [] -> :ok
+    end
+  rescue
+    ArgumentError -> :ok
+  end
+
+  # What changes when the schema does, with the context for a schema whose rules read it,
+  # for what renders with the schema.
+  def contextual_version(store, key) do
+    case entry(store, key) do
+      nil ->
+        nil
+
+      root ->
+        version = version_of(root)
+
+        if fact(store, key, root, :context),
+          do: "#{version} #{context_version(store)}",
+          else: version
+    end
+  end
+
+  defp version_of(%{"hash" => hash}) when is_binary(hash), do: hash
+  defp version_of(entry), do: Integer.to_string(:erlang.phash2(entry, 4_294_967_296))
+
+  # Where the root sits in no steps: its node and the messages around it.
+  @string_items %{"type" => "string"}
+
+  # Follows a path from a node, through references, properties, array items and the values an
+  # open object allows. It stops at oneOf, and gives nil for a path the schema does not
+  # describe. In a view, each node on the way, and each schema it references, has its matching
+  # mutations applied for the value there. A walk is %{value, from, adjust, open}, with value
+  # :undefined for none. Answers %{node, mpath, scopes, value, required, dependent_on, around,
+  # excluded, open}.
+  def locate(store, root, steps, start \\ %{mpath: [], scopes: []}, walk \\ nil) do
     initial = %{
       node: root,
-      value: walk && walk.value,
-      mpath: mpath,
-      scopes: scopes,
-      required: false
+      value: if(walk, do: walk.value, else: :undefined),
+      mpath: start.mpath,
+      scopes: start.scopes,
+      required: false,
+      dependent_on: nil,
+      around: :undefined,
+      excluded: false,
+      open: walk == nil or Map.get(walk, :open, false) == true
     }
 
     steps
     |> Enum.with_index()
     |> Enum.reduce_while(initial, fn {step, index}, location ->
-      in_view = walk != nil and index >= walk.start
-      adjust = if in_view, do: walk.adjust, else: fn node, _value -> node end
+      in_view = walk != nil and index >= walk.from
+      adjust = if in_view, do: walk.adjust
 
-      case resolve_through(store, adjust.(location.node, location.value), location, adjust, []) do
+      location = %{location | required: false, dependent_on: nil}
+      resolved = if adjust, do: adjust.(location.node, location.value), else: location.node
+
+      case resolve_step(store, resolved, step, location, adjust, in_view, [], 0) do
         nil -> {:halt, nil}
-        {resolved, scopes} -> descend(step, resolved, %{location | scopes: scopes}, in_view)
+        {resolved, location} -> descend(step, resolved, location, in_view)
       end
     end)
   end
 
-  # The node's messages, then those of each schema it references, at the same depth.
-  defp resolve_through(store, resolved, location, adjust, seen) when is_map(resolved) do
-    scopes =
-      case Values.map(resolved, "messages") do
-        nil -> location.scopes
-        messages -> location.scopes ++ [{messages, length(location.mpath)}]
+  defp has_field?(node, key),
+    do: is_map(node["properties"]) and Map.has_key?(node["properties"], key)
+
+  # The node a step goes from: through variants, a nullable's other branch and references,
+  # with the messages of each on the way, at the same depth.
+  # A node that leads back to where it started, through a nullable branch or a reference, names
+  # no field, so a walk goes no further than a value can nest.
+  defp resolve_step(store, resolved, step, location, adjust, in_view, seen, depth) do
+    if not is_map(resolved) or depth > 128 do
+      nil
+    else
+      scopes =
+        case Values.map(resolved, "messages") do
+          nil -> location.scopes
+          messages -> location.scopes ++ [{messages, length(location.mpath)}]
+        end
+
+      location = %{location | scopes: scopes}
+      key = resolved["schema"]
+      {variant, location} = choose_variant(store, resolved, key, step, location, in_view)
+
+      # An object that can be null has the fields of its other branch.
+      inner = variant || if(is_binary(key), do: nil, else: Derived.nullable_of(resolved, store))
+
+      cond do
+        inner ->
+          resolve_step(
+            store,
+            adjusted(adjust, inner, location.value),
+            step,
+            location,
+            adjust,
+            in_view,
+            seen,
+            depth + 1
+          )
+
+        is_list(resolved["oneOf"]) ->
+          nil
+
+        not is_binary(key) ->
+          {resolved, location}
+
+        key in seen ->
+          nil
+
+        true ->
+          target = Engine.reference_of(resolved, store)
+
+          resolve_step(
+            store,
+            adjusted(adjust, target, location.value),
+            step,
+            location,
+            adjust,
+            in_view,
+            [key | seen],
+            depth + 1
+          )
       end
-
-    case Values.string(resolved, "schema") do
-      nil ->
-        if Values.list(resolved, "oneOf"), do: nil, else: {resolved, scopes}
-
-      key ->
-        if key in seen,
-          do: nil,
-          else:
-            resolve_through(
-              store,
-              adjust.(entry(store, key), location.value),
-              %{location | scopes: scopes},
-              adjust,
-              [
-                key | seen
-              ]
-            )
     end
   end
 
-  defp resolve_through(_store, _resolved, _location, _adjust, _seen), do: nil
+  defp adjusted(nil, node, _value), do: node
+  defp adjusted(adjust, node, value), do: adjust.(node, value)
+
+  defp choose_variant(_store, _resolved, key, _step, location, _in_view) when is_binary(key),
+    do: {nil, location}
+
+  defp choose_variant(store, resolved, _key, step, location, in_view) do
+    variant = Variants.variant_for(resolved, location.value, store)
+
+    with {:key, name} <- step,
+         true <- variant != nil and not has_field?(variant, name),
+         other when other != nil <- Variants.variant_with(resolved, name, store),
+         true <- has_field?(other, name) do
+      # In a view, a field of a variant the value does not say it is does not apply.
+      {other, %{location | excluded: location.excluded or (in_view and not location.open)}}
+    else
+      _ -> {variant, location}
+    end
+  end
 
   defp descend({:key, key}, resolved, location, in_view) do
     properties = Values.map(resolved, "properties")
     # A key `required` lists is required whatever `properties` holds.
-    required = key in (Values.list(resolved, "required") || [])
+    {required, dependent_on} = required_by(resolved, key, location.value)
 
     next =
       cond do
         is_map(properties) and Map.has_key?(properties, key) ->
-          %{location | node: properties[key], mpath: location.mpath ++ [key], required: required}
+          node = properties[key]
 
-        is_map(Values.map(resolved, "additionalProperties")) ->
           %{
             location
-            | node: resolved["additionalProperties"],
-              mpath: location.mpath ++ ["*"],
-              required: required
+            | node: node,
+              mpath: location.mpath ++ [key],
+              excluded: location.excluded or Values.child(node, "excluded") == true
           }
+
+        is_map(Values.map(resolved, "additionalProperties")) ->
+          %{location | node: resolved["additionalProperties"], mpath: location.mpath ++ ["*"]}
 
         true ->
           nil
@@ -306,7 +539,13 @@ defmodule FeaturevisorSchemas.Store do
         {:halt, nil}
 
       next ->
-        {:cont, if(in_view, do: %{next | value: Values.child(location.value, key)}, else: next)}
+        next = %{next | required: required, dependent_on: dependent_on}
+
+        {:cont,
+         if(in_view,
+           do: %{next | around: location.value, value: Values.own(location.value, key)},
+           else: next
+         )}
     end
   end
 
@@ -315,28 +554,50 @@ defmodule FeaturevisorSchemas.Store do
       nil ->
         {:halt, nil}
 
-      # * names no one value.
       additional ->
-        next = %{location | node: additional, mpath: location.mpath ++ ["*"], required: false}
-        {:cont, if(in_view, do: %{next | value: nil}, else: next)}
+        # * names no one value.
+        next = %{location | node: additional, mpath: location.mpath ++ ["*"], open: true}
+        {:cont, if(in_view, do: %{next | around: location.value, value: :undefined}, else: next)}
     end
   end
 
   # An index or []: every item of an array is described alike.
   defp descend(step, resolved, location, in_view) do
     if Values.string(resolved, "type") == "array" do
-      node = Map.get(resolved, "items", %{"type" => "string"})
-      next = %{location | node: node, mpath: location.mpath ++ ["[]"], required: false}
+      node = Map.get(resolved, "items", @string_items)
+
+      next = %{
+        location
+        | node: node,
+          mpath: location.mpath ++ ["[]"],
+          open: location.open or step == :items
+      }
 
       value =
         case {step, location.value} do
-          {{:index, index}, list} when is_list(list) -> Enum.at(list, index)
-          _ -> nil
+          {{:index, index}, list} when is_list(list) -> Enum.at(list, index, :undefined)
+          _ -> :undefined
         end
 
       {:cont, if(in_view, do: %{next | value: value}, else: next)}
     else
       {:halt, nil}
+    end
+  end
+
+  defp required_by(resolved, key, value) do
+    cond do
+      key in (Values.list(resolved, "required") || []) ->
+        {true, nil}
+
+      is_map(Values.map(resolved, "dependentRequired")) ->
+        case List.keyfind(Engine.required_keys(resolved, value), key, 0) do
+          {_key, trigger} -> {true, trigger}
+          nil -> {false, nil}
+        end
+
+      true ->
+        {false, nil}
     end
   end
 

@@ -192,7 +192,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
       end
 
     assert error.schema == "signUp"
-    assert Exception.message(error) == ~s(signUp: 2 issues. Value at "username" is required.)
+    assert Exception.message(error) == "signUp: 2 issues. Username is required."
 
     flattened = FeaturevisorSchemas.flatten(error.issues)
 
@@ -206,7 +206,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
       FeaturevisorSchemas.validate(schemas, "signUp", %{"password" => "long enough"})
 
     assert Jason.decode!(Jason.encode!(issue)) == %{
-             "message" => ~s(Value at "username" is required.),
+             "message" => "Username is required.",
              "path" => ["username"],
              "code" => "required",
              "params" => %{"key" => "username", "title" => "Username"},
@@ -214,7 +214,7 @@ defmodule FeaturevisorSchemas.SchemasTest do
              "mutation" => nil
            }
 
-    assert to_string(issue) == ~s|username: Value at "username" is required. (required)|
+    assert to_string(issue) == ~s|username: Username is required. (required)|
   end
 
   test "words issues from the form, the application and the translator" do
@@ -261,8 +261,8 @@ defmodule FeaturevisorSchemas.SchemasTest do
     {:error, issues} = FeaturevisorSchemas.validate(schemas, "signUp", %{"password" => "x"})
 
     assert Enum.sort(Enum.map(issues, & &1.message)) == [
-             ~s|Value at "password" must be at least 8 characters long (got 1).|,
-             ~s|Value at "username" is required.|
+             "Username is required.",
+             ~s|Value at "password" must be at least 8 characters long (got 1).|
            ]
 
     form =

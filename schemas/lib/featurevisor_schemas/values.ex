@@ -152,6 +152,46 @@ defmodule FeaturevisorSchemas.Values do
   def child(node, key) when is_map(node), do: Map.get(node, key)
   def child(_node, _key), do: nil
 
+  # The value a map holds for a key, or :undefined for anything else, as JavaScript's
+  # undefined tells a key that is not there from one that holds null.
+  def own(node, key) when is_map(node), do: Map.get(node, key, :undefined)
+  def own(_node, _key), do: :undefined
+
+  # The set `\s` matches and `trim` and `blank` read: U+0009 to U+000D, U+0020, U+00A0,
+  # U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 and U+FEFF. No
+  # language's own trim is this set.
+  defguardp white_space(code)
+            when code in 0x09..0x0D or code in [0x20, 0xA0, 0x1680, 0x2028, 0x2029] or
+                   code in 0x2000..0x200A or code in [0x202F, 0x205F, 0x3000, 0xFEFF]
+
+  def trim(text) when is_binary(text) do
+    text = trim_leading(text)
+    binary_part(text, 0, kept(text, 0, 0))
+  end
+
+  def blank?(text) when is_binary(text), do: trim_leading(text) == ""
+
+  def trim_leading(<<code::utf8, rest::binary>>) when white_space(code), do: trim_leading(rest)
+  def trim_leading(text), do: text
+
+  # How many bytes reach the last character that is not white space.
+  defp kept(<<code::utf8, rest::binary>>, at, kept) do
+    size = byte_size(<<code::utf8>>)
+    kept = if white_space(code), do: kept, else: at + size
+    kept(rest, at + size, kept)
+  end
+
+  defp kept(<<_byte, rest::binary>>, at, _kept), do: kept(rest, at + 1, at + 1)
+  defp kept(<<>>, _at, kept), do: kept
+
+  # A title, which text that is empty or all white space is not.
+  def title(annotations) do
+    case child(annotations, "title") do
+      title when is_binary(title) -> if blank?(title), do: nil, else: title
+      _ -> nil
+    end
+  end
+
   def has?(node, key) when is_map(node), do: Map.has_key?(node, key)
   def has?(_node, _key), do: false
 
@@ -182,4 +222,31 @@ defmodule FeaturevisorSchemas.Values do
       _ -> nil
     end
   end
+
+  # How deep a value is read as text to find a repeat. Deeper than any schema reads, two
+  # values are the same, so a hostile one cannot run memory out.
+  @max_text_depth 1024
+
+  # A value as text that two values share when they are the same: numbers by value, objects in
+  # any key order.
+  def text_of(value, depth \\ 0)
+  def text_of(_value, depth) when depth > @max_text_depth, do: "…"
+
+  def text_of(value, depth) when is_list(value),
+    do: "[" <> Enum.map_join(value, ",", &text_of(&1, depth + 1)) <> "]"
+
+  def text_of(value, depth) when is_map(value) do
+    entries =
+      value
+      |> Enum.sort_by(&elem(&1, 0))
+      |> Enum.map_join(",", fn {key, item} ->
+        quote_text(key) <> ":" <> text_of(item, depth + 1)
+      end)
+
+    "{" <> entries <> "}"
+  end
+
+  def text_of(value, _depth) when is_binary(value), do: quote_text(value)
+  def text_of(value, _depth) when is_number(value), do: number_text(value)
+  def text_of(value, _depth), do: stringify(value)
 end
