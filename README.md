@@ -1368,7 +1368,7 @@ Useful test options:
 - `--coverage` reports observed rule and override selections. `--uncovered` lists features and global variables without associated specs.
 - `--only-failures`, `--quiet`, `--verbose` and `--show-datafile` control diagnostic output.
 
-Schema specs may expect the fields a view leaves out with `expectedExcluded`, a list of paths compared as a set, and a list's `minItems` and `maxItems` with `expectedConstraints`, where only the members a spec names are compared. A spec that lint refuses stops the run, with each refusal at its file and path, since the listing the runner reads refuses it too.
+Schema specs may expect the fields a view leaves out with `expectedExcluded`, a list of paths compared as a set, and a list's `minItems` and `maxItems` with `expectedConstraints`, where only the members a spec names are compared. A spec that lint refuses is listed with its refusals, and the runner fails every one of its cases, with one error for each, `tests/segments/paid.spec.yml, assertions.0.description: Unknown matrix value "row.plan"`, without building anything for it, and runs the other specs as usual.
 
 Segment owners and checks evaluate through ordinary SDK gates with the selected environment, Target, fixed bucket, effective context and sticky state. Selected compiled Target segments remain authoritative. The execution protocol restores missing definitions from its compiled transitive `_segments` map. Attribute only segment chains can run without an environment, while dependent segments require the selected datafile. Check references are preflighted transitively before any getter runs. Synthetic segment helper features are excluded from coverage.
 

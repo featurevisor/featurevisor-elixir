@@ -304,7 +304,13 @@ defmodule Featurevisor.CLI.TestRunner do
     with source when is_binary(source) <- metadata["source"],
          entity_type when is_binary(entity_type) <- metadata["entityType"],
          set when is_nil(set) or is_binary(set) <- metadata["set"] do
-      {:ok, %{source: String.replace(source, "\\", "/"), set: set, entity_type: entity_type}}
+      {:ok,
+       %{
+         source: String.replace(source, "\\", "/"),
+         set: set,
+         entity_type: entity_type,
+         refusal: refusal_messages(source, metadata["refusal"])
+       }}
     else
       _ -> {:error, "Node test listing returned invalid _test metadata"}
     end
@@ -312,6 +318,19 @@ defmodule Featurevisor.CLI.TestRunner do
 
   defp test_metadata(_),
     do: {:error, "Node test listing did not include requested _test metadata"}
+
+  # What lint refuses in a spec, as the message of each error its cases fail with: the source, the
+  # path in the spec joined with dots, a colon and lint's words, with no path part for an empty path.
+  defp refusal_messages(source, [_ | _] = refusal) do
+    source = String.replace(source, "\\", "/")
+
+    for %{"path" => path, "message" => message} <- refusal, is_list(path), is_binary(message) do
+      where = if path == [], do: "", else: ", " <> Enum.map_join(path, ".", &to_string/1)
+      "#{source}#{where}: #{message}"
+    end
+  end
+
+  defp refusal_messages(_source, _refusal), do: []
 
   defp case_metadata(%{"_case" => metadata}) when is_map(metadata) do
     with id when is_binary(id) and id != "" <- metadata["id"],
@@ -331,6 +350,71 @@ defmodule Featurevisor.CLI.TestRunner do
     case Map.fetch(executions, set) do
       {:ok, execution} -> {:ok, execution}
       :error -> {:error, "Missing native execution state for set #{inspect(set)}"}
+    end
+  end
+
+  # A spec lint refuses fails every one of its cases with an error for each refusal, without
+  # building anything for it or reading its references, and the others run as usual. A spec
+  # with no expanded assertion fails as one case.
+  defp execute_spec(
+         spec,
+         %{refusal: [_ | _] = refusal} = metadata,
+         execution,
+         pattern,
+         _c,
+         options
+       ) do
+    assertions = if is_list(spec["assertions"]), do: spec["assertions"], else: []
+    assertions = Enum.filter(assertions, &selected_assertion?(&1, execution.targets, pattern))
+
+    cases =
+      case assertions do
+        [] ->
+          [%{"_case" => %{"id" => metadata.source, "assertionIndex" => 0, "matrixValues" => %{}}}]
+
+        listed ->
+          listed
+      end
+
+    results =
+      Enum.map(cases, fn assertion ->
+        with {:ok, case_metadata} <- case_metadata(assertion) do
+          rerun_args =
+            ["test", "--case=#{case_metadata.id}"] ++
+              if(is_binary(options.project_directory_path_argument),
+                do: ["--projectDirectoryPath=#{options.project_directory_path_argument}"],
+                else: []
+              ) ++
+              set_args(metadata.set) ++ Enum.map(Enum.uniq(options.target), &"--target=#{&1}")
+
+          %{
+            "id" => case_metadata.id,
+            "description" => assertion["description"],
+            "environment" => assertion["environment"],
+            "target" => assertion["target"],
+            "context" => if(is_map(assertion["context"]), do: assertion["context"], else: %{}),
+            "matrixValues" => case_metadata.matrix_values,
+            "passed" => false,
+            "errors" => Enum.map(refusal, &%{"message" => &1}),
+            "rerun" => %{"command" => "./featurevisor", "args" => rerun_args}
+          }
+        end
+      end)
+
+    case Enum.find(results, &match?({:error, _}, &1)) do
+      nil ->
+        {:ok,
+         %{
+           "type" => metadata.entity_type,
+           "key" => entity_key(spec),
+           "source" => metadata.source,
+           "set" => metadata.set,
+           "passed" => false,
+           "cases" => results
+         }}
+
+      error ->
+        error
     end
   end
 

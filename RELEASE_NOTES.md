@@ -47,6 +47,7 @@ Round 1 of the schemas tutorial loop, new in this release:
 - `reads` and `dependents` include what checks and option sources name in their `reads`, each such read listing the check's field among its dependents.
 - `version` is the schema's hash and a digest of what its rules read outside the value in the handle's context, not the context itself, so a context change nothing reads keeps it.
 - `get/3`, and a call's options, refuse an option they do not take with an `ArgumentError` that names the shape, since ignoring a misplaced context could turn a server's rules off.
+- A spec that lint refuses, which the execution protocol lists with `_test.refusal`, fails every one of its cases with one error for each refusal, in the form `source, path: message`, without building anything for it, and the other specs run as usual.
 - Schema specs of the CLI take `expectedExcluded`, and `expectedConstraints` may name `minItems` and `maxItems`.
 
 Aligned with JavaScript's package, new in this release. The schemas package is experimental, so these breaking changes of its names take JavaScript's, and the SDK itself does not change:
